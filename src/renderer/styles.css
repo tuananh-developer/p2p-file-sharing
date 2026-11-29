@@ -282,6 +282,8 @@ input, textarea { accent-color: var(--md-primary); }
 .settings-form { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 .settings-form label, .trust-form label, .field-full { min-width: 0; display: flex; flex-direction: column; gap: 7px; color: #586671; font-size: 10px; font-weight: 700; }
 .settings-form input, .trust-form input, .field-full input, .field-full textarea { width: 100%; min-width: 0; min-height: 42px; padding: 9px 11px; border: 1px solid #cbd4da; border-radius: 8px; background: #fff; color: #23323e; outline: 0; font-size: 11px; transition: border-color .15s,box-shadow .15s; }
+.settings-form select { width: 100%; min-width: 0; min-height: 42px; padding: 9px 11px; border: 1px solid #cbd4da; border-radius: 8px; background: #fff; color: #23323e; outline: 0; font-size: 11px; transition: border-color .15s,box-shadow .15s; }
+.settings-form select:focus { border-color: #6e9350; box-shadow: 0 0 0 2px rgba(83,124,49,.12); }
 .settings-form input:focus, .trust-form input:focus, .field-full input:focus, .field-full textarea:focus { border-color: #6e9350; box-shadow: 0 0 0 2px rgba(83,124,49,.12); }
 .field-full textarea { min-height: 75px; resize: vertical; font: 10px/1.5 ui-monospace,monospace; }
 .hint { grid-column: 1/-1; color: #87939b; font-size: 9px; line-height: 1.55; }
@@ -292,6 +294,8 @@ input, textarea { accent-color: var(--md-primary); }
 .address-list code { padding: 5px 7px; border-radius: 5px; background: #eef1f3; }
 .address-entry { min-width: 160px; max-width: 100%; display: flex; flex-direction: column; gap: 4px; padding: 6px 7px; border: 1px solid #e3e8eb; border-radius: 6px; background: #f7f9fa; }
 .address-entry code { padding: 0; background: transparent; font-weight: 700; }
+.address-endpoint-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.address-endpoint-row .text-link { flex: 0 0 auto; }
 .address-entry small { color: #7c8991; font-size: 8px; line-height: 1.4; overflow-wrap: anywhere; }
 .peer-list { display: flex; flex-direction: column; }
 .peer-row { min-height: 58px; display: flex; align-items: center; gap: 10px; border-top: 1px solid #edf0f2; }

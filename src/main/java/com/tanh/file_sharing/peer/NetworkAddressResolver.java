@@ -46,7 +46,8 @@ public final class NetworkAddressResolver {
             }
             for (NetworkInterface networkInterface : Collections.list(interfaces)) {
                 try {
-                    if (!networkInterface.isUp() || networkInterface.isLoopback()) {
+                    if (!networkInterface.isUp() || networkInterface.isLoopback()
+                            || isContainerInterface(networkInterface.getName(), networkInterface.getDisplayName())) {
                         continue;
                     }
                     for (InetAddress address : Collections.list(networkInterface.getInetAddresses())) {
@@ -104,6 +105,21 @@ public final class NetworkAddressResolver {
 
     static String interfaceAddressKey(String interfaceName, String address) {
         return interfaceName + "|" + address;
+    }
+
+    static boolean isContainerInterface(String interfaceName, String displayName) {
+        String name = interfaceName == null ? "" : interfaceName.toLowerCase(Locale.ROOT);
+        String display = displayName == null ? "" : displayName.toLowerCase(Locale.ROOT);
+        String combined = name + " " + display;
+        return name.startsWith("docker")
+                || name.startsWith("podman")
+                || name.startsWith("cni")
+                || name.startsWith("veth")
+                || name.matches("br-[0-9a-f]{6,}")
+                || combined.contains("docker")
+                || combined.contains("podman")
+                || combined.contains("containerd")
+                || combined.contains("container bridge");
     }
 
     static boolean isSharedCgnatAddress(InetAddress address) {
