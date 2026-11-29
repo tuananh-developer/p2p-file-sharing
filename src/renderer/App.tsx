@@ -1631,10 +1631,8 @@ function App() {
                     </div>
                     <small className="hint">
                       Choose Wi-Fi/Ethernet for another device on the same LAN,
-                      a VM bridge for a guest VM, or Tailscale/VPN only when both
-                      devices are on the same authorized VPN. A 100.64/10 CGNAT
-                      address is not a normal LAN address. Docker/container
-                      bridge addresses are usually not right for a separate device.
+                      or a VM bridge when connecting to a guest VM. Docker/container
+                      and overlay-VPN-only interfaces are omitted from these suggestions.
                     </small>
                   </div>
                 </article>

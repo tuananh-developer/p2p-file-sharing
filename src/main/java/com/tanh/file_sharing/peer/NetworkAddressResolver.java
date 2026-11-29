@@ -47,7 +47,8 @@ public final class NetworkAddressResolver {
             for (NetworkInterface networkInterface : Collections.list(interfaces)) {
                 try {
                     if (!networkInterface.isUp() || networkInterface.isLoopback()
-                            || isContainerInterface(networkInterface.getName(), networkInterface.getDisplayName())) {
+                            || isContainerInterface(networkInterface.getName(), networkInterface.getDisplayName())
+                            || isTailscaleInterface(networkInterface.getName(), networkInterface.getDisplayName())) {
                         continue;
                     }
                     for (InetAddress address : Collections.list(networkInterface.getInetAddresses())) {
@@ -92,9 +93,6 @@ public final class NetworkAddressResolver {
         String displayName = networkInterface.getDisplayName();
         boolean virtual = networkInterface.isVirtual();
         String category = classifyInterface(name, displayName, virtual);
-        if ("LAN / Wi-Fi / Ethernet".equals(category) && isSharedCgnatAddress(address)) {
-            category = "CGNAT / shared address range";
-        }
         return new NetworkAddressSnapshot(
                 address.getHostAddress(),
                 name,
@@ -122,12 +120,10 @@ public final class NetworkAddressResolver {
                 || combined.contains("container bridge");
     }
 
-    static boolean isSharedCgnatAddress(InetAddress address) {
-        byte[] octets = address.getAddress();
-        return octets.length == 4
-                && (octets[0] & 0xff) == 100
-                && (octets[1] & 0xff) >= 64
-                && (octets[1] & 0xff) <= 127;
+    static boolean isTailscaleInterface(String interfaceName, String displayName) {
+        String name = interfaceName == null ? "" : interfaceName.toLowerCase(Locale.ROOT);
+        String display = displayName == null ? "" : displayName.toLowerCase(Locale.ROOT);
+        return name.startsWith("tailscale") || display.contains("tailscale");
     }
 
     static String classifyInterface(String interfaceName, String displayName, boolean virtual) {
@@ -135,9 +131,6 @@ public final class NetworkAddressResolver {
         String display = displayName == null ? "" : displayName.toLowerCase(Locale.ROOT);
         String combined = name + " " + display;
 
-        if (combined.contains("tailscale")) {
-            return "VPN · Tailscale";
-        }
         if (name.startsWith("wg") || name.startsWith("tun") || name.startsWith("tap")
                 || name.startsWith("utun") || name.startsWith("ppp")
                 || combined.contains("wireguard") || combined.contains("vpn")) {
