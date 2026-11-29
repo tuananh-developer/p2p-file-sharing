@@ -62,6 +62,8 @@ import com.tanh.file_sharing.transfer.TransferService;
  * Coordinates the local peer lifecycle and incoming/outgoing TCP connections.
  */
 public final class PeerService implements AutoCloseable {
+    /** Stable TCP port used by desktop peer installations by default. */
+    public static final int DEFAULT_LISTENING_PORT = 37_611;
     public static final int CONNECT_TIMEOUT_MILLIS = 5_000;
     public static final int HANDSHAKE_TIMEOUT_MILLIS = 5_000;
     private static final int ACCEPT_BACKLOG = 50;

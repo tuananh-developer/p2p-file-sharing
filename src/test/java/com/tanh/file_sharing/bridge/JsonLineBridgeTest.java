@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -64,6 +65,45 @@ class JsonLineBridgeTest {
         assertTrue(responses.get(1).path("success").asBoolean());
         assertEquals("shutdown-1", responses.get(2).path("id").asText());
         assertTrue(responses.get(2).path("success").asBoolean());
+    }
+
+    @Test
+    void defaultsMissingAndAutomaticPeerPortsToTheStableApplicationPort() throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        StringWriter captured = new StringWriter();
+        JsonLineWriter writer = new JsonLineWriter(mapper, new BufferedWriter(captured));
+        PeerService peer = new PeerService(
+                mapper, EventPublisher.noop(), UUID.randomUUID(), temporaryDirectory.resolve("fixed-peer"));
+
+        String commands = String.join("\n",
+                mapper.writeValueAsString(Map.of(
+                        "id", "start-default", "command", "peer.start",
+                        "payload", Map.of("bindAddress", "127.0.0.1"))),
+                mapper.writeValueAsString(Map.of("id", "stop-default", "command", "peer.stop", "payload", Map.of())),
+                mapper.writeValueAsString(Map.of(
+                        "id", "start-legacy-auto", "command", "peer.start",
+                        "payload", Map.of("bindAddress", "127.0.0.1", "port", 0))),
+                mapper.writeValueAsString(Map.of("id", "shutdown", "command", "app.shutdown", "payload", Map.of())),
+                "");
+
+        new JsonLineBridge(mapper, writer, peer, new StringReader(commands)).run();
+
+        Map<String, JsonNode> responses = new LinkedHashMap<>();
+        for (String line : captured.toString().split("\\R")) {
+            if (!line.isBlank()) {
+                JsonNode message = mapper.readTree(line);
+                if ("response".equals(message.path("type").asText())) {
+                    responses.put(message.path("id").asText(), message);
+                }
+            }
+        }
+
+        assertEquals(4, responses.size());
+        assertTrue(responses.values().stream().allMatch(response -> response.path("success").asBoolean()));
+        assertEquals(PeerService.DEFAULT_LISTENING_PORT,
+                responses.get("start-default").path("data").path("peer").path("port").asInt());
+        assertEquals(PeerService.DEFAULT_LISTENING_PORT,
+                responses.get("start-legacy-auto").path("data").path("peer").path("port").asInt());
     }
 
     @Test

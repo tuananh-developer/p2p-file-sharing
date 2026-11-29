@@ -52,10 +52,10 @@ Core chạy như một tiến trình độc lập. Mỗi dòng stdin là một c
 
 Nên chạy executable đã đóng gói thay vì `./gradlew run` khi kết nối với Electron, vì Gradle có thể ghi log build ra stdout trong khi stdout của Java Core được dành riêng cho JSON Lines.
 
-Ví dụ khởi chạy peer để các thiết bị khác trong LAN kết nối được (mọi interface IPv4) trên port `5001`:
+Ví dụ khởi chạy peer để các thiết bị khác trong LAN kết nối được (mọi interface IPv4) trên fixed port `37611`:
 
 ```json
-{"id":"start-1","command":"peer.start","payload":{"bindAddress":"0.0.0.0","port":5001}}
+{"id":"start-1","command":"peer.start","payload":{"bindAddress":"0.0.0.0","port":37611}}
 ```
 
 Liệt kê peer đã biết:
@@ -123,7 +123,7 @@ Các peer phải trả về cùng kích thước và SHA-256; hệ thống khôn
 Kết nối đến peer khác:
 
 ```json
-{"id":"connect-1","command":"peer.connect","payload":{"host":"127.0.0.1","port":5002}}
+{"id":"connect-1","command":"peer.connect","payload":{"host":"127.0.0.1","port":37611}}
 ```
 
 Ngắt kết nối theo `peerId` nhận được từ response/event:
@@ -184,13 +184,13 @@ Xem [`docs/desktop-architecture.md`](docs/desktop-architecture.md) để biết 
 Command envelope:
 
 ```json
-{"id":"request-id","command":"peer.start","payload":{"bindAddress":"0.0.0.0","port":5001}}
+{"id":"request-id","command":"peer.start","payload":{"bindAddress":"0.0.0.0","port":37611}}
 ```
 
 Success response:
 
 ```json
-{"type":"response","id":"request-id","success":true,"data":{"peer":{"peerId":"...","status":"RUNNING","bindAddress":"0.0.0.0","port":5001}}}
+{"type":"response","id":"request-id","success":true,"data":{"peer":{"peerId":"...","status":"RUNNING","bindAddress":"0.0.0.0","port":37611}}}
 ```
 
 Error response:
@@ -213,8 +213,15 @@ See [`docs/protocol.md`](docs/protocol.md) for the TCP handshake and connection 
 
 - Peer transport uses **TLS 1.3 with mutual certificate authentication**. Each installation creates and persists an RSA-3072 self-signed identity certificate; its SHA-256 fingerprint is the peer identity pin.
 - A new peer is rejected until **both devices trust each other's fingerprint**. Exchange the fingerprint through a separate trusted channel (in person, a verified call, or another authenticated channel). Do not approve a fingerprint received only over the connection being authenticated.
-- The local P2P listener defaults to **Bind address `0.0.0.0` (all local IPv4 interfaces)** and **Listening port `0` (Auto)**. The OS allocates a free port. The app lists active non-loopback IPv4 addresses together with their interface name and category (LAN, VM bridge, or generic VPN/tunnel); Docker/container-only and overlay-VPN-only interfaces are omitted from this address list. These are interface addresses, not a guarantee that every one is reachable from every peer; choose the LAN or VM bridge interface that matches the network path between the two devices.
-- Enter a specific local IPv4 address to restrict the listener to one interface. Use `127.0.0.1` only for same-machine development/testing. For a physical device on the same Wi-Fi/LAN, choose the Wi-Fi/Ethernet address. For a guest using libvirt's default NAT network, choose the host's `virbr0` address (commonly `192.168.122.1`, provided the VM is attached to that network and the host firewall permits the port). Docker/container bridge addresses are normally not the correct destination for a separate physical device. Peer discovery is not automatic, so the remote IP and listening port must be supplied. The Connect to a device form accepts a host and separate port, or a pasted `IP:PORT` endpoint (the port field is filled automatically); successfully connected destinations are saved locally for quick selection later.
+- Every desktop installation uses the same **fixed P2P listening port `37611/TCP`**. The app binds to **`0.0.0.0` by default** (all local IPv4 interfaces), and displays reachable interface addresses together with their interface name and category (LAN, VM bridge, or generic VPN/tunnel); Docker/container-only and overlay-VPN-only interfaces are omitted. Both peers listen on `37611`, so a connection uses the remote device's IP and this fixed destination port. The outgoing TCP source port is still selected temporarily by the operating system; that is normal and does not change the peer's listening port.
+- Enter a specific local IPv4 address to restrict the listener to one interface. Use `127.0.0.1` only for same-machine development/testing. For a physical device on the same Wi-Fi/LAN, choose the Wi-Fi/Ethernet address. For a guest using libvirt's default NAT network, choose the host's `virbr0` address (commonly `192.168.122.1`). On a Fedora host, `virbr0` is commonly assigned to firewalld's `libvirt` zone; allow only the application port in that zone when the VM must connect to the host:
+
+  ```bash
+  sudo firewall-cmd --permanent --zone=libvirt --add-port=37611/tcp
+  sudo firewall-cmd --reload
+  ```
+
+  This is a one-time inbound rule for the peer listener, not a libvirt port-forward and not an opening of all ports. Peer discovery is not automatic, so enter the other device's IP; the desktop app supplies the fixed destination port. The Connect to a device form accepts an IP address or an endpoint ending in `:37611`; successfully connected destinations are saved locally for quick selection later.
 - Because `0.0.0.0` listens on every local IPv4 interface, keep the listener on a trusted LAN/VPN and do not forward its port from your router to the public Internet. TLS 1.3 mutual authentication and certificate fingerprint pinning prevent untrusted peers from completing a session, but do not prevent connection attempts or denial-of-service. Only share folders with devices you explicitly trust.
 
 Before building a packaged desktop release, copy `.env.example` to `.env` and set `VITE_SIGNALING_URL` to the deployed public HTTPS signaling URL. During development, the URL can also be entered in the Internet Connectivity panel. Never put TURN shared secrets or other server credentials in the desktop `.env`; TURN credentials are minted by the server for each room.

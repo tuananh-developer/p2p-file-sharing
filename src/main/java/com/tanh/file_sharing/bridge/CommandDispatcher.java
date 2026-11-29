@@ -27,8 +27,14 @@ public final class CommandDispatcher {
         }
 
         return switch (normalize(command)) {
-            case "peer.start" -> Map.of("peer", peerService.startPeer(
-                    optionalText(body, "bindAddress", NetworkAddressResolver.AUTO_BIND_ADDRESS), requiredInt(body, "port")));
+            case "peer.start" -> {
+                int requestedPort = optionalInt(body, "port", PeerService.DEFAULT_LISTENING_PORT);
+                // Older desktop builds sent 0 for OS-assigned ports. Keep the bridge
+                // compatible while ensuring every desktop peer now listens consistently.
+                int listeningPort = requestedPort == 0 ? PeerService.DEFAULT_LISTENING_PORT : requestedPort;
+                yield Map.of("peer", peerService.startPeer(
+                        optionalText(body, "bindAddress", NetworkAddressResolver.AUTO_BIND_ADDRESS), listeningPort));
+            }
             case "peer.stop" -> Map.of("peer", peerService.stopPeer());
             case "peer.connect" -> Map.of("peer",
                     peerService.connectPeer(requiredText(body, "host"), requiredInt(body, "port")));
@@ -120,6 +126,18 @@ public final class CommandDispatcher {
             throw new PeerException("INVALID_ARGUMENT", "Field '" + field + "' must be a non-empty string.");
         }
         return value.asText().trim();
+    }
+
+    private static int optionalInt(JsonNode payload, String field, int defaultValue) {
+        JsonNode value = payload.get(field);
+        if (value == null || value.isNull()) {
+            return defaultValue;
+        }
+        if (!value.canConvertToInt()) {
+            throw new PeerException("INVALID_ARGUMENT",
+                    "Field '" + field + "' must be an integer.");
+        }
+        return value.asInt();
     }
 
     private static int requiredInt(JsonNode payload, String field) {
