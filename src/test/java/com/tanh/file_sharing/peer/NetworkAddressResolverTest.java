@@ -51,6 +51,18 @@ class NetworkAddressResolverTest {
     }
 
     @Test
+    void filtersContainerInterfacesButKeepsLanVpnAndVirtualMachineNetworks() {
+        assertTrue(NetworkAddressResolver.isContainerInterface("docker0", "docker0"));
+        assertTrue(NetworkAddressResolver.isContainerInterface("br-69e254b264e0", "br-69e254b264e0"));
+        assertTrue(NetworkAddressResolver.isContainerInterface("veth123456", "veth123456"));
+        assertTrue(NetworkAddressResolver.isContainerInterface("cni0", "container network"));
+
+        assertFalse(NetworkAddressResolver.isContainerInterface("enp1s0", "Ethernet"));
+        assertFalse(NetworkAddressResolver.isContainerInterface("tailscale0", "Tailscale"));
+        assertFalse(NetworkAddressResolver.isContainerInterface("virbr0", "libvirt bridge"));
+    }
+
+    @Test
     void recognizesTheSharedCgnatAddressRangeUsedByTailscale() throws Exception {
         assertTrue(NetworkAddressResolver.isSharedCgnatAddress(
                 java.net.InetAddress.getByName("100.64.0.1")));
