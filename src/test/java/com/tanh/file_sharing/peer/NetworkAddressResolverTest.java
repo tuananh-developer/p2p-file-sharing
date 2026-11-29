@@ -19,12 +19,6 @@ class NetworkAddressResolverTest {
     }
 
     @Test
-    void identifiesTailscaleInterfaceSeparatelyFromOtherVpnInterfaces() {
-        assertEquals("VPN · Tailscale",
-                NetworkAddressResolver.classifyInterface("tailscale0", "Tailscale", true));
-    }
-
-    @Test
     void identifiesWireGuardAndTunnelInterfaces() {
         assertEquals("VPN / tunnel",
                 NetworkAddressResolver.classifyInterface("wg0", "WireGuard", true));
@@ -51,6 +45,14 @@ class NetworkAddressResolverTest {
     }
 
     @Test
+    void excludesTailscaleInterfacesWithoutShowingThemAsConnectionEndpoints() {
+        assertTrue(NetworkAddressResolver.isTailscaleInterface("tailscale0", "Tailscale"));
+        assertTrue(NetworkAddressResolver.isTailscaleInterface("Tailscale0", "some adapter"));
+        assertFalse(NetworkAddressResolver.isTailscaleInterface("enp1s0", "Ethernet"));
+        assertFalse(NetworkAddressResolver.isTailscaleInterface("virbr0", "libvirt bridge"));
+    }
+
+    @Test
     void filtersContainerInterfacesButKeepsLanVpnAndVirtualMachineNetworks() {
         assertTrue(NetworkAddressResolver.isContainerInterface("docker0", "docker0"));
         assertTrue(NetworkAddressResolver.isContainerInterface("br-69e254b264e0", "br-69e254b264e0"));
@@ -58,20 +60,8 @@ class NetworkAddressResolverTest {
         assertTrue(NetworkAddressResolver.isContainerInterface("cni0", "container network"));
 
         assertFalse(NetworkAddressResolver.isContainerInterface("enp1s0", "Ethernet"));
-        assertFalse(NetworkAddressResolver.isContainerInterface("tailscale0", "Tailscale"));
         assertFalse(NetworkAddressResolver.isContainerInterface("virbr0", "libvirt bridge"));
-    }
-
-    @Test
-    void recognizesTheSharedCgnatAddressRangeUsedByTailscale() throws Exception {
-        assertTrue(NetworkAddressResolver.isSharedCgnatAddress(
-                java.net.InetAddress.getByName("100.64.0.1")));
-        assertTrue(NetworkAddressResolver.isSharedCgnatAddress(
-                java.net.InetAddress.getByName("100.127.255.255")));
-        assertFalse(NetworkAddressResolver.isSharedCgnatAddress(
-                java.net.InetAddress.getByName("100.63.255.255")));
-        assertFalse(NetworkAddressResolver.isSharedCgnatAddress(
-                java.net.InetAddress.getByName("100.128.0.1")));
+        assertFalse(NetworkAddressResolver.isContainerInterface("wg0", "WireGuard"));
     }
 
     @Test
