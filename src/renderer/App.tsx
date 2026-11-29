@@ -1632,7 +1632,7 @@ function App() {
                     <small className="hint">
                       Choose Wi-Fi/Ethernet for another device on the same LAN,
                       or a VM bridge when connecting to a guest VM. Docker/container
-                      and Tailscale-only interfaces are omitted from these suggestions.
+                      and overlay-VPN-only interfaces are omitted from these suggestions.
                     </small>
                   </div>
                 </article>
