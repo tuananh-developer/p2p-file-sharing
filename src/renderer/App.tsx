@@ -4,6 +4,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ClipboardEvent,
   type FormEvent,
   type ReactNode,
 } from "react";
@@ -45,6 +46,11 @@ interface ActivityItem {
   time: string;
 }
 
+interface RecentPeerEndpoint {
+  host: string;
+  port: number;
+}
+
 function App() {
   const [backend, setBackend] = useState<BackendStatusSnapshot>({
     status: "STARTING",
@@ -75,6 +81,9 @@ function App() {
   const [listenPort, setListenPort] = useState("0");
   const [remoteHost, setRemoteHost] = useState("");
   const [remotePort, setRemotePort] = useState("5002");
+  const [recentEndpoints, setRecentEndpoints] = useState<RecentPeerEndpoint[]>(
+    loadRecentPeerEndpoints,
+  );
   const [busy, setBusy] = useState<Record<string, boolean>>({});
   const [notice, setNotice] = useState<{
     kind: "success" | "error" | "info";
@@ -383,9 +392,39 @@ function App() {
     });
   };
 
+  const handleRemoteHostPaste = (event: ClipboardEvent<HTMLInputElement>) => {
+    const pasted = event.clipboardData.getData("text");
+    const parsed = parseRemoteEndpoint(pasted);
+    if (parsed.port === null) {
+      return;
+    }
+    event.preventDefault();
+    setRemoteHost(parsed.host);
+    setRemotePort(parsed.port);
+  };
+
+  const handleCopyLocalEndpoint = async (address: string, port: number) => {
+    const endpoint = formatPeerEndpoint(address, port);
+    try {
+      await navigator.clipboard.writeText(endpoint);
+      setNotice({ kind: "success", message: "Copied " + endpoint + " to clipboard." });
+    } catch {
+      setNotice({
+        kind: "error",
+        message: "Could not access the clipboard. Copy this address manually: " + endpoint,
+      });
+    }
+  };
+
   const handleConnect = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const host = remoteHost.trim();
+    const parsedEndpoint = parseRemoteEndpoint(remoteHost);
+    const host = parsedEndpoint.host.trim();
+    const portValue = parsedEndpoint.port ?? remotePort;
+    if (parsedEndpoint.port !== null) {
+      setRemoteHost(host);
+      setRemotePort(parsedEndpoint.port);
+    }
     if (!host) {
       setNotice({
         kind: "error",
@@ -393,7 +432,7 @@ function App() {
       });
       return;
     }
-    const port = parsePort(remotePort);
+    const port = parsePort(portValue);
     if (port === null) {
       setNotice({
         kind: "error",
@@ -407,9 +446,12 @@ function App() {
         port,
       });
       setPeers(await window.p2p.peer.list());
+      const nextRecent = rememberPeerEndpoint(recentEndpoints, host, port);
+      setRecentEndpoints(nextRecent);
+      saveRecentPeerEndpoints(nextRecent);
       setNotice({
         kind: "success",
-        message: "Connected to " + connected.host + ":" + connected.port + ".",
+        message: "Connected to " + formatPeerEndpoint(connected.host, connected.port) + ".",
       });
     });
   };
@@ -1558,9 +1600,16 @@ function App() {
                             className="address-entry"
                             key={`${entry.interfaceName}:${entry.address}`}
                           >
-                            <code>
-                              {entry.address}:{peer.port}
-                            </code>
+                            <div className="address-endpoint-row">
+                              <code>{formatPeerEndpoint(entry.address, peer.port)}</code>
+                              <button
+                                className="text-link"
+                                type="button"
+                                onClick={() => void handleCopyLocalEndpoint(entry.address, peer.port)}
+                              >
+                                Copy
+                              </button>
+                            </div>
                             <small>
                               {entry.category} · {entry.interfaceName}
                               {entry.displayName !== entry.interfaceName
@@ -1605,9 +1654,32 @@ function App() {
                       <input
                         value={remoteHost}
                         onChange={(event) => setRemoteHost(event.target.value)}
-                        placeholder="192.168.1.10"
+                        onPaste={handleRemoteHostPaste}
+                        placeholder="192.168.1.10 or 192.168.1.10:36655"
                         disabled={backend.status !== "READY"}
                       />
+                    </label>
+                    <label>
+                      Recent destinations
+                      <select
+                        value=""
+                        onChange={(event) => {
+                          if (event.target.value === "") return;
+                          const selected = recentEndpoints[Number(event.target.value)];
+                          if (selected) {
+                            setRemoteHost(selected.host);
+                            setRemotePort(String(selected.port));
+                          }
+                        }}
+                        disabled={backend.status !== "READY" || recentEndpoints.length === 0}
+                      >
+                        <option value="">Choose a previously connected device</option>
+                        {recentEndpoints.map((endpoint, index) => (
+                          <option key={formatPeerEndpoint(endpoint.host, endpoint.port)} value={String(index)}>
+                            {formatPeerEndpoint(endpoint.host, endpoint.port)}
+                          </option>
+                        ))}
+                      </select>
                     </label>
                     <label>
                       Peer port
@@ -1621,7 +1693,9 @@ function App() {
                       />
                     </label>
                     <small className="hint">
-                      The other device must be running and reachable.
+                      Paste an endpoint such as 192.168.122.227:36655 into the host field;
+                      the port is filled automatically. IPv6 with a port must use
+                      [address]:port. Successfully connected destinations are saved here.
                     </small>
                     <div className="row-actions">
                       <button
@@ -2838,6 +2912,93 @@ function TransferProgressCard({
       </div>
     </div>
   );
+}
+
+const RECENT_PEER_ENDPOINTS_KEY = "p2p-file-sharing.recent-peer-endpoints";
+const MAX_RECENT_PEER_ENDPOINTS = 8;
+
+function loadRecentPeerEndpoints(): RecentPeerEndpoint[] {
+  try {
+    const raw = window.localStorage.getItem(RECENT_PEER_ENDPOINTS_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+
+    const endpoints: RecentPeerEndpoint[] = [];
+    const seen = new Set<string>();
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") continue;
+      const candidate = item as Record<string, unknown>;
+      const host = typeof candidate.host === "string" ? candidate.host.trim() : "";
+      const port = Number(candidate.port);
+      if (!host || host.length > 253 || !Number.isInteger(port) || port < 1 || port > 65_535) {
+        continue;
+      }
+      const key = host.toLowerCase() + ":" + port;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      endpoints.push({ host, port });
+      if (endpoints.length >= MAX_RECENT_PEER_ENDPOINTS) break;
+    }
+    return endpoints;
+  } catch {
+    return [];
+  }
+}
+
+function saveRecentPeerEndpoints(endpoints: RecentPeerEndpoint[]): void {
+  try {
+    window.localStorage.setItem(RECENT_PEER_ENDPOINTS_KEY, JSON.stringify(endpoints));
+  } catch {
+    // Connection remains successful even when browser storage is unavailable.
+  }
+}
+
+function rememberPeerEndpoint(
+  current: RecentPeerEndpoint[],
+  host: string,
+  port: number,
+): RecentPeerEndpoint[] {
+  return [
+    { host, port },
+    ...current.filter(
+      (endpoint) =>
+        endpoint.host.toLowerCase() !== host.toLowerCase() || endpoint.port !== port,
+    ),
+  ].slice(0, MAX_RECENT_PEER_ENDPOINTS);
+}
+
+function parseRemoteEndpoint(value: string): { host: string; port: string | null } {
+  const input = value.trim();
+  if (!input) return { host: "", port: null };
+
+  if (input.startsWith("[")) {
+    const closingBracket = input.indexOf("]");
+    if (closingBracket > 0) {
+      const host = input.slice(1, closingBracket).trim();
+      const suffix = input.slice(closingBracket + 1);
+      if (suffix === "") return { host, port: null };
+      if (suffix.startsWith(":")) {
+        return { host, port: suffix.slice(1).trim() };
+      }
+    }
+  }
+
+  const firstColon = input.indexOf(":");
+  if (firstColon > 0 && firstColon === input.lastIndexOf(":")) {
+    return {
+      host: input.slice(0, firstColon).trim(),
+      port: input.slice(firstColon + 1).trim(),
+    };
+  }
+
+  // An unbracketed IPv6 literal is treated as a host without an embedded port.
+  return { host: input, port: null };
+}
+
+function formatPeerEndpoint(host: string, port: number): string {
+  const displayHost = host.includes(":") && !host.startsWith("[") ? "[" + host + "]" : host;
+  return displayHost + ":" + port;
 }
 
 function parseListeningPort(value: string): number | null {
