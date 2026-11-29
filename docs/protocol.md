@@ -190,7 +190,7 @@ Supported commands:
 
 | Command | Payload | Result |
 |---|---|---|
-| `peer.start` | optional `bindAddress` (default `0.0.0.0`), `port` (`0` asks the OS to allocate a free port) | `peer` snapshot, including the assigned port and local IPv4 addresses |
+| `peer.start` | optional `bindAddress` (default `0.0.0.0`), optional `port` (defaults to fixed port `37611`; legacy `0` also resolves to `37611`) | `peer` snapshot, including the listening port and local IPv4 addresses |
 | `security.status` | `{}` | TLS protocol, local SHA-256 identity fingerprint, and trusted fingerprints |
 | `security.trust` | `fingerprint` | Adds a verified peer certificate fingerprint |
 | `security.untrust` | `fingerprint` | Revokes a trusted peer fingerprint for future TLS handshakes |
@@ -231,6 +231,6 @@ The P2P application then establishes **TLS 1.3 with mutual certificate authentic
 
 TLS protects confidentiality and integrity in transit and the fingerprint pins authenticate the peer certificates. Revoking a fingerprint prevents subsequent TLS handshakes; it does not retroactively terminate an already established connection, so disconnect an active peer as well when revoking access.
 
-The default listener binds to `0.0.0.0` (all local IPv4 interfaces) and port `0` (OS-assigned ephemeral port). The peer snapshot reports active non-loopback IPv4 addresses and the actual allocated port. A user can bind to a specific local IPv4 address and fixed port instead. Auto mode does not discover remote peers: users still exchange the reachable IP address and allocated port.
+The desktop default listener binds to `0.0.0.0` (all local IPv4 interfaces) on fixed TCP port `37611`. Both devices running this desktop version use the same listening port; a peer snapshot reports the local addresses and port. A user can bind to a specific local IPv4 address while retaining the same port. Fixed ports do not provide automatic peer discovery: users still exchange the reachable IP address. Outgoing TCP source ports remain OS-assigned ephemeral ports, as in normal TCP client connections.
 
 Do not trust a fingerprint received solely over the untrusted connection it is meant to authenticate. Share only directories intended for the devices you explicitly trust. TLS does not prevent denial-of-service; use a trusted LAN/VM network and do not expose the peer listener directly to the public Internet.

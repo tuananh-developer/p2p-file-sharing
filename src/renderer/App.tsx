@@ -51,6 +51,8 @@ interface RecentPeerEndpoint {
   port: number;
 }
 
+const DEFAULT_P2P_LISTENING_PORT = 37_611;
+
 function App() {
   const [backend, setBackend] = useState<BackendStatusSnapshot>({
     status: "STARTING",
@@ -78,9 +80,7 @@ function App() {
   const [security, setSecurity] = useState<SecuritySnapshot | null>(null);
   const [trustedFingerprintInput, setTrustedFingerprintInput] = useState("");
   const [bindAddress, setBindAddress] = useState("0.0.0.0");
-  const [listenPort, setListenPort] = useState("0");
   const [remoteHost, setRemoteHost] = useState("");
-  const [remotePort, setRemotePort] = useState("5002");
   const [recentEndpoints, setRecentEndpoints] = useState<RecentPeerEndpoint[]>(
     loadRecentPeerEndpoints,
   );
@@ -328,17 +328,11 @@ function App() {
 
   const handleStartPeer = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const port = parseListeningPort(listenPort);
-    if (port === null) {
-      setNotice({
-        kind: "error",
-        message:
-          "Listening port must be between 0 and 65535. Use 0 for automatic allocation.",
-      });
-      return;
-    }
     void runAction("peer-start", async () => {
-      const snapshot = await window.p2p.peer.start({ bindAddress, port });
+      const snapshot = await window.p2p.peer.start({
+        bindAddress,
+        port: DEFAULT_P2P_LISTENING_PORT,
+      });
       setPeer(snapshot);
       const addressCount =
         snapshot.networkAddresses?.length ?? snapshot.addresses.length;
@@ -399,8 +393,15 @@ function App() {
       return;
     }
     event.preventDefault();
+    if (Number(parsed.port) !== DEFAULT_P2P_LISTENING_PORT) {
+      setRemoteHost(pasted.trim());
+      setNotice({
+        kind: "error",
+        message: `This version uses fixed TCP port ${DEFAULT_P2P_LISTENING_PORT}. Use ${formatPeerEndpoint(parsed.host, DEFAULT_P2P_LISTENING_PORT)}.`,
+      });
+      return;
+    }
     setRemoteHost(parsed.host);
-    setRemotePort(parsed.port);
   };
 
   const handleCopyLocalEndpoint = async (address: string, port: number) => {
@@ -420,11 +421,6 @@ function App() {
     event.preventDefault();
     const parsedEndpoint = parseRemoteEndpoint(remoteHost);
     const host = parsedEndpoint.host.trim();
-    const portValue = parsedEndpoint.port ?? remotePort;
-    if (parsedEndpoint.port !== null) {
-      setRemoteHost(host);
-      setRemotePort(parsedEndpoint.port);
-    }
     if (!host) {
       setNotice({
         kind: "error",
@@ -432,14 +428,17 @@ function App() {
       });
       return;
     }
-    const port = parsePort(portValue);
-    if (port === null) {
+    if (parsedEndpoint.port !== null && Number(parsedEndpoint.port) !== DEFAULT_P2P_LISTENING_PORT) {
       setNotice({
         kind: "error",
-        message: "Remote port must be between 1 and 65535.",
+        message: `All peers in this version use fixed TCP port ${DEFAULT_P2P_LISTENING_PORT}. Update the endpoint port.`,
       });
       return;
     }
+    if (parsedEndpoint.port !== null) {
+      setRemoteHost(host);
+    }
+    const port = DEFAULT_P2P_LISTENING_PORT;
     void runAction("peer-connect", async () => {
       const connected = await window.p2p.peer.connect({
         host,
@@ -1549,16 +1548,13 @@ function App() {
                         type="number"
                         min="0"
                         max="65535"
-                        value={listenPort}
-                        onChange={(event) => setListenPort(event.target.value)}
+                        value={DEFAULT_P2P_LISTENING_PORT}
+                        readOnly
                         disabled={backend.status !== "READY"}
                       />
                     </label>
                     <small className="hint">
-                      Default 0.0.0.0 listens on all local IPv4 interfaces for
-                      LAN/VPN peers. Share a reachable address below; only
-                      devices with trusted TLS fingerprints can connect.
-                      Port 0 lets the operating system choose an available port.
+                      Every installation uses the same fixed TCP port {DEFAULT_P2P_LISTENING_PORT}. The default 0.0.0.0 bind listens on all local IPv4 interfaces; only devices with trusted TLS fingerprints can connect.
                     </small>
                     <div className="row-actions">
                       <button
@@ -1653,7 +1649,7 @@ function App() {
                         value={remoteHost}
                         onChange={(event) => setRemoteHost(event.target.value)}
                         onPaste={handleRemoteHostPaste}
-                        placeholder="192.168.1.10 or 192.168.1.10:36655"
+                        placeholder="192.168.1.10 or 192.168.1.10:37611"
                         disabled={backend.status !== "READY"}
                       />
                     </label>
@@ -1666,7 +1662,6 @@ function App() {
                           const selected = recentEndpoints[Number(event.target.value)];
                           if (selected) {
                             setRemoteHost(selected.host);
-                            setRemotePort(String(selected.port));
                           }
                         }}
                         disabled={backend.status !== "READY" || recentEndpoints.length === 0}
@@ -1685,15 +1680,13 @@ function App() {
                         type="number"
                         min="1"
                         max="65535"
-                        value={remotePort}
-                        onChange={(event) => setRemotePort(event.target.value)}
+                        value={DEFAULT_P2P_LISTENING_PORT}
+                        readOnly
                         disabled={backend.status !== "READY"}
                       />
                     </label>
                     <small className="hint">
-                      Paste an endpoint such as 192.168.122.227:36655 into the host field;
-                      the port is filled automatically. IPv6 with a port must use
-                      [address]:port. Successfully connected destinations are saved here.
+                      All peers use TCP port {DEFAULT_P2P_LISTENING_PORT}. Paste an IP address or an endpoint ending in :{DEFAULT_P2P_LISTENING_PORT}. IPv6 with a port must use [address]:port. Successfully connected destinations are saved here.
                     </small>
                     <div className="row-actions">
                       <button
@@ -2383,15 +2376,13 @@ function App() {
                       type="number"
                       min="0"
                       max="65535"
-                      value={listenPort}
-                      onChange={(event) => setListenPort(event.target.value)}
+                      value={DEFAULT_P2P_LISTENING_PORT}
+                      readOnly
                       disabled={backend.status !== "READY"}
                     />
                   </label>
                   <small className="hint">
-                    Default 0.0.0.0 listens on all local IPv4 interfaces for
-                    LAN/VPN peers. Use a specific local IP to restrict the
-                    listener to one interface. Port 0 selects an available port.
+                    Every desktop peer listens on fixed TCP port {DEFAULT_P2P_LISTENING_PORT}. Use a specific local IP to restrict the listener to one interface; otherwise 0.0.0.0 listens on all local IPv4 interfaces.
                   </small>
                   <div className="row-actions">
                     <button
@@ -2928,14 +2919,15 @@ function loadRecentPeerEndpoints(): RecentPeerEndpoint[] {
       if (!item || typeof item !== "object") continue;
       const candidate = item as Record<string, unknown>;
       const host = typeof candidate.host === "string" ? candidate.host.trim() : "";
-      const port = Number(candidate.port);
-      if (!host || host.length > 253 || !Number.isInteger(port) || port < 1 || port > 65_535) {
+      const storedPort = Number(candidate.port);
+      if (!host || host.length > 253 || !Number.isInteger(storedPort) || storedPort < 1 || storedPort > 65_535) {
         continue;
       }
-      const key = host.toLowerCase() + ":" + port;
+      // Normalize endpoints saved by older builds to the fixed peer port.
+      const key = host.toLowerCase() + ":" + DEFAULT_P2P_LISTENING_PORT;
       if (seen.has(key)) continue;
       seen.add(key);
-      endpoints.push({ host, port });
+      endpoints.push({ host, port: DEFAULT_P2P_LISTENING_PORT });
       if (endpoints.length >= MAX_RECENT_PEER_ENDPOINTS) break;
     }
     return endpoints;
@@ -2997,19 +2989,6 @@ function parseRemoteEndpoint(value: string): { host: string; port: string | null
 function formatPeerEndpoint(host: string, port: number): string {
   const displayHost = host.includes(":") && !host.startsWith("[") ? "[" + host + "]" : host;
   return displayHost + ":" + port;
-}
-
-function parseListeningPort(value: string): number | null {
-  if (value.trim() === "") {
-    return null;
-  }
-  const port = Number(value);
-  return Number.isInteger(port) && port >= 0 && port <= 65_535 ? port : null;
-}
-
-function parsePort(value: string): number | null {
-  const port = Number(value);
-  return Number.isInteger(port) && port >= 1 && port <= 65_535 ? port : null;
 }
 
 function errorMessage(error: unknown): string {
