@@ -5,11 +5,13 @@ on:
     branches: [main, "feat/**"]
     paths:
       - "infra/nat-traversal/**"
+      - "infra/cloudflare-signaling/**"
       - ".github/workflows/signaling.yml"
   pull_request:
     branches: [main]
     paths:
       - "infra/nat-traversal/**"
+      - "infra/cloudflare-signaling/**"
       - ".github/workflows/signaling.yml"
 
 jobs:
@@ -23,4 +25,7 @@ jobs:
         with:
           node-version: "24"
       - name: Run signaling service tests
-        run: node --test infra/nat-traversal/signaling/server.test.mjs
+        run: >-
+          node --test
+          infra/nat-traversal/signaling/server.test.mjs
+          infra/cloudflare-signaling/test/signaling.test.mjs
