@@ -1,0 +1,12 @@
+{
+  "name": "p2p-file-sharing-cloudflare-signaling",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "login": "pnpm dlx wrangler@latest login",
+    "dev": "pnpm dlx wrangler@latest dev --config wrangler.jsonc",
+    "deploy": "pnpm dlx wrangler@latest deploy --config wrangler.jsonc",
+    "secret:turn": "pnpm dlx wrangler@latest secret put TURN_SHARED_SECRET --config wrangler.jsonc",
+    "test": "node --test test/*.test.mjs"
+  }
+}
