@@ -29,3 +29,6 @@ jobs:
           node --test
           infra/nat-traversal/signaling/server.test.mjs
           infra/cloudflare-signaling/test/signaling.test.mjs
+      - name: Validate Cloudflare Worker bundle
+        working-directory: infra/cloudflare-signaling
+        run: npx --yes wrangler@latest deploy --dry-run --config wrangler.jsonc
