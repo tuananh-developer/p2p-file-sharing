@@ -86,26 +86,5 @@ Signaling -- JoinInvite
 IceService -- CreateInvite
 IceService -- JoinInvite
 
-' Các chức năng chi tiết được gộp trong sơ đồ tổng quan
-note right of ManagePeer
-  Bao gồm khởi chạy, dừng, kết nối,
-  ngắt kết nối và chấp nhận kết nối đến.
-end note
-
-note right of DownloadLAN
-  Bao gồm tải đơn nguồn, tải đa nguồn,
-  tiếp tục tải và kiểm tra SHA-256.
-end note
-
-note right of ManageTransfers
-  Bao gồm theo dõi nhật ký hoạt động
-  và hủy tác vụ truyền tập tin.
-end note
-
-note bottom of System
-  Sơ đồ tổng quan đã gom nhóm chức năng.
-  Đặc tả chi tiết UC-01 đến UC-20 được giữ
-  trong docs/P2P_File_Sharing_Use_Case_Analysis.md.
-end note
 
 @enduml
