@@ -439,7 +439,12 @@ export class InternetPeerSession {
       this.callbacks.onError("TURN relay is not configured or unavailable; trying direct ICE only. " + errorText(error));
     }
 
-    const connection = new RTCPeerConnection({ iceServers, iceCandidatePoolSize: 2 });
+    const connection = new RTCPeerConnection({
+      iceServers,
+      iceCandidatePoolSize: 2,
+      // Diagnostic mode: force relay-to-relay ICE checks on both peers.
+      iceTransportPolicy: "relay"
+    });
     this.pc = connection;
     connection.onconnectionstatechange = () => {
       if (connection.connectionState === "failed") {
