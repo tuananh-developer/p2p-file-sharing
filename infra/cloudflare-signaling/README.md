@@ -28,19 +28,43 @@ curl -fsS https://<your-worker>.workers.dev/healthz
 
 Use that HTTPS URL in the desktop app's **Signaling HTTPS URL** field. The invite code carries the rendezvous room ID and room-scoped bearer secret; share it only with the intended recipient.
 
-## Optional configuration
+## Configure ExpressTURN Free credentials
 
-The default response advertises Google's public STUN endpoint and no TURN relay. To supply coturn's REST shared-secret configuration, set the secret as a Worker secret and the remaining values as variables:
+The Worker can return ExpressTURN long-term TURN credentials to an authenticated room member. This is the simplest setup for the ExpressTURN Free plan, which provides a fixed username/password (long-term credentials). The default Free endpoint below supports TURN over UDP and TCP on port 3478.
 
-```bash
-pnpm run secret:turn
-```
+1. In the ExpressTURN dashboard, copy the TURN username and password. Do not commit them to Git.
+2. From this directory, store both values as Cloudflare Worker secrets:
 
-Set the non-secret `TURN_PUBLIC_HOST`, `TURN_REALM`, `TURN_PORT`, and `TURN_TLS_PORT` values in `wrangler.jsonc` under `vars`, then redeploy. `TURN_PUBLIC_HOST` must point to a separately hosted TURN server; a Cloudflare Worker is not a TURN relay.
+   ```bash
+   pnpm run secret:turn-username
+   pnpm run secret:turn-password
+   ```
 
-Optional non-secret variables are `TURN_PORT` (default `3478`), `TURN_TLS_PORT` (default `5349`; set `0` to omit TURN/TLS), `TURN_REALM`, and `STUN_URL`. `ALLOWED_ORIGINS` may be a comma-separated allowlist; it defaults to `*` because the current desktop renderer runs as an Electron origin. The service never returns the TURN shared secret to a desktop client.
+   Wrangler prompts for each secret. Paste the ExpressTURN username at the first prompt and the password at the second. Do not include either value in `wrangler.jsonc`, source code, or a command-line argument.
 
-Cloudflare Workers cannot act as a general TURN relay. A TURN server is separate infrastructure and is not needed when direct ICE works.
+3. The default `TURN_URLS` in `wrangler.jsonc` targets ExpressTURN Free:
+
+   ```jsonc
+   "TURN_URLS": "turn:free.expressturn.com:3478?transport=udp,turn:free.expressturn.com:3478?transport=tcp"
+   ```
+
+   If the ExpressTURN dashboard gave you a different hostname or port, replace those URLs with the exact endpoint it lists.
+
+4. Redeploy:
+
+   ```bash
+   pnpm run deploy
+   ```
+
+The desktop client already requests `/v1/rooms/{roomId}/turn-credentials` after joining, then passes the returned `iceServers` to `RTCPeerConnection`. No desktop code change is required for this credential format.
+
+**Free-plan credential caveat:** ExpressTURN Free uses long-term credentials rather than short-lived per-session credentials. The Worker keeps them out of Git and only returns them after room authentication, but the receiving desktop app must receive the TURN username/password to connect, so a room participant can inspect them. Use this setup for trusted testing, keep invite codes private, monitor ExpressTURN traffic, and rotate the provider password if it is exposed. ExpressTURN's shared-secret REST authentication is a Premium feature.
+
+## Self-hosted coturn (optional)
+
+The Worker retains backwards compatibility with coturn's REST shared-secret authentication. To use a separately hosted coturn instance instead of ExpressTURN, remove the ExpressTURN `TURN_URLS` var and `TURN_USERNAME`/`TURN_PASSWORD` secrets, store `TURN_SHARED_SECRET` with `pnpm run secret:turn`, and set `TURN_PUBLIC_HOST`, `TURN_REALM`, `TURN_PORT`, and `TURN_TLS_PORT` under `vars`. The shared secret must match coturn's `static-auth-secret`. A Cloudflare Worker itself is not a TURN relay.
+
+Optional non-secret variables include `STUN_URL` and `ALLOWED_ORIGINS`. `ALLOWED_ORIGINS` may be a comma-separated allowlist; it defaults to `*` because the current desktop renderer runs as an Electron origin.
 
 ## API compatibility
 
