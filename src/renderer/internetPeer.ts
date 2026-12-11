@@ -29,7 +29,7 @@ export interface InternetTransferProgress {
   direction: "SENDING" | "RECEIVING";
   transferredBytes: number;
   totalBytes: number;
-  status: "OFFERED" | "TRANSFERRING" | "COMPLETED" | "FAILED";
+  status: "OFFERED" | "TRANSFERRING" | "COMPLETED" | "FAILED" | "CANCELLED" | "INTERRUPTED";
   detail: string;
 }
 
@@ -1027,7 +1027,15 @@ export class InternetPeerSession {
     if (!offer) return;
     this.incomingOffer = null;
     this.callbacks.onIncomingFile(null);
-    this.callbacks.onProgress(null);
+    this.callbacks.onProgress({
+      transferId: offer.transferId,
+      fileName: offer.fileName,
+      direction: "RECEIVING",
+      transferredBytes: offer.resumeOffset,
+      totalBytes: offer.size,
+      status: "CANCELLED",
+      detail: "Incoming file offer declined."
+    });
     this.sendControl({ type: "file-reject", transferId: offer.transferId });
   }
 
@@ -1039,14 +1047,48 @@ export class InternetPeerSession {
       this.outgoing = null;
       await this.files.closeSharedFile(transfer.handleId).catch(() => undefined);
       this.sendControl({ type: "file-cancel", transferId: transfer.id });
+      this.callbacks.onProgress({
+        transferId: transfer.id,
+        fileName: transfer.name,
+        direction: "SENDING",
+        transferredBytes: transfer.acked,
+        totalBytes: transfer.size,
+        status: "CANCELLED",
+        detail: "Outgoing transfer cancelled."
+      });
+      return;
     }
     if (this.incoming) {
       const transfer = this.incoming;
       this.incoming = null;
       await this.files.abortReceive(transfer.handleId).catch(() => undefined);
       this.sendControl({ type: "file-cancel", transferId: transfer.id });
+      this.callbacks.onProgress({
+        transferId: transfer.id,
+        fileName: transfer.name,
+        direction: "RECEIVING",
+        transferredBytes: transfer.offset,
+        totalBytes: transfer.size,
+        status: "CANCELLED",
+        detail: "Incoming transfer cancelled."
+      });
+      return;
     }
-    this.callbacks.onProgress(null);
+    if (this.incomingOffer) {
+      const offer = this.incomingOffer;
+      this.incomingOffer = null;
+      this.callbacks.onIncomingFile(null);
+      this.sendControl({ type: "file-reject", transferId: offer.transferId });
+      this.callbacks.onProgress({
+        transferId: offer.transferId,
+        fileName: offer.fileName,
+        direction: "RECEIVING",
+        transferredBytes: offer.resumeOffset,
+        totalBytes: offer.size,
+        status: "CANCELLED",
+        detail: "Incoming file offer declined."
+      });
+    }
   }
 
   private async handleData(data: unknown): Promise<void> {
@@ -1270,13 +1312,30 @@ export class InternetPeerSession {
           outgoing.cancelled = true;
           await this.files.closeSharedFile(outgoing.handleId).catch(() => undefined);
           this.outgoing = null;
+          this.callbacks.onProgress({
+            transferId: outgoing.id,
+            fileName: outgoing.name,
+            direction: "SENDING",
+            transferredBytes: outgoing.acked,
+            totalBytes: outgoing.size,
+            status: "CANCELLED",
+            detail: "The remote peer cancelled the transfer."
+          });
         }
         const incoming = this.incoming;
         if (incoming && incoming.id === message.transferId) {
           await this.files.abortReceive(incoming.handleId).catch(() => undefined);
           this.incoming = null;
+          this.callbacks.onProgress({
+            transferId: incoming.id,
+            fileName: incoming.name,
+            direction: "RECEIVING",
+            transferredBytes: incoming.offset,
+            totalBytes: incoming.size,
+            status: "CANCELLED",
+            detail: "The remote peer cancelled the transfer."
+          });
         }
-        this.callbacks.onProgress(null);
         break;
       }
       default:
@@ -1344,19 +1403,53 @@ export class InternetPeerSession {
     if (this.roomId) {
       await this.request("/v1/rooms/" + this.roomId + "/leave", { method: "POST" }).catch(() => undefined);
     }
+    let interrupted: InternetTransferProgress | null = null;
     if (this.outgoing) {
-      this.outgoing.cancelled = true;
-      await this.files.closeSharedFile(this.outgoing.handleId).catch(() => undefined);
+      const transfer = this.outgoing;
+      transfer.cancelled = true;
+      interrupted = {
+        transferId: transfer.id,
+        fileName: transfer.name,
+        direction: "SENDING",
+        transferredBytes: transfer.acked,
+        totalBytes: transfer.size,
+        status: "INTERRUPTED",
+        detail: "Session closed before the outgoing transfer completed."
+      };
+      await this.files.closeSharedFile(transfer.handleId).catch(() => undefined);
       this.outgoing = null;
     }
     if (this.incoming) {
-      await this.files.suspendReceive(this.incoming.handleId).catch(() => undefined);
+      const transfer = this.incoming;
+      interrupted = {
+        transferId: transfer.id,
+        fileName: transfer.name,
+        direction: "RECEIVING",
+        transferredBytes: transfer.acknowledgedOffset,
+        totalBytes: transfer.size,
+        status: "INTERRUPTED",
+        detail: "Session closed. The verified partial download was kept for a later resume."
+      };
+      await this.files.suspendReceive(transfer.handleId).catch(() => undefined);
       this.incoming = null;
+    }
+    if (this.incomingOffer) {
+      const offer = this.incomingOffer;
+      interrupted = {
+        transferId: offer.transferId,
+        fileName: offer.fileName,
+        direction: "RECEIVING",
+        transferredBytes: offer.resumeOffset,
+        totalBytes: offer.size,
+        status: "INTERRUPTED",
+        detail: "Session closed before the incoming file was accepted."
+      };
+      this.incomingOffer = null;
     }
     this.channel?.close();
     this.pc?.close();
     this.callbacks.onIncomingFile(null);
-    this.callbacks.onProgress(null);
+    if (interrupted) this.callbacks.onProgress(interrupted);
     this.publish();
   }
 }
