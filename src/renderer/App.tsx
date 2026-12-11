@@ -757,6 +757,8 @@ function App() {
       );
     }
 
+    setInternetProgress(null);
+    setIncomingInternetFile(null);
     const session = new InternetPeerSession(
       peer.peerId,
       {
