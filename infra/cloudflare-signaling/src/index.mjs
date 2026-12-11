@@ -156,7 +156,7 @@ async function turnConfig(peer, env) {
         "Configure TURN_URLS, TURN_USERNAME and TURN_PASSWORD together."
       );
     }
-    if (turnUrls.some(value => !/^turns?:[^\\s,]+$/i.test(value))) {
+    if (turnUrls.some(value => !/^turns?:[^\s,]+$/i.test(value))) {
       throw new HttpError(503, "TURN_URL_INVALID", "TURN_URLS must contain comma-separated turn: or turns: URLs.");
     }
 
