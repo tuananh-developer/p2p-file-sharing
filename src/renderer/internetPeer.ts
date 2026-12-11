@@ -189,6 +189,99 @@ async function safetyCode(first: string, second: string): Promise<string> {
   return digits.slice(0, 4) + "-" + digits.slice(4);
 }
 
+interface IceDiagnosticStats {
+  id: string;
+  type: string;
+  state?: string;
+  nominated?: boolean;
+  selectedCandidatePairId?: string;
+  localCandidateId?: string;
+  remoteCandidateId?: string;
+  candidateType?: string;
+  address?: string;
+  ip?: string;
+  port?: number;
+  protocol?: string;
+  url?: string;
+  relayProtocol?: string;
+  bytesSent?: number;
+  bytesReceived?: number;
+  currentRoundTripTime?: number;
+}
+
+function logIceDiagnostics(connection: RTCPeerConnection, reason: string): void {
+  void connection.getStats().then((report) => {
+    const records = Array.from(report.values()) as unknown as IceDiagnosticStats[];
+    const recordsById = new Map(records.map((record) => [record.id, record]));
+    const selectedPairIds = new Set(
+      records
+        .filter((record) => record.type === "transport")
+        .map((record) => record.selectedCandidatePairId)
+        .filter((id): id is string => typeof id === "string")
+    );
+
+    const pairs = records.filter((record) => record.type === "candidate-pair");
+    const pairRows = pairs.map((pair) => {
+      const local = pair.localCandidateId ? recordsById.get(pair.localCandidateId) : undefined;
+      const remote = pair.remoteCandidateId ? recordsById.get(pair.remoteCandidateId) : undefined;
+      const selected = selectedPairIds.has(pair.id) ||
+        (selectedPairIds.size === 0 && pair.nominated === true && pair.state === "succeeded");
+
+      return {
+        selected,
+        state: pair.state ?? "unknown",
+        nominated: pair.nominated ?? false,
+        localType: local?.candidateType ?? "unknown",
+        localAddress: local?.address ?? local?.ip ?? "unavailable",
+        localPort: local?.port,
+        localProtocol: local?.protocol,
+        localUrl: local?.url,
+        localRelayProtocol: local?.relayProtocol,
+        remoteType: remote?.candidateType ?? "unknown",
+        remoteAddress: remote?.address ?? remote?.ip ?? "unavailable",
+        remotePort: remote?.port,
+        remoteProtocol: remote?.protocol,
+        bytesSent: pair.bytesSent,
+        bytesReceived: pair.bytesReceived,
+        currentRoundTripTime: pair.currentRoundTripTime
+      };
+    });
+
+    const candidateRows = records
+      .filter((record) => record.type === "local-candidate" || record.type === "remote-candidate")
+      .map((candidate) => ({
+        side: candidate.type === "local-candidate" ? "local" : "remote",
+        type: candidate.candidateType,
+        address: candidate.address ?? candidate.ip ?? "unavailable",
+        port: candidate.port,
+        protocol: candidate.protocol,
+        url: candidate.url,
+        relayProtocol: candidate.relayProtocol
+      }));
+
+    console.info("[ICE diagnostics]", {
+      reason,
+      signalingState: connection.signalingState,
+      iceGatheringState: connection.iceGatheringState,
+      iceConnectionState: connection.iceConnectionState,
+      connectionState: connection.connectionState
+    });
+    console.table(candidateRows);
+    console.table(pairRows);
+
+    const selectedRows = pairRows.filter((pair) => pair.selected);
+    if (selectedRows.length > 0) {
+      console.info("[ICE selected candidate pair]", selectedRows);
+    } else {
+      console.warn("[ICE selected candidate pair] No selected pair is available yet.", {
+        candidatePairCount: pairs.length,
+        succeededPairCount: pairs.filter((pair) => pair.state === "succeeded").length
+      });
+    }
+  }).catch((error: unknown) => {
+    console.warn("[ICE diagnostics] getStats() failed:", error);
+  });
+}
 export class InternetPeerSession {
   private readonly peerId: string;
   private readonly files: FileAdapter;
@@ -356,7 +449,11 @@ export class InternetPeerSession {
       }
     };
     connection.oniceconnectionstatechange = () => {
-      if (connection.iceConnectionState === "failed") {
+      const state = connection.iceConnectionState;
+      console.info("[ICE state]", state);
+      logIceDiagnostics(connection, state);
+
+      if (state === "failed") {
         this.fail(new Error("ICE connectivity checks failed. Check STUN/TURN reachability."));
       }
     };
