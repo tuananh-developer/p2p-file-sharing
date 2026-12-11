@@ -650,7 +650,6 @@ export class InternetPeerSession {
         port: event.port,
         errorCode: event.errorCode,
         errorText: event.errorText,
-        hostCandidate: event.hostCandidate
       });
     };
 
