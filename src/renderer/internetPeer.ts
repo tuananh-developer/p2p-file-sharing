@@ -1425,7 +1425,7 @@ export class InternetPeerSession {
         transferId: transfer.id,
         fileName: transfer.name,
         direction: "RECEIVING",
-        transferredBytes: transfer.acknowledgedOffset,
+        transferredBytes: transfer.offset,
         totalBytes: transfer.size,
         status: "INTERRUPTED",
         detail: "Session closed. The verified partial download was kept for a later resume."
