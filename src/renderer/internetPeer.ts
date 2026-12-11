@@ -805,11 +805,12 @@ export class InternetPeerSession {
     }
 
     const candidate = value as Partial<RTCIceCandidateInit>;
-    if (typeof candidate.candidate !== "string") {
+    const candidateString = candidate.candidate;
+    if (typeof candidateString !== "string") {
       throw new Error("Received a remote ICE candidate without a candidate string.");
     }
 
-    const init: RTCIceCandidateInit = { candidate: candidate.candidate };
+    const init: RTCIceCandidateInit = { candidate: candidateString };
     if (typeof candidate.sdpMid === "string" || candidate.sdpMid === null) init.sdpMid = candidate.sdpMid;
     if (typeof candidate.sdpMLineIndex === "number" || candidate.sdpMLineIndex === null) {
       init.sdpMLineIndex = candidate.sdpMLineIndex;
@@ -820,7 +821,7 @@ export class InternetPeerSession {
 
     await connection.addIceCandidate(init);
     console.info("[ICE remote candidate] Added", {
-      ...parseIceCandidate(init.candidate),
+      ...parseIceCandidate(candidateString),
       sdpMid: init.sdpMid,
       sdpMLineIndex: init.sdpMLineIndex,
       usernameFragment: init.usernameFragment
