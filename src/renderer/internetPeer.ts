@@ -204,9 +204,122 @@ interface IceDiagnosticStats {
   protocol?: string;
   url?: string;
   relayProtocol?: string;
+  relatedAddress?: string;
+  relatedPort?: number;
+  tcpType?: string;
+  foundation?: string;
+  priority?: number;
+  usernameFragment?: string;
   bytesSent?: number;
   bytesReceived?: number;
+  packetsSent?: number;
+  packetsReceived?: number;
+  requestsSent?: number;
+  requestsReceived?: number;
+  responsesSent?: number;
+  responsesReceived?: number;
+  consentRequestsSent?: number;
+  totalRoundTripTime?: number;
   currentRoundTripTime?: number;
+  availableOutgoingBitrate?: number;
+  writable?: boolean;
+  readable?: boolean;
+  iceRole?: string;
+  dtlsState?: string;
+}
+
+interface IceCandidateLogRow {
+  foundation?: string;
+  component?: string;
+  protocol?: string;
+  priority?: number;
+  address?: string;
+  port?: number;
+  candidateType?: string;
+  relatedAddress?: string;
+  relatedPort?: number;
+  tcpType?: string;
+}
+
+function parseIceCandidate(candidate: string): IceCandidateLogRow | null {
+  const fields = candidate.trim().replace(/^a=/, "").split(/\s+/);
+  const foundation = fields[0];
+  const component = fields[1];
+  const protocol = fields[2];
+  const address = fields[4];
+  const port = fields[5];
+  const candidateType = fields[7];
+
+  if (!foundation?.startsWith("candidate:") || !component || !protocol ||
+      !address || !port || fields[6] !== "typ" || !candidateType) {
+    return null;
+  }
+
+  const extensions: Record<string, string> = {};
+  for (let index = 8; index + 1 < fields.length; index += 2) {
+    const key = fields[index];
+    const value = fields[index + 1];
+    if (key && value) extensions[key] = value;
+  }
+
+  const priority = Number(fields[3]);
+  const portNumber = Number(port);
+  const relatedPort = extensions.rport ? Number(extensions.rport) : undefined;
+
+  return {
+    foundation: foundation.slice("candidate:".length),
+    component,
+    protocol: protocol.toLowerCase(),
+    priority: Number.isFinite(priority) ? priority : undefined,
+    address,
+    port: Number.isFinite(portNumber) ? portNumber : undefined,
+    candidateType,
+    relatedAddress: extensions.raddr,
+    relatedPort: relatedPort !== undefined && Number.isFinite(relatedPort) ? relatedPort : undefined,
+    tcpType: extensions.tcptype
+  };
+}
+
+function readSdpCandidates(sdp: string | undefined): IceCandidateLogRow[] {
+  if (!sdp) return [];
+  return sdp
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("a=candidate:"))
+    .map(parseIceCandidate)
+    .filter((candidate): candidate is IceCandidateLogRow => candidate !== null);
+}
+
+function summarizeCandidateTypes(candidates: IceCandidateLogRow[]): Record<string, number> {
+  return candidates.reduce<Record<string, number>>((counts, candidate) => {
+    const type = candidate.candidateType ?? "unknown";
+    counts[type] = (counts[type] ?? 0) + 1;
+    return counts;
+  }, {});
+}
+
+function logSdpIceCandidates(connection: RTCPeerConnection, reason: string): void {
+  const localRows = readSdpCandidates(connection.localDescription?.sdp);
+  const remoteRows = readSdpCandidates(connection.remoteDescription?.sdp);
+
+  console.info("[ICE SDP candidate summary]", {
+    reason,
+    signalingState: connection.signalingState,
+    localCandidateCount: localRows.length,
+    localCandidateTypes: summarizeCandidateTypes(localRows),
+    remoteCandidateCount: remoteRows.length,
+    remoteCandidateTypes: summarizeCandidateTypes(remoteRows),
+    localEndOfCandidates: connection.localDescription?.sdp?.includes("a=end-of-candidates") ?? false,
+    remoteEndOfCandidates: connection.remoteDescription?.sdp?.includes("a=end-of-candidates") ?? false
+  });
+
+  if (localRows.length > 0) {
+    console.info("[ICE local SDP candidates]");
+    console.table(localRows);
+  }
+  if (remoteRows.length > 0) {
+    console.info("[ICE remote SDP candidates]");
+    console.table(remoteRows);
+  }
 }
 
 function logIceDiagnostics(connection: RTCPeerConnection, reason: string): void {
@@ -228,22 +341,34 @@ function logIceDiagnostics(connection: RTCPeerConnection, reason: string): void 
         (selectedPairIds.size === 0 && pair.nominated === true && pair.state === "succeeded");
 
       return {
+        id: pair.id,
         selected,
         state: pair.state ?? "unknown",
         nominated: pair.nominated ?? false,
+        writable: pair.writable,
+        readable: pair.readable,
         localType: local?.candidateType ?? "unknown",
         localAddress: local?.address ?? local?.ip ?? "unavailable",
         localPort: local?.port,
         localProtocol: local?.protocol,
-        localUrl: local?.url,
         localRelayProtocol: local?.relayProtocol,
         remoteType: remote?.candidateType ?? "unknown",
         remoteAddress: remote?.address ?? remote?.ip ?? "unavailable",
         remotePort: remote?.port,
         remoteProtocol: remote?.protocol,
+        requestsSent: pair.requestsSent,
+        requestsReceived: pair.requestsReceived,
+        responsesSent: pair.responsesSent,
+        responsesReceived: pair.responsesReceived,
+        consentRequestsSent: pair.consentRequestsSent,
+        packetsSent: pair.packetsSent,
+        packetsReceived: pair.packetsReceived,
         bytesSent: pair.bytesSent,
         bytesReceived: pair.bytesReceived,
-        currentRoundTripTime: pair.currentRoundTripTime
+        totalRoundTripTime: pair.totalRoundTripTime,
+        currentRoundTripTime: pair.currentRoundTripTime,
+        availableOutgoingBitrate: pair.availableOutgoingBitrate,
+        priority: pair.priority
       };
     });
 
@@ -251,23 +376,59 @@ function logIceDiagnostics(connection: RTCPeerConnection, reason: string): void 
       .filter((record) => record.type === "local-candidate" || record.type === "remote-candidate")
       .map((candidate) => ({
         side: candidate.type === "local-candidate" ? "local" : "remote",
+        id: candidate.id,
         type: candidate.candidateType,
         address: candidate.address ?? candidate.ip ?? "unavailable",
         port: candidate.port,
         protocol: candidate.protocol,
-        url: candidate.url,
-        relayProtocol: candidate.relayProtocol
+        relayProtocol: candidate.relayProtocol,
+        relatedAddress: candidate.relatedAddress,
+        relatedPort: candidate.relatedPort,
+        tcpType: candidate.tcpType,
+        foundation: candidate.foundation,
+        priority: candidate.priority,
+        url: candidate.url
       }));
+
+    const transportRows = records
+      .filter((record) => record.type === "transport")
+      .map((transport) => ({
+        id: transport.id,
+        selectedCandidatePairId: transport.selectedCandidatePairId,
+        iceRole: transport.iceRole,
+        dtlsState: transport.dtlsState,
+        bytesSent: transport.bytesSent,
+        bytesReceived: transport.bytesReceived,
+        packetsSent: transport.packetsSent,
+        packetsReceived: transport.packetsReceived
+      }));
+
+    const pairStateCounts = pairs.reduce<Record<string, number>>((counts, pair) => {
+      const state = pair.state ?? "unknown";
+      counts[state] = (counts[state] ?? 0) + 1;
+      return counts;
+    }, {});
 
     console.info("[ICE diagnostics]", {
       reason,
+      timestamp: new Date().toISOString(),
       signalingState: connection.signalingState,
       iceGatheringState: connection.iceGatheringState,
       iceConnectionState: connection.iceConnectionState,
-      connectionState: connection.connectionState
+      connectionState: connection.connectionState,
+      candidatePairCount: pairs.length,
+      candidatePairStates: pairStateCounts,
+      succeededPairCount: pairs.filter((pair) => pair.state === "succeeded").length,
+      nominatedPairCount: pairs.filter((pair) => pair.nominated === true).length,
+      selectedPairCount: pairRows.filter((pair) => pair.selected).length
     });
+
+    console.info("[ICE candidate stats]");
     console.table(candidateRows);
+    console.info("[ICE candidate-pair stats]");
     console.table(pairRows);
+    console.info("[ICE transport stats]");
+    console.table(transportRows);
 
     const selectedRows = pairRows.filter((pair) => pair.selected);
     if (selectedRows.length > 0) {
@@ -275,13 +436,25 @@ function logIceDiagnostics(connection: RTCPeerConnection, reason: string): void 
     } else {
       console.warn("[ICE selected candidate pair] No selected pair is available yet.", {
         candidatePairCount: pairs.length,
-        succeededPairCount: pairs.filter((pair) => pair.state === "succeeded").length
+        succeededPairCount: pairs.filter((pair) => pair.state === "succeeded").length,
+        nominatedPairCount: pairs.filter((pair) => pair.nominated === true).length
       });
     }
   }).catch((error: unknown) => {
     console.warn("[ICE diagnostics] getStats() failed:", error);
   });
 }
+
+function scheduleIceDiagnostics(connection: RTCPeerConnection, reason: string): void {
+  for (const delay of [0, 1_000, 3_000]) {
+    window.setTimeout(() => {
+      const label = delay === 0 ? reason : reason + " (+" + delay + "ms)";
+      logIceDiagnostics(connection, label);
+      logSdpIceCandidates(connection, label);
+    }, delay);
+  }
+}
+
 export class InternetPeerSession {
   private readonly peerId: string;
   private readonly files: FileAdapter;
@@ -446,22 +619,71 @@ export class InternetPeerSession {
       iceTransportPolicy: "relay"
     });
     this.pc = connection;
+
+    console.info("[ICE configuration]", {
+      iceTransportPolicy: "relay",
+      iceCandidatePoolSize: 2,
+      iceServers: iceServers.map((server) => ({
+        urls: server.urls,
+        usernameConfigured: Boolean(server.username),
+        credentialConfigured: Boolean(server.credential)
+      }))
+    });
+
+    connection.onicecandidate = (event) => {
+      if (!event.candidate) {
+        console.info("[ICE local candidate event] End of candidate gathering.");
+        return;
+      }
+      console.info("[ICE local candidate event]", {
+        sdpMid: event.candidate.sdpMid,
+        sdpMLineIndex: event.candidate.sdpMLineIndex,
+        usernameFragment: event.candidate.usernameFragment,
+        ...parseIceCandidate(event.candidate.candidate)
+      });
+    };
+
+    connection.onicecandidateerror = (event) => {
+      console.warn("[ICE candidate gathering error]", {
+        url: event.url,
+        address: event.address,
+        port: event.port,
+        errorCode: event.errorCode,
+        errorText: event.errorText,
+        hostCandidate: event.hostCandidate
+      });
+    };
+
+    connection.onicegatheringstatechange = () => {
+      console.info("[ICE gathering state]", connection.iceGatheringState);
+      if (connection.iceGatheringState === "complete") {
+        logSdpIceCandidates(connection, "local ICE gathering complete");
+      }
+    };
+
+    connection.onsignalingstatechange = () => {
+      console.info("[ICE signaling state]", connection.signalingState);
+    };
+
     connection.onconnectionstatechange = () => {
+      console.info("[ICE connection state]", connection.connectionState);
       if (connection.connectionState === "failed") {
-        this.fail(new Error("ICE connection failed. This network may require a TURN relay."));
+        this.fail(new Error("ICE connection failed. Inspect candidate-pair diagnostics for the failed path."));
       } else {
         this.publish();
       }
     };
+
     connection.oniceconnectionstatechange = () => {
       const state = connection.iceConnectionState;
       console.info("[ICE state]", state);
-      logIceDiagnostics(connection, state);
+      scheduleIceDiagnostics(connection, state);
 
       if (state === "failed") {
-        this.fail(new Error("ICE connectivity checks failed. Check STUN/TURN reachability."));
+        this.fail(new Error("ICE connectivity checks failed. Inspect requestsSent/responsesReceived and candidate addresses in the ICE diagnostics."));
       }
     };
+
     connection.ondatachannel = (event) => this.attachChannel(event.channel);
     if (initiator) {
       this.attachChannel(connection.createDataChannel("p2p-file-transfer", { ordered: true }));
@@ -520,6 +742,7 @@ export class InternetPeerSession {
       await this.waitIce();
       const sdp = this.pc.localDescription?.sdp;
       if (!sdp) throw new Error("WebRTC did not produce an SDP offer.");
+      logSdpIceCandidates(this.pc, "offer ready to send");
       await this.sendSignal("offer", { sdp });
       this.publish();
     } catch (error) {
@@ -531,10 +754,18 @@ export class InternetPeerSession {
 
   private async sendSignal(type: string, payload: Record<string, unknown>): Promise<void> {
     if (!this.remotePeerId) throw new Error("The other peer has not joined the room.");
+    const sdp = typeof payload.sdp === "string" ? payload.sdp : undefined;
+    const candidateRows = readSdpCandidates(sdp);
     await this.request("/v1/rooms/" + this.roomId + "/messages", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ toPeerId: this.remotePeerId, type, payload })
+    });
+    console.info("[Signaling] Sent WebRTC message", {
+      type,
+      toPeerId: this.remotePeerId,
+      sdpCandidateCount: sdp ? candidateRows.length : undefined,
+      sdpCandidateTypes: sdp ? summarizeCandidateTypes(candidateRows) : undefined
     });
   }
 
@@ -581,20 +812,33 @@ export class InternetPeerSession {
     if (!this.remotePeerId) this.remotePeerId = message.fromPeerId;
     if (message.fromPeerId !== this.remotePeerId) return;
 
+    const incomingSdp = typeof message.payload.sdp === "string" ? message.payload.sdp : undefined;
+    const incomingCandidates = readSdpCandidates(incomingSdp);
+    console.info("[Signaling] Received WebRTC message", {
+      type: message.type,
+      sequence: message.sequence,
+      fromPeerId: message.fromPeerId,
+      sdpCandidateCount: incomingSdp ? incomingCandidates.length : undefined,
+      sdpCandidateTypes: incomingSdp ? summarizeCandidateTypes(incomingCandidates) : undefined
+    });
+
     if (message.type === "peer-joined") {
       await this.makeOffer();
     } else if (message.type === "offer") {
       if (!this.pc || typeof message.payload.sdp !== "string") throw new Error("Received an invalid WebRTC offer.");
       await this.pc.setRemoteDescription({ type: "offer", sdp: message.payload.sdp });
+      logSdpIceCandidates(this.pc, "remote offer applied");
       await this.pc.setLocalDescription(await this.pc.createAnswer());
       await this.waitIce();
       const sdp = this.pc.localDescription?.sdp;
       if (!sdp) throw new Error("WebRTC did not produce an SDP answer.");
+      logSdpIceCandidates(this.pc, "answer ready to send");
       await this.sendSignal("answer", { sdp });
       await this.updateSafetyCode();
     } else if (message.type === "answer") {
       if (!this.pc || typeof message.payload.sdp !== "string") throw new Error("Received an invalid WebRTC answer.");
       await this.pc.setRemoteDescription({ type: "answer", sdp: message.payload.sdp });
+      logSdpIceCandidates(this.pc, "remote answer applied");
       await this.updateSafetyCode();
     } else if (message.type === "hangup" || message.type === "peer-left") {
       await this.close(false);
