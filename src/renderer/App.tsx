@@ -206,8 +206,35 @@ function App() {
   );
   const internetSession = useRef<InternetPeerSession | null>(null);
 
+  const internetHistoryPersistRef = useRef<{
+    recordId: string;
+    status: InternetTransferProgress["status"];
+    transferredBytes: number;
+    persistedAt: number;
+  } | null>(null);
+
   useEffect(() => {
+    const latest = internetTransfers[0];
+    const previous = internetHistoryPersistRef.current;
+    const shouldPersist =
+      !latest ||
+      !previous ||
+      latest.recordId !== previous.recordId ||
+      latest.status !== previous.status ||
+      Math.abs(latest.transferredBytes - previous.transferredBytes) >= 1024 * 1024 ||
+      Date.now() - previous.persistedAt >= 1_000;
+
+    if (!shouldPersist) return;
+
     saveInternetTransferHistory(internetTransfers);
+    internetHistoryPersistRef.current = latest
+      ? {
+          recordId: latest.recordId,
+          status: latest.status,
+          transferredBytes: latest.transferredBytes,
+          persistedAt: Date.now(),
+        }
+      : null;
   }, [internetTransfers]);
 
   const addActivity = useCallback(
