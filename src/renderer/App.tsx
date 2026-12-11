@@ -52,6 +52,104 @@ interface RecentPeerEndpoint {
 }
 
 const DEFAULT_P2P_LISTENING_PORT = 37_611;
+const SIGNALING_URL =
+  import.meta.env.VITE_SIGNALING_URL?.trim() ||
+  "https://p2p-file-sharing-signaling.p2p-share-vn.workers.dev";
+const INTERNET_TRANSFER_HISTORY_KEY = "p2p-file-sharing.internet-transfer-history";
+const MAX_INTERNET_TRANSFER_HISTORY = 100;
+
+interface InternetTransferRecord extends InternetTransferProgress {
+  recordId: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+function isTerminalInternetTransfer(status: InternetTransferProgress["status"]): boolean {
+  return ["COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED"].includes(status);
+}
+
+function loadInternetTransferHistory(): InternetTransferRecord[] {
+  try {
+    const raw = window.localStorage.getItem(INTERNET_TRANSFER_HISTORY_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+
+    const now = new Date().toISOString();
+    return parsed
+      .filter((item): item is Record<string, unknown> => !!item && typeof item === "object")
+      .filter((item) =>
+        typeof item.recordId === "string" &&
+        typeof item.transferId === "string" &&
+        typeof item.fileName === "string" &&
+        (item.direction === "SENDING" || item.direction === "RECEIVING") &&
+        Number.isSafeInteger(item.transferredBytes) &&
+        Number.isSafeInteger(item.totalBytes) &&
+        typeof item.status === "string" &&
+        ["OFFERED", "TRANSFERRING", "COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED"].includes(item.status) &&
+        typeof item.detail === "string"
+      )
+      .slice(0, MAX_INTERNET_TRANSFER_HISTORY)
+      .map((item) => {
+        const interrupted = item.status === "OFFERED" || item.status === "TRANSFERRING";
+        return {
+          recordId: item.recordId as string,
+          transferId: item.transferId as string,
+          fileName: item.fileName as string,
+          direction: item.direction as InternetTransferProgress["direction"],
+          transferredBytes: Math.max(0, item.transferredBytes as number),
+          totalBytes: Math.max(0, item.totalBytes as number),
+          status: interrupted ? "INTERRUPTED" : item.status as InternetTransferProgress["status"],
+          detail: interrupted
+            ? "The application was closed before this transfer finished."
+            : item.detail as string,
+          createdAt: typeof item.createdAt === "string" ? item.createdAt : now,
+          updatedAt: interrupted ? now : typeof item.updatedAt === "string" ? item.updatedAt : now,
+        };
+      });
+  } catch {
+    return [];
+  }
+}
+
+function saveInternetTransferHistory(history: InternetTransferRecord[]): void {
+  try {
+    window.localStorage.setItem(
+      INTERNET_TRANSFER_HISTORY_KEY,
+      JSON.stringify(history.slice(0, MAX_INTERNET_TRANSFER_HISTORY)),
+    );
+  } catch {
+    // The live transfer remains functional when local history storage is unavailable.
+  }
+}
+
+function mergeInternetTransferHistory(
+  current: InternetTransferRecord[],
+  progress: InternetTransferProgress,
+): InternetTransferRecord[] {
+  const now = new Date().toISOString();
+  const existingIndex = current.findIndex((item) =>
+    item.transferId === progress.transferId &&
+    item.direction === progress.direction &&
+    !isTerminalInternetTransfer(item.status)
+  );
+
+  if (existingIndex >= 0) {
+    const next = [...current];
+    const existing = next[existingIndex];
+    if (!existing) return current;
+    next[existingIndex] = { ...existing, ...progress, updatedAt: now };
+    return next.slice(0, MAX_INTERNET_TRANSFER_HISTORY);
+  }
+
+  const record: InternetTransferRecord = {
+    ...progress,
+    recordId: crypto.randomUUID(),
+    createdAt: now,
+    updatedAt: now,
+  };
+  return [record, ...current].slice(0, MAX_INTERNET_TRANSFER_HISTORY);
+}
 
 function App() {
   const [backend, setBackend] = useState<BackendStatusSnapshot>({
@@ -89,9 +187,6 @@ function App() {
     kind: "success" | "error" | "info";
     message: string;
   } | null>(null);
-  const [signalingUrl, setSignalingUrl] = useState(
-    import.meta.env.VITE_SIGNALING_URL ?? "",
-  );
   const [inviteInput, setInviteInput] = useState("");
   const [internetState, setInternetState] = useState<InternetSessionSnapshot>({
     status: "IDLE",
@@ -106,7 +201,41 @@ function App() {
     useState<InternetIncomingFileOffer | null>(null);
   const [internetProgress, setInternetProgress] =
     useState<InternetTransferProgress | null>(null);
+  const [internetTransfers, setInternetTransfers] = useState<InternetTransferRecord[]>(
+    loadInternetTransferHistory,
+  );
   const internetSession = useRef<InternetPeerSession | null>(null);
+
+  const internetHistoryPersistRef = useRef<{
+    recordId: string;
+    status: InternetTransferProgress["status"];
+    transferredBytes: number;
+    persistedAt: number;
+  } | null>(null);
+
+  useEffect(() => {
+    const latest = internetTransfers[0];
+    const previous = internetHistoryPersistRef.current;
+    const shouldPersist =
+      !latest ||
+      !previous ||
+      latest.recordId !== previous.recordId ||
+      latest.status !== previous.status ||
+      Math.abs(latest.transferredBytes - previous.transferredBytes) >= 1024 * 1024 ||
+      Date.now() - previous.persistedAt >= 1_000;
+
+    if (!shouldPersist) return;
+
+    saveInternetTransferHistory(internetTransfers);
+    internetHistoryPersistRef.current = latest
+      ? {
+          recordId: latest.recordId,
+          status: latest.status,
+          transferredBytes: latest.transferredBytes,
+          persistedAt: Date.now(),
+        }
+      : null;
+  }, [internetTransfers]);
 
   const addActivity = useCallback(
     (
@@ -628,6 +757,8 @@ function App() {
       );
     }
 
+    setInternetProgress(null);
+    setIncomingInternetFile(null);
     const session = new InternetPeerSession(
       peer.peerId,
       {
@@ -649,7 +780,14 @@ function App() {
       {
         onState: setInternetState,
         onIncomingFile: setIncomingInternetFile,
-        onProgress: setInternetProgress,
+        onProgress: (progress) => {
+          setInternetProgress(progress);
+          if (progress) {
+            setInternetTransfers((current) =>
+              mergeInternetTransferHistory(current, progress),
+            );
+          }
+        },
         onError: (message) =>
           addActivity(message, "WARN", undefined, undefined, "INTERNET"),
       },
@@ -661,7 +799,7 @@ function App() {
   const handleCreateInternetInvite = () => {
     void runAction("internet-create", async () => {
       const session = createInternetSession();
-      const invite = await session.createInvite(signalingUrl);
+      const invite = await session.createInvite(SIGNALING_URL);
       setNotice({
         kind: "success",
         message:
@@ -747,7 +885,6 @@ function App() {
         detail: "Internet peer session closed.",
       });
       setIncomingInternetFile(null);
-      setInternetProgress(null);
     });
   };
 
@@ -763,13 +900,18 @@ function App() {
       settings: "Preferences",
     } as const
   )[activePage];
-  const activeTransferCount = transfers.filter(
-    (item) =>
-      !["COMPLETED", "FAILED", "CANCELLED", "PAUSED"].includes(item.status),
-  ).length;
-  const completedTransfers = transfers.filter(
-    (item) => item.status === "COMPLETED",
-  ).length;
+  const activeTransferCount =
+    transfers.filter(
+      (item) =>
+        !["COMPLETED", "FAILED", "CANCELLED", "PAUSED"].includes(item.status),
+    ).length +
+    internetTransfers.filter((item) =>
+      ["OFFERED", "TRANSFERRING"].includes(item.status),
+    ).length;
+  const completedTransfers =
+    transfers.filter((item) => item.status === "COMPLETED").length +
+    internetTransfers.filter((item) => item.status === "COMPLETED").length;
+  const totalTransferCount = transfers.length + internetTransfers.length;
 
   return (
     <div className="mesh-app">
@@ -1760,19 +1902,7 @@ function App() {
                   the other person over a separate trusted channel before
                   sharing files.
                 </div>
-                <label className="field-full">
-                  Signaling HTTPS URL
-                  <input
-                    value={signalingUrl}
-                    onChange={(event) => setSignalingUrl(event.target.value)}
-                    placeholder="https://signal.example.com"
-                    disabled={
-                      internetState.status !== "IDLE" &&
-                      internetState.status !== "CLOSED" &&
-                      internetState.status !== "FAILED"
-                    }
-                  />
-                </label>
+                <p className="hint">Signaling is configured automatically by Mesh. No server URL needs to be entered.</p>
                 <div className="two-column invite-columns">
                   <div className="invite-panel">
                     <h3>Create an invite</h3>
@@ -1972,8 +2102,8 @@ function App() {
                     <Icon name="transfer" />
                   </span>
                   <span>
-                    <b>{transfers.length}</b>
-                    <small>Total tasks</small>
+                    <b>{totalTransferCount}</b>
+                    <small>Total transfers</small>
                   </span>
                 </div>
                 <div className="stat-card">
@@ -2166,46 +2296,65 @@ function App() {
                   })}
                 </section>
               )}
-              {internetProgress && (
-                <section className="surface">
-                  <div className="surface-heading">
+              <section className="surface">
+                <div className="surface-heading">
+                  <div>
+                    <h2>Internet transfer</h2>
+                    <p>Incoming and outgoing WebRTC DataChannel transfers, including completed and interrupted files.</p>
+                  </div>
+                  <button
+                    className="button secondary small"
+                    onClick={() => setInternetTransfers([])}
+                    disabled={internetTransfers.length === 0}
+                  >
+                    Clear history
+                  </button>
+                </div>
+                {internetTransfers.length === 0 ? (
+                  <Empty
+                    icon="transfer"
+                    title="No Internet transfers yet"
+                    detail="Files sent or received through verified Internet sessions will appear here."
+                  />
+                ) : (
+                  <div className="transfer-list">
+                    {internetTransfers.map((transfer) => (
+                      <TransferProgressCard
+                        key={transfer.recordId}
+                        progress={transfer}
+                        onCancel={handleCancelInternetTransfer}
+                      />
+                    ))}
+                  </div>
+                )}
+                {incomingInternetFile && (
+                  <div className="incoming-offer">
+                    <Icon name="file" />
                     <div>
-                      <h2>Internet transfer</h2>
-                      <p>WebRTC DataChannel transfer progress.</p>
+                      <b>{incomingInternetFile.fileName}</b>
+                      <small>
+                        {formatBytes(incomingInternetFile.size)} · Incoming file offer
+                      </small>
+                    </div>
+                    <div className="row-actions">
+                      <button
+                        className="button primary small"
+                        onClick={handleAcceptInternetFile}
+                        disabled={!!busy["internet-accept-file"]}
+                      >
+                        Accept
+                      </button>
+                      <button
+                        className="button secondary small"
+                        onClick={handleRejectInternetFile}
+                        disabled={!!busy["internet-reject-file"]}
+                      >
+                        Decline
+                      </button>
                     </div>
                   </div>
-                  <TransferProgressCard
-                    progress={internetProgress}
-                    onCancel={handleCancelInternetTransfer}
-                  />
-                  {incomingInternetFile && (
-                    <div className="incoming-offer">
-                      <Icon name="file" />
-                      <div>
-                        <b>{incomingInternetFile.fileName}</b>
-                        <small>
-                          {formatBytes(incomingInternetFile.size)} · Incoming
-                          file offer
-                        </small>
-                      </div>
-                      <div className="row-actions">
-                        <button
-                          className="button primary small"
-                          onClick={handleAcceptInternetFile}
-                        >
-                          Accept
-                        </button>
-                        <button
-                          className="button secondary small"
-                          onClick={handleRejectInternetFile}
-                        >
-                          Decline
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </section>
-              )}
+                )}
+              </section>}
             </div>
           )}
 
@@ -2419,19 +2568,7 @@ function App() {
                   </div>
                   <span className="count-chip">WebRTC / ICE / TURN</span>
                 </div>
-                <label className="field-full">
-                  Signaling HTTPS URL
-                  <input
-                    value={signalingUrl}
-                    onChange={(event) => setSignalingUrl(event.target.value)}
-                    placeholder="https://signal.example.com"
-                    disabled={
-                      internetState.status !== "IDLE" &&
-                      internetState.status !== "CLOSED" &&
-                      internetState.status !== "FAILED"
-                    }
-                  />
-                </label>
+                <p className="hint">Signaling is configured automatically by Mesh. No server URL needs to be entered.</p>
                 <p className="hint">
                   Do not put TURN shared secrets or server credentials in this
                   field.
@@ -2880,7 +3017,9 @@ function TransferProgressCard({
             {progress.status}
           </span>
         </div>
-        <small>{progress.detail}</small>
+        <small>
+          {progress.direction === "SENDING" ? "Outgoing" : "Incoming"} · WebRTC DataChannel · {progress.detail}
+        </small>
         <div className="progress-track">
           <div
             className="progress-fill"
@@ -2892,7 +3031,7 @@ function TransferProgressCard({
             {formatBytes(progress.transferredBytes)} of{" "}
             {formatBytes(progress.totalBytes)} · {percent.toFixed(1)}%
           </span>
-          {progress.status !== "COMPLETED" && (
+          {["OFFERED", "TRANSFERRING"].includes(progress.status) && (
             <button className="text-link danger" onClick={onCancel}>
               Cancel
             </button>
