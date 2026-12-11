@@ -487,6 +487,7 @@ export class InternetPeerSession {
   private pendingChunk: { id: string; offset: number; length: number } | null = null;
   private localDescriptionSignaled = false;
   private pendingLocalCandidates: Array<RTCIceCandidateInit | null> = [];
+  private localCandidateSendQueue: Promise<void> = Promise.resolve();
   private signalSendQueue: Promise<void> = Promise.resolve();
 
   constructor(peerId: string, files: FileAdapter, callbacks: Callbacks) {
@@ -766,20 +767,28 @@ export class InternetPeerSession {
     await pending;
   }
 
+  private enqueueLocalIceCandidate(candidate: RTCIceCandidateInit | null): Promise<void> {
+    const pending = this.localCandidateSendQueue.then(() =>
+      this.sendSignal("ice-candidate", { candidate })
+    );
+    this.localCandidateSendQueue = pending.catch(() => undefined);
+    return pending;
+  }
+
   private queueLocalIceCandidate(candidate: RTCIceCandidateInit | null): void {
     if (!this.localDescriptionSignaled) {
       this.pendingLocalCandidates.push(candidate);
       return;
     }
-    void this.sendSignal("ice-candidate", { candidate }).catch((error: unknown) => this.fail(error));
+    void this.enqueueLocalIceCandidate(candidate).catch((error: unknown) => this.fail(error));
   }
 
   private async flushPendingLocalCandidates(): Promise<void> {
     this.localDescriptionSignaled = true;
     const candidates = this.pendingLocalCandidates.splice(0);
-    for (const candidate of candidates) {
-      await this.sendSignal("ice-candidate", { candidate });
-    }
+    // Enqueue the complete pre-SDP batch synchronously to preserve ICE event order.
+    const sends = candidates.map((candidate) => this.enqueueLocalIceCandidate(candidate));
+    await Promise.all(sends);
   }
 
   private async addRemoteIceCandidate(value: unknown): Promise<void> {
