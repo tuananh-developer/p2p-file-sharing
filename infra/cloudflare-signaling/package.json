@@ -7,6 +7,8 @@
     "dev": "pnpm dlx wrangler@latest dev --config wrangler.jsonc",
     "deploy": "pnpm dlx wrangler@latest deploy --config wrangler.jsonc",
     "secret:turn": "pnpm dlx wrangler@latest secret put TURN_SHARED_SECRET --config wrangler.jsonc",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "secret:turn-username": "pnpm dlx wrangler@latest secret put TURN_USERNAME --config wrangler.jsonc",
+    "secret:turn-password": "pnpm dlx wrangler@latest secret put TURN_PASSWORD --config wrangler.jsonc"
   }
 }

@@ -121,6 +121,52 @@ test("rejects invalid recipients and oversized signaling payloads", async () => 
   assert.equal(oversized.status, 413);
 });
 
+test("returns ExpressTURN long-term credentials to an authorized room member", async () => {
+  const urls = [
+    "turn:free.expressturn.com:3478?transport=udp",
+    "turn:free.expressturn.com:3478?transport=tcp"
+  ];
+  const e = env({
+    TURN_URLS: urls.join(","),
+    TURN_USERNAME: "express-turn-test-user",
+    TURN_PASSWORD: "express-turn-test-password"
+  });
+  const room = await createRoom(e);
+  await joinRoom(e, room);
+
+  const result = await worker.fetch(request(`/v1/rooms/${room.roomId}/turn-credentials`, {
+    method: "POST", headers: auth(room, B)
+  }), e);
+  assert.equal(result.status, 200);
+
+  const body = await result.json();
+  assert.equal(body.turnAvailable, true);
+  assert.equal(body.authType, "long-term");
+  assert.equal(body.expiresAt, null);
+  assert.ok(body.iceServers.some(server => server.urls === "stun:stun.example.test:3478"));
+  const turnServer = body.iceServers.find(server => Array.isArray(server.urls));
+  assert.deepEqual(turnServer.urls, urls);
+  assert.equal(turnServer.username, "express-turn-test-user");
+  assert.equal(turnServer.credential, "express-turn-test-password");
+  assert.equal(turnServer.credentialType, "password");
+});
+
+test("rejects incomplete ExpressTURN configuration instead of silently omitting TURN", async () => {
+  const e = env({
+    TURN_URLS: "turn:free.expressturn.com:3478?transport=udp",
+    TURN_USERNAME: "express-turn-test-user"
+  });
+  const room = await createRoom(e);
+  await joinRoom(e, room);
+
+  const result = await worker.fetch(request(`/v1/rooms/${room.roomId}/turn-credentials`, {
+    method: "POST", headers: auth(room, B)
+  }), e);
+  assert.equal(result.status, 503);
+  const body = await result.json();
+  assert.equal(body.error.code, "TURN_CONFIGURATION_INCOMPLETE");
+});
+
 test("returns STUN-only by default and short-lived TURN REST credentials when configured", async () => {
   const e = env({
     TURN_SHARED_SECRET: "turn-shared-secret",

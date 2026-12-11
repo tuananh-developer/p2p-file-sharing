@@ -137,6 +137,44 @@ function withCors(response, origin) {
 async function turnConfig(peer, env) {
   const stun = typeof env.STUN_URL === "string" ? env.STUN_URL : "stun:stun.l.google.com:19302";
   const iceServers = stun ? [{ urls: stun }] : [];
+
+  // ExpressTURN Free uses long-term username/password credentials.
+  // These values are stored as Worker secrets and returned only to an
+  // authenticated member of the short-lived rendezvous room.
+  const turnUrls = typeof env.TURN_URLS === "string"
+    ? env.TURN_URLS.split(",").map(value => value.trim()).filter(Boolean)
+    : [];
+  const turnUsername = typeof env.TURN_USERNAME === "string" ? env.TURN_USERNAME.trim() : "";
+  const turnPassword = typeof env.TURN_PASSWORD === "string" ? env.TURN_PASSWORD : "";
+  const hasStaticTurnConfig = turnUrls.length > 0 || turnUsername.length > 0 || turnPassword.length > 0;
+
+  if (hasStaticTurnConfig) {
+    if (!turnUrls.length || !turnUsername || !turnPassword) {
+      throw new HttpError(
+        503,
+        "TURN_CONFIGURATION_INCOMPLETE",
+        "Configure TURN_URLS, TURN_USERNAME and TURN_PASSWORD together."
+      );
+    }
+    if (turnUrls.some(value => !/^turns?:[^\s,]+$/i.test(value))) {
+      throw new HttpError(503, "TURN_URL_INVALID", "TURN_URLS must contain comma-separated turn: or turns: URLs.");
+    }
+
+    iceServers.push({
+      urls: turnUrls,
+      username: turnUsername,
+      credential: turnPassword,
+      credentialType: "password"
+    });
+    return {
+      iceServers,
+      turnAvailable: true,
+      authType: "long-term",
+      expiresAt: null
+    };
+  }
+
+  // Backward compatibility for self-hosted coturn using REST shared-secret auth.
   const secret = typeof env.TURN_SHARED_SECRET === "string" ? env.TURN_SHARED_SECRET : "";
   const host = typeof env.TURN_PUBLIC_HOST === "string" ? env.TURN_PUBLIC_HOST : "";
   if (!secret || !host) return { iceServers, turnAvailable: false, expiresAt: null };
@@ -158,6 +196,7 @@ async function turnConfig(peer, env) {
   return {
     iceServers,
     turnAvailable: true,
+    authType: "shared-secret",
     realm: typeof env.TURN_REALM === "string" && env.TURN_REALM ? env.TURN_REALM : host,
     expiresAt: expiresAt * 1000
   };
