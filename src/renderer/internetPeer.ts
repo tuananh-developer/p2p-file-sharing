@@ -289,6 +289,13 @@ function readSdpCandidates(sdp: string | undefined): IceCandidateLogRow[] {
     .filter((candidate): candidate is IceCandidateLogRow => candidate !== null);
 }
 
+function stripSdpCandidates(sdp: string): string {
+  return sdp
+    .split(/\r?\n/)
+    .filter((line) => !/^a=candidate:/i.test(line) && !/^a=end-of-candidates\s*$/i.test(line))
+    .join("\r\n");
+}
+
 function summarizeCandidateTypes(candidates: IceCandidateLogRow[]): Record<string, number> {
   return candidates.reduce<Record<string, number>>((counts, candidate) => {
     const type = candidate.candidateType ?? "unknown";
@@ -478,6 +485,9 @@ export class InternetPeerSession {
   private incoming: Incoming | null = null;
   private outgoing: Outgoing | null = null;
   private pendingChunk: { id: string; offset: number; length: number } | null = null;
+  private localDescriptionSignaled = false;
+  private pendingLocalCandidates: Array<RTCIceCandidateInit | null> = [];
+  private signalSendQueue: Promise<void> = Promise.resolve();
 
   constructor(peerId: string, files: FileAdapter, callbacks: Callbacks) {
     if (!/^[0-9a-f-]{36}$/i.test(peerId)) throw new Error("Local peer ID is invalid.");
@@ -633,6 +643,7 @@ export class InternetPeerSession {
     connection.onicecandidate = (event) => {
       if (!event.candidate) {
         console.info("[ICE local candidate event] End of candidate gathering.");
+        this.queueLocalIceCandidate(null);
         return;
       }
       console.info("[ICE local candidate event]", {
@@ -641,6 +652,7 @@ export class InternetPeerSession {
         usernameFragment: event.candidate.usernameFragment,
         ...parseIceCandidate(event.candidate.candidate)
       });
+      this.queueLocalIceCandidate(event.candidate.toJSON());
     };
 
     connection.onicecandidateerror = (event) => {
@@ -709,40 +721,17 @@ export class InternetPeerSession {
     };
   }
 
-  private waitIce(): Promise<void> {
-    const connection = this.pc;
-    if (!connection) return Promise.reject(new Error("WebRTC connection is unavailable."));
-    if (connection.iceGatheringState === "complete") return Promise.resolve();
-    return new Promise((resolve, reject) => {
-      const timeout = window.setTimeout(() => {
-        cleanup();
-        reject(new Error("ICE candidate gathering timed out after 25 seconds."));
-      }, 25_000);
-      const changed = () => {
-        if (connection.iceGatheringState === "complete") {
-          cleanup();
-          resolve();
-        }
-      };
-      const cleanup = () => {
-        window.clearTimeout(timeout);
-        connection.removeEventListener("icegatheringstatechange", changed);
-      };
-      connection.addEventListener("icegatheringstatechange", changed);
-      changed();
-    });
-  }
-
   private async makeOffer(): Promise<void> {
     if (this.offerStarted || !this.pc) return;
     this.offerStarted = true;
     try {
       await this.pc.setLocalDescription(await this.pc.createOffer());
-      await this.waitIce();
-      const sdp = this.pc.localDescription?.sdp;
-      if (!sdp) throw new Error("WebRTC did not produce an SDP offer.");
+      const localSdp = this.pc.localDescription?.sdp;
+      if (!localSdp) throw new Error("WebRTC did not produce an SDP offer.");
       logSdpIceCandidates(this.pc, "offer ready to send");
+      const sdp = stripSdpCandidates(localSdp);
       await this.sendSignal("offer", { sdp });
+      await this.flushPendingLocalCandidates();
       this.publish();
     } catch (error) {
       this.offerStarted = false;
@@ -753,18 +742,79 @@ export class InternetPeerSession {
 
   private async sendSignal(type: string, payload: Record<string, unknown>): Promise<void> {
     if (!this.remotePeerId) throw new Error("The other peer has not joined the room.");
-    const sdp = typeof payload.sdp === "string" ? payload.sdp : undefined;
-    const candidateRows = readSdpCandidates(sdp);
-    await this.request("/v1/rooms/" + this.roomId + "/messages", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ toPeerId: this.remotePeerId, type, payload })
-    });
-    console.info("[Signaling] Sent WebRTC message", {
-      type,
-      toPeerId: this.remotePeerId,
-      sdpCandidateCount: sdp ? candidateRows.length : undefined,
-      sdpCandidateTypes: sdp ? summarizeCandidateTypes(candidateRows) : undefined
+
+    const send = async () => {
+      const sdp = typeof payload.sdp === "string" ? payload.sdp : undefined;
+      const candidateRows = readSdpCandidates(sdp);
+      await this.request("/v1/rooms/" + this.roomId + "/messages", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ toPeerId: this.remotePeerId, type, payload })
+      });
+      console.info("[Signaling] Sent WebRTC message", {
+        type,
+        toPeerId: this.remotePeerId,
+        sdpCandidateCount: sdp ? candidateRows.length : undefined,
+        sdpCandidateTypes: sdp ? summarizeCandidateTypes(candidateRows) : undefined,
+        candidate: type === "ice-candidate" ? payload.candidate : undefined
+      });
+    };
+
+    // Serialize signaling writes so the offer/answer always precedes ICE candidates.
+    const pending = this.signalSendQueue.then(send);
+    this.signalSendQueue = pending.catch(() => undefined);
+    await pending;
+  }
+
+  private queueLocalIceCandidate(candidate: RTCIceCandidateInit | null): void {
+    if (!this.localDescriptionSignaled) {
+      this.pendingLocalCandidates.push(candidate);
+      return;
+    }
+    void this.sendSignal("ice-candidate", { candidate }).catch((error: unknown) => this.fail(error));
+  }
+
+  private async flushPendingLocalCandidates(): Promise<void> {
+    this.localDescriptionSignaled = true;
+    const candidates = this.pendingLocalCandidates.splice(0);
+    for (const candidate of candidates) {
+      await this.sendSignal("ice-candidate", { candidate });
+    }
+  }
+
+  private async addRemoteIceCandidate(value: unknown): Promise<void> {
+    const connection = this.pc;
+    if (!connection) throw new Error("Received an ICE candidate before the WebRTC connection was created.");
+
+    if (value === null) {
+      await connection.addIceCandidate(null);
+      console.info("[ICE remote candidate] End of remote candidate gathering.");
+      return;
+    }
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      throw new Error("Received an invalid remote ICE candidate payload.");
+    }
+
+    const candidate = value as Partial<RTCIceCandidateInit>;
+    if (typeof candidate.candidate !== "string") {
+      throw new Error("Received a remote ICE candidate without a candidate string.");
+    }
+
+    const init: RTCIceCandidateInit = { candidate: candidate.candidate };
+    if (typeof candidate.sdpMid === "string" || candidate.sdpMid === null) init.sdpMid = candidate.sdpMid;
+    if (typeof candidate.sdpMLineIndex === "number" || candidate.sdpMLineIndex === null) {
+      init.sdpMLineIndex = candidate.sdpMLineIndex;
+    }
+    if (typeof candidate.usernameFragment === "string" || candidate.usernameFragment === null) {
+      init.usernameFragment = candidate.usernameFragment;
+    }
+
+    await connection.addIceCandidate(init);
+    console.info("[ICE remote candidate] Added", {
+      ...parseIceCandidate(init.candidate),
+      sdpMid: init.sdpMid,
+      sdpMLineIndex: init.sdpMLineIndex,
+      usernameFragment: init.usernameFragment
     });
   }
 
@@ -828,17 +878,20 @@ export class InternetPeerSession {
       await this.pc.setRemoteDescription({ type: "offer", sdp: message.payload.sdp });
       logSdpIceCandidates(this.pc, "remote offer applied");
       await this.pc.setLocalDescription(await this.pc.createAnswer());
-      await this.waitIce();
-      const sdp = this.pc.localDescription?.sdp;
-      if (!sdp) throw new Error("WebRTC did not produce an SDP answer.");
+      const localSdp = this.pc.localDescription?.sdp;
+      if (!localSdp) throw new Error("WebRTC did not produce an SDP answer.");
       logSdpIceCandidates(this.pc, "answer ready to send");
+      const sdp = stripSdpCandidates(localSdp);
       await this.sendSignal("answer", { sdp });
+      await this.flushPendingLocalCandidates();
       await this.updateSafetyCode();
     } else if (message.type === "answer") {
       if (!this.pc || typeof message.payload.sdp !== "string") throw new Error("Received an invalid WebRTC answer.");
       await this.pc.setRemoteDescription({ type: "answer", sdp: message.payload.sdp });
       logSdpIceCandidates(this.pc, "remote answer applied");
       await this.updateSafetyCode();
+    } else if (message.type === "ice-candidate") {
+      await this.addRemoteIceCandidate(message.payload.candidate);
     } else if (message.type === "hangup" || message.type === "peer-left") {
       await this.close(false);
       this.callbacks.onError("The other peer left the Internet session.");
