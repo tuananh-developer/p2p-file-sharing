@@ -717,7 +717,7 @@ public final class PeerService implements AutoCloseable {
     private PeerConnection createConnection(Socket socket, FramedJsonChannel channel, UUID remotePeerId,
             String remoteHost, int remotePort, String remoteDeviceName, ConnectionDirection direction) {
         return new PeerConnection(socket, channel, remotePeerId, remoteHost, remotePort, remoteDeviceName,
-                direction, () -> connectionClosed(remotePeerId, socket), this::handleRemoteRequest, this.events,
+                direction, () -> connectionClosed(remotePeerId, socket), this::handleRemoteRequest,
                 new PeerConnection.FileProvider() {
                     @Override
                     public com.tanh.file_sharing.sharing.SharedFileSource openFile(String fileName) {
@@ -737,7 +737,7 @@ public final class PeerService implements AutoCloseable {
                         }
                         return sharedDirectoryService.openFileRange(fileName, expectedSize);
                     }
-                });
+                }, this.events);
     }
 
     private Map<String, Object> handleRemoteRequest(String operation, JsonNode payload) {
