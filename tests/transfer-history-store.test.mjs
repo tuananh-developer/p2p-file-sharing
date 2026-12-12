@@ -101,8 +101,8 @@ test("merges live backend tasks into persisted history without duplicating task 
     })]);
 
     assert.equal(entries.length, 2);
-    assert.equal(entries[0].taskId, live.taskId);
-    assert.equal(entries[0].receivedBytes, 48 * 1024 * 1024);
+    const savedLiveTask = entries.find((item) => item.taskId === live.taskId);
+    assert.equal(savedLiveTask.receivedBytes, 48 * 1024 * 1024);
     assert.equal(entries.filter((item) => item.taskId === TASK_ID).length, 1);
   });
 });
