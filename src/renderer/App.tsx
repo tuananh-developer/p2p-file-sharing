@@ -291,17 +291,19 @@ function App() {
       setDirectory(null);
       setLocalFiles([]);
       setTransfers([]);
+      setResumableDownloads([]);
       setSecurity(null);
       return;
     }
 
-    const [peerState, knownPeers, shareState, transferList, securityState] =
+    const [peerState, knownPeers, shareState, transferList, securityState, resumableList] =
       await Promise.all([
         window.p2p.peer.getStatus().catch(() => null),
         window.p2p.peer.list().catch(() => []),
         window.p2p.share.getDirectory().catch(() => null),
         window.p2p.transfer.list().catch(() => []),
         window.p2p.security.getStatus().catch(() => null),
+        window.p2p.transfer.listResumable(false).catch(() => []),
       ]);
 
     setPeer(peerState);
@@ -309,6 +311,7 @@ function App() {
     setDirectory(shareState);
     setTransfers(transferList);
     setSecurity(securityState);
+    setResumableDownloads(resumableList ?? []);
 
     if (shareState?.configured) {
       const files = await window.p2p.share.listLocalFiles().catch(() => []);
@@ -721,7 +724,7 @@ function App() {
     void runAction("transfer-resumable", async () => {
       const found = await window.p2p.transfer.listResumable();
       setResumableDownloads(found ?? []);
-      addActivity("Scanned the selected folder for interrupted downloads.");
+      addActivity("Scanned remembered download folders for interrupted downloads.");
       setNotice({
         kind: "info",
         message:
@@ -766,6 +769,18 @@ function App() {
       setNotice({
         kind: "success",
         message: "Transfer cancellation requested.",
+      });
+    });
+  };
+
+  const handleCancelUpload = (upload: UploadTransferSnapshot) => {
+    const actionId = "upload-cancel-" + upload.transferId;
+    void runAction(actionId, async () => {
+      await window.p2p.uploadTransfers.cancel(upload.transferId, upload.peerId);
+      setUploadTransfers(await window.p2p.uploadTransfers.list());
+      setNotice({
+        kind: "success",
+        message: "Upload stopped. The receiver can continue later from its verified ranges.",
       });
     });
   };
@@ -2177,31 +2192,43 @@ function App() {
                 <div className="surface-heading">
                   <div>
                     <h2>Download queue</h2>
-                    <p>Transfers handled by your peer connections.</p>
+                    <p>Downloads, saved partials and continuation controls.</p>
                   </div>
-                  <button
-                    className="button secondary small"
-                    onClick={() =>
-                      void runAction("transfer-refresh", async () => {
-                        const [downloads, uploads] = await Promise.all([
-                          window.p2p.transfer.list(),
-                          window.p2p.uploadTransfers.list(),
-                        ]);
-                        setTransfers(downloads);
-                        setUploadTransfers(uploads);
-                      })
-                    }
-                    disabled={backend.status !== "READY"}
-                  >
-                    <Icon name="refresh" />
-                    Refresh
-                  </button>
+                  <div className="row-actions">
+                    <button
+                      className="button secondary small"
+                      onClick={handleFindResumable}
+                      disabled={backend.status !== "READY" || !!busy["transfer-resumable"]}
+                    >
+                      <Icon name="search" />
+                      Scan for partials
+                    </button>
+                    <button
+                      className="button secondary small"
+                      onClick={() =>
+                        void runAction("transfer-refresh", async () => {
+                          const [downloads, uploads, partials] = await Promise.all([
+                            window.p2p.transfer.list(),
+                            window.p2p.uploadTransfers.list(),
+                            window.p2p.transfer.listResumable(false).catch(() => []),
+                          ]);
+                          setTransfers(downloads);
+                          setUploadTransfers(uploads);
+                          setResumableDownloads(partials ?? []);
+                        })
+                      }
+                      disabled={backend.status !== "READY"}
+                    >
+                      <Icon name="refresh" />
+                      Refresh
+                    </button>
+                  </div>
                 </div>
-                {transfers.length === 0 ? (
+                {transfers.length === 0 && resumableDownloads.length === 0 ? (
                   <Empty
                     icon="download"
                     title="No downloads yet"
-                    detail="Files you download from other devices will appear here."
+                    detail="Downloads and verified interrupted partials will appear here."
                     action="Browse shared files"
                     onAction={() => setActivePage("shared")}
                   />
@@ -2212,8 +2239,7 @@ function App() {
                         transfer.totalBytes > 0
                           ? Math.min(
                               100,
-                              (transfer.receivedBytes / transfer.totalBytes) *
-                                100,
+                              (transfer.receivedBytes / transfer.totalBytes) * 100,
                             )
                           : transfer.status === "COMPLETED"
                             ? 100
@@ -2224,6 +2250,9 @@ function App() {
                         "CANCELLED",
                         "PAUSED",
                       ].includes(transfer.status);
+                      const resumable = resumableDownloads.find(
+                        (item) => item.taskId === transfer.taskId,
+                      );
                       return (
                         <div className="transfer-row" key={transfer.taskId}>
                           <FileTypeIcon
@@ -2242,7 +2271,7 @@ function App() {
                                     : "")
                                 }
                               >
-                                {transfer.status}
+                                {resumable ? "PAUSED · READY" : transfer.status}
                               </span>
                             </div>
                             <small>{transfer.detail}</small>
@@ -2254,16 +2283,33 @@ function App() {
                             </div>
                             <div className="transfer-meta">
                               <span>
-                                {formatBytes(transfer.receivedBytes)} of{" "}
-                                {formatBytes(transfer.totalBytes)} ·{" "}
-                                {percent.toFixed(1)}%
+                                {formatBytes(resumable?.receivedBytes ?? transfer.receivedBytes)} of{" "}
+                                {formatBytes(transfer.totalBytes || resumable?.totalBytes || 0)} ·{" "}
+                                {(resumable
+                                  ? (resumable.totalBytes > 0
+                                    ? resumable.receivedBytes / resumable.totalBytes * 100
+                                    : 0)
+                                  : percent).toFixed(1)}%
+                                {resumable
+                                  ? " · " + resumable.completedChunks + "/" + resumable.totalChunks + " verified ranges"
+                                  : ""}
                               </span>
+                              {resumable && (
+                                <button
+                                  className="text-link"
+                                  onClick={() => handleResumeTransfer(transfer.taskId)}
+                                  disabled={
+                                    connectedPeers.length === 0 ||
+                                    !!busy["resume-" + transfer.taskId]
+                                  }
+                                >
+                                  Continue
+                                </button>
+                              )}
                               {!terminal && (
                                 <button
                                   className="text-link danger"
-                                  onClick={() =>
-                                    handleCancelTransfer(transfer.taskId)
-                                  }
+                                  onClick={() => handleCancelTransfer(transfer.taskId)}
                                   disabled={!!busy["cancel-" + transfer.taskId]}
                                 >
                                   Cancel
@@ -2274,6 +2320,45 @@ function App() {
                         </div>
                       );
                     })}
+                    {resumableDownloads
+                      .filter((item) => !transfers.some((transfer) => transfer.taskId === item.taskId))
+                      .map((item) => {
+                        const percent = item.totalBytes > 0
+                          ? Math.min(100, item.receivedBytes / item.totalBytes * 100)
+                          : 0;
+                        return (
+                          <div className="transfer-row" key={item.taskId}>
+                            <FileTypeIcon name={item.targetFileName} />
+                            <div className="transfer-main">
+                              <div className="transfer-top">
+                                <b>{item.targetFileName}</b>
+                                <span className="state-chip">PAUSED · READY</span>
+                              </div>
+                              <small>
+                                {item.completedChunks}/{item.totalChunks} verified ranges saved
+                              </small>
+                              <div className="progress-track">
+                                <div className="progress-fill" style={{ width: percent.toFixed(1) + "%" }} />
+                              </div>
+                              <div className="transfer-meta">
+                                <span>
+                                  {formatBytes(item.receivedBytes)} of {formatBytes(item.totalBytes)} · {percent.toFixed(1)}%
+                                </span>
+                                <button
+                                  className="text-link"
+                                  onClick={() => handleResumeTransfer(item.taskId)}
+                                  disabled={
+                                    connectedPeers.length === 0 ||
+                                    !!busy["resume-" + item.taskId]
+                                  }
+                                >
+                                  Continue
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
                   </div>
                 )}
               </section>
@@ -2294,74 +2379,16 @@ function App() {
                 ) : (
                   <div className="transfer-list">
                     {uploadTransfers.map((upload) => (
-                      <UploadTransferCard key={upload.transferId + ":" + upload.peerId} upload={upload} />
+                      <UploadTransferCard
+                        key={upload.transferId + ":" + upload.peerId}
+                        upload={upload}
+                        onCancel={() => handleCancelUpload(upload)}
+                        cancelDisabled={!!busy["upload-cancel-" + upload.transferId]}
+                      />
                     ))}
                   </div>
                 )}
               </section>
-              {resumableDownloads.length > 0 && (
-                <section className="surface">
-                  <div className="surface-heading">
-                    <div>
-                      <h2>Interrupted downloads</h2>
-                      <p>
-                        Continue a verified partial transfer from a matching
-                        source.
-                      </p>
-                    </div>
-                    <span className="count-chip">
-                      {resumableDownloads.length} available
-                    </span>
-                  </div>
-                  {resumableDownloads.map((item) => {
-                    const percent =
-                      item.totalBytes > 0
-                        ? Math.min(
-                            100,
-                            (item.receivedBytes / item.totalBytes) * 100,
-                          )
-                        : 0;
-                    return (
-                      <div className="transfer-row" key={item.taskId}>
-                        <FileTypeIcon name={item.targetFileName} />
-                        <div className="transfer-main">
-                          <div className="transfer-top">
-                            <b>{item.targetFileName}</b>
-                            <span className="state-chip">Paused</span>
-                          </div>
-                          <small>
-                            {item.completedChunks}/{item.totalChunks} verified
-                            ranges saved
-                          </small>
-                          <div className="progress-track">
-                            <div
-                              className="progress-fill"
-                              style={{ width: percent.toFixed(1) + "%" }}
-                            />
-                          </div>
-                          <div className="transfer-meta">
-                            <span>
-                              {formatBytes(item.receivedBytes)} of{" "}
-                              {formatBytes(item.totalBytes)} ·{" "}
-                              {percent.toFixed(1)}%
-                            </span>
-                            <button
-                              className="text-link"
-                              onClick={() => handleResumeTransfer(item.taskId)}
-                              disabled={
-                                connectedPeers.length === 0 ||
-                                !!busy["resume-" + item.taskId]
-                              }
-                            >
-                              Resume download
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </section>
-              )}
               <section className="surface">
                 <div className="surface-heading">
                   <div>
@@ -3273,7 +3300,15 @@ function mergeUploadTransferProgress(
     : item);
 }
 
-function UploadTransferCard({ upload }: { upload: UploadTransferSnapshot }) {
+function UploadTransferCard({
+  upload,
+  onCancel,
+  cancelDisabled,
+}: {
+  upload: UploadTransferSnapshot;
+  onCancel: () => void;
+  cancelDisabled: boolean;
+}) {
   const completed = upload.status === "COMPLETED";
   const percent = completed
     ? 100
@@ -3304,6 +3339,15 @@ function UploadTransferCard({ upload }: { upload: UploadTransferSnapshot }) {
               : formatBytes(upload.sentBytes) + " of " + formatBytes(upload.totalBytes) + " · " + percent.toFixed(1) + "%"}
           </span>
           <span>{new Date(upload.updatedAt).toLocaleString()}</span>
+          {upload.status === "TRANSFERRING" && (
+            <button
+              className="text-link danger"
+              onClick={onCancel}
+              disabled={cancelDisabled}
+            >
+              Stop upload
+            </button>
+          )}
         </div>
       </div>
     </div>
