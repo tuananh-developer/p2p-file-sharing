@@ -817,14 +817,12 @@ public final class PeerConnection {
                 channel.writeJson(PeerProtocol.fileChunk(
                         requestId, sequence++, Base64.getEncoder().encodeToString(bytes)));
                 sentBytes += length;
-                recordUploadProgress(upload, length);
             }
 
             if (sentBytes != source.size() || source.currentSize() != source.size()) {
                 throw new PeerException("FILE_CHANGED", "The source file changed during transfer.");
             }
             channel.writeJson(PeerProtocol.fileEnd(requestId, true, sentBytes, null, null));
-            publishUploadProgress(upload, true);
         } catch (PeerException exception) {
             if (metadataSent) {
                 writeFileEndError(requestId, sentBytes, exception.getCode(), exception.getMessage());
@@ -931,12 +929,14 @@ public final class PeerConnection {
                 channel.writeJson(PeerProtocol.fileChunk(
                         requestId, sequence++, Base64.getEncoder().encodeToString(bytes)));
                 sentBytes += length;
+                recordUploadProgress(upload, length);
             }
 
             if (sentBytes != requestedLength || source.currentSize() != expectedSize) {
                 throw new PeerException("FILE_CHANGED", "The source file changed during range transfer.");
             }
             channel.writeJson(PeerProtocol.fileEnd(requestId, true, sentBytes, null, null));
+            publishUploadProgress(upload, true);
         } catch (PeerException exception) {
             if (metadataSent) {
                 writeFileEndError(requestId, sentBytes, exception.getCode(), exception.getMessage());
