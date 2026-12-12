@@ -741,10 +741,10 @@ public final class PeerConnection {
         }
         try {
             Map<String, Object> data = requestHandler.handle(operation, payload);
-            channel.writeJson(PeerProtocol.successResponse(requestId, data));
             if (PeerProtocol.REQUEST_FILE_INFO.equals(operation)) {
                 beginUploadTransfer(payload, data);
             }
+            channel.writeJson(PeerProtocol.successResponse(requestId, data));
         } catch (PeerException exception) {
             writeErrorResponse(requestId, exception.getCode(), exception.getMessage());
         } catch (IOException exception) {
