@@ -8,5 +8,11 @@ public record RemotePeerSnapshot(
         int port,
         ConnectionDirection direction,
         ConnectionStatus status,
-        String connectedAt) {
+        String connectedAt,
+        String deviceName) {
+    public RemotePeerSnapshot(UUID peerId, String host, int port, ConnectionDirection direction,
+            ConnectionStatus status, String connectedAt) {
+        this(peerId, host, port, direction, status, connectedAt,
+                "Device-" + peerId.toString().substring(0, 8));
+    }
 }

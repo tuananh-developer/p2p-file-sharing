@@ -41,6 +41,9 @@ public final class CommandDispatcher {
             case "peer.disconnect" -> Map.of("peer",
                     peerService.disconnectPeer(requiredUuid(body, "peerId")));
             case "peer.status" -> Map.of("peer", peerService.getPeerStatus());
+            case "peer.getDeviceName" -> Map.of("deviceName", peerService.getDeviceName());
+            case "peer.setDeviceName" -> Map.of("deviceName",
+                    peerService.setDeviceName(requiredText(body, "deviceName")));
             case "peer.list" -> Map.of("peers", peerService.listPeers());
             case "security.status" -> Map.of("security", peerService.getSecuritySnapshot());
             case "security.trust" -> Map.of("security",

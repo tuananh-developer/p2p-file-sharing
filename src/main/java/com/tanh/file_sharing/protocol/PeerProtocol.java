@@ -23,25 +23,37 @@ public final class PeerProtocol {
     public static final String FILE_CHUNK = "fileChunk";
     public static final String FILE_END = "fileEnd";
     public static final String CANCEL_TRANSFER = "cancelTransfer";
+    public static final String TRANSFER_STATUS = "transferStatus";
+    private static final int MAX_DEVICE_NAME_LENGTH = 64;
 
     private PeerProtocol() {
     }
 
     public static Map<String, Object> handshake(UUID peerId, int listeningPort) {
+        return handshake(peerId, listeningPort, defaultDeviceName(peerId));
+    }
+
+    public static Map<String, Object> handshake(UUID peerId, int listeningPort, String deviceName) {
         Map<String, Object> frame = new LinkedHashMap<>();
         frame.put("type", HANDSHAKE);
         frame.put("protocolVersion", VERSION);
         frame.put("peerId", peerId.toString());
         frame.put("listeningPort", listeningPort);
+        frame.put("deviceName", requireDeviceName(deviceName));
         return frame;
     }
 
     public static Map<String, Object> handshakeAccepted(UUID peerId, int listeningPort) {
+        return handshakeAccepted(peerId, listeningPort, defaultDeviceName(peerId));
+    }
+
+    public static Map<String, Object> handshakeAccepted(UUID peerId, int listeningPort, String deviceName) {
         Map<String, Object> frame = new LinkedHashMap<>();
         frame.put("type", HANDSHAKE_ACCEPTED);
         frame.put("protocolVersion", VERSION);
         frame.put("peerId", peerId.toString());
         frame.put("listeningPort", listeningPort);
+        frame.put("deviceName", requireDeviceName(deviceName));
         return frame;
     }
 
@@ -144,7 +156,7 @@ public final class PeerProtocol {
         if (listeningPort < 1 || listeningPort > 65535) {
             throw new ProtocolException("HANDSHAKE_FAILED", "Handshake contains an invalid listeningPort.");
         }
-        return new HandshakeInfo(peerId, listeningPort);
+        return new HandshakeInfo(peerId, listeningPort, optionalDeviceName(frame, peerId));
     }
 
     public static HandshakeInfo parseHandshakeAccepted(JsonNode frame) throws ProtocolException {
@@ -171,7 +183,38 @@ public final class PeerProtocol {
         if (listeningPort < 1 || listeningPort > 65535) {
             throw new ProtocolException("HANDSHAKE_FAILED", "Remote peer returned an invalid listeningPort.");
         }
-        return new HandshakeInfo(peerId, listeningPort);
+        return new HandshakeInfo(peerId, listeningPort, optionalDeviceName(frame, peerId));
+    }
+
+    private static String optionalDeviceName(JsonNode frame, UUID peerId) throws ProtocolException {
+        JsonNode value = frame.get("deviceName");
+        if (value == null || value.isNull()) {
+            return defaultDeviceName(peerId);
+        }
+        if (!value.isTextual()) {
+            throw new ProtocolException("HANDSHAKE_FAILED", "Handshake contains an invalid deviceName.");
+        }
+        String name = value.asText().trim();
+        if (name.isEmpty() || name.length() > MAX_DEVICE_NAME_LENGTH
+                || name.chars().anyMatch(Character::isISOControl)) {
+            throw new ProtocolException("HANDSHAKE_FAILED", "Handshake contains an invalid deviceName.");
+        }
+        return name;
+    }
+
+    private static String requireDeviceName(String value) {
+        if (value == null) return "Unknown device";
+        String name = value.trim();
+        if (name.isEmpty() || name.length() > MAX_DEVICE_NAME_LENGTH
+                || name.chars().anyMatch(Character::isISOControl)) {
+            throw new IllegalArgumentException("Device name must contain 1 to 64 printable characters.");
+        }
+        return name;
+    }
+
+    private static String defaultDeviceName(UUID peerId) {
+        String suffix = peerId == null ? "unknown" : peerId.toString().substring(0, 8);
+        return "Device-" + suffix;
     }
 
     private static String text(JsonNode node, String field) throws ProtocolException {
@@ -190,6 +233,9 @@ public final class PeerProtocol {
         return value.asInt();
     }
 
-    public record HandshakeInfo(UUID peerId, int listeningPort) {
+    public record HandshakeInfo(UUID peerId, int listeningPort, String deviceName) {
+        public HandshakeInfo(UUID peerId, int listeningPort) {
+            this(peerId, listeningPort, defaultDeviceName(peerId));
+        }
     }
 }

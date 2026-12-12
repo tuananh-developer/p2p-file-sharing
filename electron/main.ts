@@ -11,11 +11,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
+import { hostname } from "node:os";
 import { JsonLineClient } from "./backend/JsonLineClient";
 import type { BackendEvent, BackendStatusSnapshot, InternetReceiveHandle, SharedDirectorySnapshot, TransferSnapshot } from "./shared/contracts";
+import { DeviceNameStore } from "./DeviceNameStore";
 import { InternetReceiveStore } from "./InternetReceiveStore";
 import { SharedDirectoryStore } from "./SharedDirectoryStore";
 import { TransferHistoryStore } from "./TransferHistoryStore";
+import { UploadHistoryStore } from "./UploadHistoryStore";
 
 const JAVA_MAIN_CLASS = "com.tanh.file_sharing.FileSharingApplication";
 const bridge = new JsonLineClient();
@@ -25,14 +28,44 @@ let backendStatus: BackendStatusSnapshot = { status: "STARTING" };
 let backendStart: Promise<BackendStatusSnapshot> | null = null;
 let isQuitting = false;
 let resumableDirectory: string | null = null;
+let deviceNameStore: DeviceNameStore | null = null;
 let sharedDirectoryStore: SharedDirectoryStore | null = null;
 let transferHistoryStore: TransferHistoryStore | null = null;
+let uploadHistoryStore: UploadHistoryStore | null = null;
+
+function getDeviceNameStore(): DeviceNameStore {
+  if (!deviceNameStore) {
+    deviceNameStore = new DeviceNameStore(join(app.getPath("userData"), "device-name.json"));
+  }
+  return deviceNameStore;
+}
+
+function getUploadHistoryStore(): UploadHistoryStore {
+  if (!uploadHistoryStore) {
+    uploadHistoryStore = new UploadHistoryStore(join(app.getPath("userData"), "upload-history.json"));
+  }
+  return uploadHistoryStore;
+}
 
 function getSharedDirectoryStore(): SharedDirectoryStore {
   if (!sharedDirectoryStore) {
     sharedDirectoryStore = new SharedDirectoryStore(join(app.getPath("userData"), "shared-directory.json"));
   }
   return sharedDirectoryStore;
+}
+
+async function getConfiguredDeviceName(): Promise<string> {
+  const saved = await getDeviceNameStore().getName();
+  if (saved) return saved;
+  const systemName = hostname().trim();
+  if (systemName && systemName.length <= 64 &&
+      !systemName.split("").some((character) => {
+        const code = character.charCodeAt(0);
+        return code < 32 || code === 127;
+      })) {
+    return systemName;
+  }
+  return "Local device";
 }
 
 function getTransferHistoryStore(): TransferHistoryStore {
@@ -292,6 +325,12 @@ bridge.on("event", (event: BackendEvent) => {
   } else if (event.event === "transferProgress") {
     void getTransferHistoryStore().recordProgress(event.data)
       .catch((error: unknown) => console.error("[Electron] Could not save LAN transfer progress:", error));
+  } else if (event.event === "uploadTransferStatusChanged") {
+    void getUploadHistoryStore().upsert(event.data)
+      .catch((error: unknown) => console.error("[Electron] Could not save LAN upload status:", error));
+  } else if (event.event === "uploadTransferProgress") {
+    void getUploadHistoryStore().recordProgress(event.data)
+      .catch((error: unknown) => console.error("[Electron] Could not save LAN upload progress:", error));
   }
 
   if (event.event === "backendStatusChanged") {
@@ -328,6 +367,11 @@ bridge.on("exit", (result: { code: number | null; signal: NodeJS.Signals | null;
   }
   publishEvent({ event: "backendProcessExited", data: result });
 });
+
+async function restoreSavedDeviceName(): Promise<void> {
+  const deviceName = await getConfiguredDeviceName();
+  await bridge.request("peer.setDeviceName", { deviceName });
+}
 
 async function restoreSavedSharedDirectory(): Promise<void> {
   const savedPath = await getSharedDirectoryStore().getPath();
@@ -385,6 +429,7 @@ async function startBackend(): Promise<BackendStatusSnapshot> {
       if (bridge.getState() !== "READY") {
         throw new Error("Java backend exited before the desktop bridge became ready.");
       }
+      await restoreSavedDeviceName();
       await restoreSavedSharedDirectory();
       setBackendStatus({ status: "READY" });
     } catch (error) {
@@ -505,6 +550,20 @@ function registerIpcHandlers(): void {
   ipcMain.handle("peer:list", async () => {
     const data = await command<{ peers: unknown[] }>("peer.list");
     return data.peers;
+  });
+
+  ipcMain.handle("peer:get-device-name", () => getConfiguredDeviceName());
+
+  ipcMain.handle("peer:set-device-name", async (_event, value: unknown) => {
+    const deviceName = requireText(value, "deviceName", 64);
+    if (deviceName.split("").some((character) => {
+      const code = character.charCodeAt(0);
+      return code < 32 || code === 127;
+    })) {
+      throw new Error("Device name cannot contain control characters.");
+    }
+    await command("peer.setDeviceName", { deviceName });
+    return getDeviceNameStore().setName(deviceName);
   });
 
   ipcMain.handle("peer:connect", async (_event, input: { host?: unknown; port?: unknown }) => {
@@ -654,6 +713,8 @@ function registerIpcHandlers(): void {
     const data = await command<{ transfers: TransferSnapshot[] }>("transfer.list");
     return getTransferHistoryStore().list(data.transfers);
   });
+
+  ipcMain.handle("upload-transfer:list", async () => getUploadHistoryStore().list());
 
   ipcMain.handle("transfer:list-resumable", async () => {
     requireBackendReady();
@@ -849,7 +910,10 @@ registerIpcHandlers();
 
 app.whenReady().then(async () => {
   installContentSecurityPolicy();
-  await getTransferHistoryStore().load();
+  await Promise.all([
+    getTransferHistoryStore().load(),
+    getUploadHistoryStore().load()
+  ]);
   await startBackend();
   createWindow();
 
@@ -878,7 +942,10 @@ app.on("before-quit", (event) => {
     .finally(async () => {
       await bridge.shutdown(25_000).catch((error: unknown) =>
         console.error("[Electron] Could not stop the Java backend cleanly:", error));
-      await transferHistoryStore?.flush();
+      await Promise.all([
+        transferHistoryStore?.flush(),
+        uploadHistoryStore?.flush()
+      ]);
       app.exit(0);
     });
 });

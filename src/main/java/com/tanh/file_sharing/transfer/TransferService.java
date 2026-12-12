@@ -40,6 +40,7 @@ import com.tanh.file_sharing.model.TransferSnapshot;
 import com.tanh.file_sharing.model.TransferStatus;
 import com.tanh.file_sharing.peer.PeerConnection;
 import com.tanh.file_sharing.peer.PeerException;
+import com.tanh.file_sharing.protocol.PeerProtocol;
 import com.tanh.file_sharing.sharing.SharedDirectoryService;
 
 /**
@@ -407,6 +408,7 @@ public final class TransferService implements AutoCloseable {
                 markFailed(task, "INTERNAL_ERROR: The download could not be completed.");
             }
         } finally {
+            notifyRemoteTransferStatus(task);
             if (task.status != TransferStatus.COMPLETED && task.status != TransferStatus.PAUSED) {
                 deletePartQuietly(task.partPath);
                 deletePartQuietly(task.resumeManifestPath);
@@ -416,6 +418,29 @@ public final class TransferService implements AutoCloseable {
                 task.worker = null;
             }
             task.finished.countDown();
+        }
+    }
+
+    private void notifyRemoteTransferStatus(DownloadTask task) {
+        if (task.candidatePeerIds.isEmpty() || !task.status.isTerminal()) return;
+        for (UUID peerId : task.candidatePeerIds) {
+            PeerConnection connection = connectionLookup.apply(peerId);
+            if (connection == null || connection.isClosed()) continue;
+            boolean selectedSource = task.sourcePeerIds.contains(peerId);
+            String remoteStatus = selectedSource ? task.status.name() : "CANCELLED";
+            String remoteDetail = selectedSource
+                    ? (task.detail == null ? "Transfer finished." : task.detail)
+                    : "This peer was not selected as a source for the download.";
+            Map<String, Object> payload = Map.of(
+                    "transferId", task.taskId.toString(),
+                    "fileName", task.fileName,
+                    "status", remoteStatus,
+                    "detail", remoteDetail);
+            try {
+                connection.sendRequest(PeerProtocol.TRANSFER_STATUS, payload, 1_500);
+            } catch (RuntimeException exception) {
+                LOGGER.fine("Could not report transfer status to peer " + peerId + ": " + exception.getMessage());
+            }
         }
     }
 
@@ -484,7 +509,7 @@ public final class TransferService implements AutoCloseable {
                     return new PeerSourceInfo(peerId, null, "Peer is no longer connected.");
                 }
                 try {
-                    PeerConnection.FileMetadata metadata = connection.requestFileInfo(task.fileName);
+                    PeerConnection.FileMetadata metadata = connection.requestFileInfo(task.fileName, task.taskId);
                     if (!task.fileName.equals(metadata.fileName())) {
                         return new PeerSourceInfo(peerId, null, "Peer returned a different file name.");
                     }
@@ -672,7 +697,7 @@ public final class TransferService implements AutoCloseable {
 
             try {
                 long[] nextWritePosition = { offset };
-                connection.downloadFileRange(metadata, offset, length, new PeerConnection.DownloadSink() {
+                connection.downloadFileRange(task.taskId, metadata, offset, length, new PeerConnection.DownloadSink() {
                     @Override
                     public void onMetadata(PeerConnection.FileMetadata received) {
                         if (!metadata.equals(received)) {
@@ -1039,6 +1064,7 @@ public final class TransferService implements AutoCloseable {
         private final Object progressLock = new Object();
         private final UUID taskId;
         private final UUID peerId;
+        private final List<UUID> candidatePeerIds;
         private volatile List<UUID> sourcePeerIds;
         private final boolean multiSource;
         private final String fileName;
@@ -1074,6 +1100,7 @@ public final class TransferService implements AutoCloseable {
                 ResumeManifestStore.Manifest resumeManifest, Path resumeManifestPath) {
             this.taskId = taskId;
             this.peerId = peerIds.getFirst();
+            this.candidatePeerIds = List.copyOf(peerIds);
             this.sourcePeerIds = List.copyOf(peerIds);
             this.multiSource = multiSource;
             this.fileName = fileName;

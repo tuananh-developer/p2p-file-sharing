@@ -35,6 +35,7 @@ export interface RemotePeerSnapshot {
   direction: "INCOMING" | "OUTGOING";
   status: "CONNECTING" | "CONNECTED" | "DISCONNECTED";
   connectedAt: string;
+  deviceName: string;
 }
 
 export interface SharedDirectorySnapshot {
@@ -104,6 +105,28 @@ export interface TransferSnapshot {
   completedChunks?: number;
 }
 
+export type UploadTransferStatus =
+  | "TRANSFERRING"
+  | "COMPLETED"
+  | "FAILED"
+  | "CANCELLED"
+  | "PAUSED"
+  | "INTERRUPTED";
+
+export interface UploadTransferSnapshot {
+  transferId: string;
+  peerId: string;
+  peerName: string;
+  peerHost: string;
+  fileName: string;
+  sentBytes: number;
+  totalBytes: number;
+  status: UploadTransferStatus;
+  detail: string;
+  startedAt: string;
+  updatedAt: string;
+}
+
 export interface InternetSharedFileHandle {
   handleId: string;
   fileName: string;
@@ -135,6 +158,8 @@ export interface P2PBridgeApi {
     list(): Promise<RemotePeerSnapshot[]>;
     connect(input: { host: string; port: number }): Promise<RemotePeerSnapshot>;
     disconnect(peerId: string): Promise<RemotePeerSnapshot>;
+    getDeviceName(): Promise<string>;
+    setDeviceName(name: string): Promise<string>;
   };
   share: {
     chooseAndSetDirectory(): Promise<SharedDirectorySnapshot | null>;
@@ -157,6 +182,9 @@ export interface P2PBridgeApi {
     list(): Promise<TransferSnapshot[]>;
     listResumable(): Promise<ResumableDownloadSnapshot[] | null>;
     resume(taskId: string, peerIds: string[]): Promise<DownloadAccepted>;
+  };
+  uploadTransfers: {
+    list(): Promise<UploadTransferSnapshot[]>;
   };
   internet: {
     openSharedFile(fileName: string): Promise<InternetSharedFileHandle>;

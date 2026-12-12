@@ -84,6 +84,7 @@ public final class PeerService implements AutoCloseable {
     private volatile PeerStatus status = PeerStatus.STOPPED;
     private volatile String bindAddress = NetworkAddressResolver.AUTO_BIND_ADDRESS;
     private volatile int listeningPort;
+    private volatile String deviceName = resolveDefaultDeviceName();
     private volatile SSLServerSocket serverSocket;
     private volatile ExecutorService acceptExecutor;
     private volatile ExecutorService connectionExecutor;
@@ -299,7 +300,7 @@ public final class PeerService implements AutoCloseable {
             securityContext.beginClientHandshake(socket);
 
             FramedJsonChannel channel = new FramedJsonChannel(socket, objectMapper);
-            channel.writeJson(PeerProtocol.handshake(peerId, listeningPort));
+            channel.writeJson(PeerProtocol.handshake(peerId, listeningPort, deviceName));
             JsonNode response = channel.readJson();
             if (response == null) {
                 throw new PeerException("HANDSHAKE_FAILED", "Remote peer closed the connection during handshake.");
@@ -316,7 +317,8 @@ public final class PeerService implements AutoCloseable {
             String remoteHost = socket.getInetAddress().getHostAddress();
             socket.setSoTimeout(0);
             PeerConnection connection = createConnection(
-                    socket, channel, remote.peerId(), remoteHost, remote.listeningPort(), ConnectionDirection.OUTGOING);
+                    socket, channel, remote.peerId(), remoteHost, remote.listeningPort(), remote.deviceName(),
+                    ConnectionDirection.OUTGOING);
             if (!registerConnection(connection)) {
                 PeerConnection existing = activeConnections.get(remote.peerId());
                 connection.closeSilently();
@@ -381,11 +383,30 @@ public final class PeerService implements AutoCloseable {
         }
         return knownPeers.getOrDefault(remotePeerId, new RemotePeerSnapshot(
                 known.peerId(), known.host(), known.port(), known.direction(),
-                ConnectionStatus.DISCONNECTED, known.connectedAt()));
+                ConnectionStatus.DISCONNECTED, known.connectedAt(), known.deviceName()));
     }
 
     public PeerSnapshot getPeerStatus() {
         return snapshot();
+    }
+
+    public String getDeviceName() {
+        return deviceName;
+    }
+
+    public String setDeviceName(String requestedName) {
+        if (requestedName == null) {
+            throw new PeerException("INVALID_DEVICE_NAME", "A device name is required.");
+        }
+        String normalized = requestedName.trim();
+        if (normalized.isEmpty() || normalized.length() > 64
+                || normalized.chars().anyMatch(Character::isISOControl)) {
+            throw new PeerException("INVALID_DEVICE_NAME",
+                    "Device name must contain 1 to 64 printable characters.");
+        }
+        deviceName = normalized;
+        logActivity("Device name changed to " + normalized, "INFO");
+        return deviceName;
     }
 
     public List<RemotePeerSnapshot> listPeers() {
@@ -657,14 +678,14 @@ public final class PeerService implements AutoCloseable {
             String remoteHost = socket.getInetAddress().getHostAddress();
             socket.setSoTimeout(0);
             PeerConnection candidate = createConnection(socket, channel, remote.peerId(), remoteHost,
-                    remote.listeningPort(), ConnectionDirection.INCOMING);
+                    remote.listeningPort(), remote.deviceName(), ConnectionDirection.INCOMING);
             if (!registerConnection(candidate)) {
                 channel.writeJson(PeerProtocol.handshakeRejected("DUPLICATE_OR_NON_PREFERRED_CONNECTION"));
                 candidate.closeSilently();
                 return;
             }
             registered = candidate;
-            channel.writeJson(PeerProtocol.handshakeAccepted(peerId, listeningPort));
+            channel.writeJson(PeerProtocol.handshakeAccepted(peerId, listeningPort, deviceName));
             pendingSockets.remove(socket);
             candidate.startReading(connectionExecutor);
         } catch (SocketTimeoutException exception) {
@@ -694,9 +715,9 @@ public final class PeerService implements AutoCloseable {
     }
 
     private PeerConnection createConnection(Socket socket, FramedJsonChannel channel, UUID remotePeerId,
-            String remoteHost, int remotePort, ConnectionDirection direction) {
-        return new PeerConnection(socket, channel, remotePeerId, remoteHost, remotePort, direction,
-                () -> connectionClosed(remotePeerId, socket), this::handleRemoteRequest,
+            String remoteHost, int remotePort, String remoteDeviceName, ConnectionDirection direction) {
+        return new PeerConnection(socket, channel, remotePeerId, remoteHost, remotePort, remoteDeviceName,
+                direction, () -> connectionClosed(remotePeerId, socket), this::handleRemoteRequest,
                 new PeerConnection.FileProvider() {
                     @Override
                     public com.tanh.file_sharing.sharing.SharedFileSource openFile(String fileName) {
@@ -716,7 +737,7 @@ public final class PeerService implements AutoCloseable {
                         }
                         return sharedDirectoryService.openFileRange(fileName, expectedSize);
                     }
-                });
+                }, this.events);
     }
 
     private Map<String, Object> handleRemoteRequest(String operation, JsonNode payload) {
@@ -783,7 +804,8 @@ public final class PeerService implements AutoCloseable {
             RemotePeerSnapshot previous = knownPeers.get(remoteId);
             if (previous != null) {
                 RemotePeerSnapshot disconnected = new RemotePeerSnapshot(previous.peerId(), previous.host(),
-                        previous.port(), previous.direction(), ConnectionStatus.DISCONNECTED, previous.connectedAt());
+                        previous.port(), previous.direction(), ConnectionStatus.DISCONNECTED, previous.connectedAt(),
+                        previous.deviceName());
                 knownPeers.put(remoteId, disconnected);
                 events.publish("connectionStatusChanged", disconnected);
             }
@@ -828,6 +850,24 @@ public final class PeerService implements AutoCloseable {
                 .distinct()
                 .toList();
         return new PeerSnapshot(peerId, status, bindAddress, listeningPort, addresses, networkAddresses);
+    }
+
+    private static String resolveDefaultDeviceName() {
+        try {
+            String hostName = InetAddress.getLocalHost().getHostName();
+            if (hostName != null && !hostName.isBlank() && hostName.length() <= 64
+                    && hostName.chars().noneMatch(Character::isISOControl)) {
+                return hostName;
+            }
+        } catch (UnknownHostException ignored) {
+            // Electron sets the configured device name during startup.
+        }
+        String environmentName = System.getenv("HOSTNAME");
+        if (environmentName != null && !environmentName.isBlank() && environmentName.length() <= 64
+                && environmentName.chars().noneMatch(Character::isISOControl)) {
+            return environmentName;
+        }
+        return "Local device";
     }
 
     private static String safeHandshakeMessage(SSLHandshakeException exception) {

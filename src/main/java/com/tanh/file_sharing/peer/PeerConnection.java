@@ -5,6 +5,7 @@ import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.util.Base64;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
@@ -22,6 +23,7 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.tanh.file_sharing.event.EventPublisher;
 import com.tanh.file_sharing.model.ConnectionDirection;
 import com.tanh.file_sharing.model.RemotePeerSnapshot;
 import com.tanh.file_sharing.protocol.FramedJsonChannel;
@@ -40,11 +42,14 @@ public final class PeerConnection {
     private final UUID remotePeerId;
     private final String remoteHost;
     private final int remotePort;
+    private final String remoteDeviceName;
     private final ConnectionDirection direction;
     private final String connectedAt;
     private final Runnable onClosed;
     private final RequestHandler requestHandler;
     private final FileProvider fileProvider;
+    private final EventPublisher events;
+    private final Map<UUID, UploadTransferSession> uploadTransfers = new ConcurrentHashMap<>();
     private final Map<String, CompletableFuture<JsonNode>> pendingRequests = new ConcurrentHashMap<>();
     private final Map<String, BlockingQueue<JsonNode>> incomingTransfers = new ConcurrentHashMap<>();
     private final Map<String, AtomicBoolean> outboundTransfers = new ConcurrentHashMap<>();
@@ -59,20 +64,26 @@ public final class PeerConnection {
             UUID remotePeerId,
             String remoteHost,
             int remotePort,
+            String remoteDeviceName,
             ConnectionDirection direction,
             Runnable onClosed,
             RequestHandler requestHandler,
-            FileProvider fileProvider) {
+            FileProvider fileProvider,
+            EventPublisher events) {
         this.socket = socket;
         this.channel = channel;
         this.remotePeerId = remotePeerId;
         this.remoteHost = remoteHost;
         this.remotePort = remotePort;
+        this.remoteDeviceName = remoteDeviceName == null || remoteDeviceName.isBlank()
+                ? "Device-" + remotePeerId.toString().substring(0, 8)
+                : remoteDeviceName;
         this.direction = direction;
         this.connectedAt = java.time.Instant.now().toString();
         this.onClosed = onClosed;
         this.requestHandler = requestHandler;
         this.fileProvider = fileProvider;
+        this.events = events == null ? EventPublisher.noop() : events;
     }
 
     public UUID getRemotePeerId() {
@@ -99,7 +110,8 @@ public final class PeerConnection {
                 direction,
                 connected ? com.tanh.file_sharing.model.ConnectionStatus.CONNECTED
                         : com.tanh.file_sharing.model.ConnectionStatus.DISCONNECTED,
-                connectedAt);
+                connectedAt,
+                remoteDeviceName);
     }
 
     public void startReading(ExecutorService executor) {
@@ -177,11 +189,17 @@ public final class PeerConnection {
      * downloads.
      */
     public FileMetadata requestFileInfo(String fileName) {
+        return requestFileInfo(fileName, null);
+    }
+
+    public FileMetadata requestFileInfo(String fileName, UUID transferId) {
         if (fileName == null || fileName.isBlank()) {
             throw new PeerException("INVALID_ARGUMENT", "A file name is required.");
         }
-        JsonNode data = sendRequest(PeerProtocol.REQUEST_FILE_INFO,
-                Map.of("fileName", fileName), 60_000);
+        Map<String, Object> payload = new java.util.LinkedHashMap<>();
+        payload.put("fileName", fileName);
+        if (transferId != null) payload.put("transferId", transferId.toString());
+        JsonNode data = sendRequest(PeerProtocol.REQUEST_FILE_INFO, payload, 60_000);
         JsonNode nameNode = data.get("fileName");
         JsonNode sizeNode = data.get("size");
         JsonNode hashNode = data.get("sha256");
@@ -208,6 +226,17 @@ public final class PeerConnection {
             DownloadSink sink,
             long metadataTimeoutMillis,
             BooleanSupplier cancelled) throws InterruptedException {
+        downloadFileRange(null, expectedMetadata, offset, length, sink, metadataTimeoutMillis, cancelled);
+    }
+
+    public void downloadFileRange(
+            UUID transferId,
+            FileMetadata expectedMetadata,
+            long offset,
+            long length,
+            DownloadSink sink,
+            long metadataTimeoutMillis,
+            BooleanSupplier cancelled) throws InterruptedException {
         if (closed.get()) {
             throw new PeerException("PEER_NOT_CONNECTED", "The peer connection is no longer active.");
         }
@@ -224,12 +253,14 @@ public final class PeerConnection {
         incomingTransfers.put(requestId, frames);
 
         try {
-            channel.writeJson(PeerProtocol.request(requestId, PeerProtocol.REQUEST_FILE_RANGE, Map.of(
-                    "fileName", expectedMetadata.fileName(),
-                    "size", expectedMetadata.size(),
-                    "sha256", expectedMetadata.sha256(),
-                    "offset", offset,
-                    "length", length)));
+            Map<String, Object> rangePayload = new java.util.LinkedHashMap<>();
+            rangePayload.put("fileName", expectedMetadata.fileName());
+            rangePayload.put("size", expectedMetadata.size());
+            rangePayload.put("sha256", expectedMetadata.sha256());
+            rangePayload.put("offset", offset);
+            rangePayload.put("length", length);
+            if (transferId != null) rangePayload.put("transferId", transferId.toString());
+            channel.writeJson(PeerProtocol.request(requestId, PeerProtocol.REQUEST_FILE_RANGE, rangePayload));
 
             JsonNode response;
             try {
@@ -696,6 +727,10 @@ public final class PeerConnection {
     }
 
     private void processRemoteRequest(String requestId, String operation, JsonNode payload) {
+        if (PeerProtocol.TRANSFER_STATUS.equals(operation)) {
+            handleRemoteTransferStatus(requestId, payload);
+            return;
+        }
         if (PeerProtocol.REQUEST_FILE.equals(operation)) {
             streamRequestedFile(requestId, payload);
             return;
@@ -706,6 +741,9 @@ public final class PeerConnection {
         }
         try {
             Map<String, Object> data = requestHandler.handle(operation, payload);
+            if (PeerProtocol.REQUEST_FILE_INFO.equals(operation)) {
+                beginUploadTransfer(payload, data);
+            }
             channel.writeJson(PeerProtocol.successResponse(requestId, data));
         } catch (PeerException exception) {
             writeErrorResponse(requestId, exception.getCode(), exception.getMessage());
@@ -816,6 +854,7 @@ public final class PeerConnection {
         JsonNode hashNode = payload.get("sha256");
         JsonNode offsetNode = payload.get("offset");
         JsonNode lengthNode = payload.get("length");
+        JsonNode transferIdNode = payload.get("transferId");
         if (nameNode == null || !nameNode.isTextual() || nameNode.asText().isBlank()
                 || nameNode.asText().length() > 255
                 || sizeNode == null || !sizeNode.isIntegralNumber() || !sizeNode.canConvertToLong()
@@ -826,7 +865,9 @@ public final class PeerConnection {
                 || lengthNode == null || !lengthNode.isIntegralNumber() || !lengthNode.canConvertToLong()
                 || lengthNode.asLong() < 1 || lengthNode.asLong() > MAX_FILE_RANGE_BYTES
                 || offsetNode.asLong() > sizeNode.asLong()
-                || lengthNode.asLong() > sizeNode.asLong() - offsetNode.asLong()) {
+                || lengthNode.asLong() > sizeNode.asLong() - offsetNode.asLong()
+                || (transferIdNode != null && !transferIdNode.isNull()
+                        && !isValidUuid(transferIdNode))) {
             writeErrorResponse(requestId, "INVALID_REQUEST", "A valid file range request is required.");
             return;
         }
@@ -836,6 +877,9 @@ public final class PeerConnection {
         long offset = offsetNode.asLong();
         long requestedLength = lengthNode.asLong();
         String expectedHash = hashNode.asText().toLowerCase(java.util.Locale.ROOT);
+        UploadTransferSession upload = transferIdNode != null && transferIdNode.isTextual()
+                ? uploadTransfers.get(UUID.fromString(transferIdNode.asText()))
+                : null;
 
         AtomicBoolean cancellation = new AtomicBoolean(false);
         if (outboundTransfers.putIfAbsent(requestId, cancellation) != null) {
@@ -885,12 +929,14 @@ public final class PeerConnection {
                 channel.writeJson(PeerProtocol.fileChunk(
                         requestId, sequence++, Base64.getEncoder().encodeToString(bytes)));
                 sentBytes += length;
+                recordUploadProgress(upload, length);
             }
 
             if (sentBytes != requestedLength || source.currentSize() != expectedSize) {
                 throw new PeerException("FILE_CHANGED", "The source file changed during range transfer.");
             }
             channel.writeJson(PeerProtocol.fileEnd(requestId, true, sentBytes, null, null));
+            publishUploadProgress(upload, true);
         } catch (PeerException exception) {
             if (metadataSent) {
                 writeFileEndError(requestId, sentBytes, exception.getCode(), exception.getMessage());
@@ -913,6 +959,114 @@ public final class PeerConnection {
         } finally {
             outboundTransfers.remove(requestId, cancellation);
         }
+    }
+
+    private void beginUploadTransfer(JsonNode request, Map<String, Object> response) {
+        JsonNode transferIdNode = request.get("transferId");
+        JsonNode fileNameNode = request.get("fileName");
+        Object sizeValue = response.get("size");
+        if (!isValidUuid(transferIdNode) || fileNameNode == null || !fileNameNode.isTextual()
+                || !(sizeValue instanceof Number sizeNumber) || sizeNumber.longValue() < 0) {
+            return;
+        }
+
+        UUID transferId = UUID.fromString(transferIdNode.asText());
+        String fileName = fileNameNode.asText();
+        UploadTransferSession session = new UploadTransferSession(
+                transferId, remotePeerId, remoteDeviceName, remoteHost, fileName, sizeNumber.longValue());
+        uploadTransfers.put(transferId, session);
+        publishUploadStatus(session, "TRANSFERRING",
+                remoteDeviceName + " (" + remoteHost + ") requested " + fileName + ".");
+    }
+
+    private void recordUploadProgress(UploadTransferSession session, long bytes) {
+        if (session == null || bytes <= 0 || !"TRANSFERRING".equals(session.status)) return;
+        session.sentBytes.addAndGet(bytes);
+        publishUploadProgress(session, false);
+    }
+
+    private void publishUploadProgress(UploadTransferSession session, boolean force) {
+        if (session == null || !"TRANSFERRING".equals(session.status)) return;
+        long now = System.nanoTime();
+        long sent = session.sentBytes.get();
+        synchronized (session) {
+            if (!force && sent - session.lastPublishedBytes < 1024 * 1024
+                    && now - session.lastPublishedAtNanos < TimeUnit.MILLISECONDS.toNanos(250)) {
+                return;
+            }
+            session.lastPublishedBytes = sent;
+            session.lastPublishedAtNanos = now;
+        }
+        events.publish("uploadTransferProgress", uploadSnapshot(session,
+                "Transferring " + session.fileName + " to " + session.peerName + "."));
+    }
+
+    private void publishUploadStatus(UploadTransferSession session, String status, String detail) {
+        synchronized (session) {
+            if (isTerminalUploadStatus(session.status)) return;
+            session.status = status;
+            session.detail = detail;
+        }
+        events.publish("uploadTransferStatusChanged", uploadSnapshot(session, detail));
+    }
+
+    private void handleRemoteTransferStatus(String requestId, JsonNode payload) {
+        JsonNode idNode = payload.get("transferId");
+        JsonNode fileNameNode = payload.get("fileName");
+        JsonNode statusNode = payload.get("status");
+        if (!isValidUuid(idNode) || fileNameNode == null || !fileNameNode.isTextual()
+                || statusNode == null || !statusNode.isTextual()) {
+            writeErrorResponse(requestId, "INVALID_REQUEST", "A valid transfer status update is required.");
+            return;
+        }
+
+        UploadTransferSession session = uploadTransfers.get(UUID.fromString(idNode.asText()));
+        if (session != null && session.fileName.equals(fileNameNode.asText())) {
+            String status = statusNode.asText();
+            if (Set.of("COMPLETED", "FAILED", "CANCELLED", "PAUSED").contains(status)) {
+                JsonNode detailNode = payload.get("detail");
+                String detail = detailNode != null && detailNode.isTextual()
+                        ? detailNode.asText()
+                        : "The receiving peer reported " + status.toLowerCase(java.util.Locale.ROOT) + ".";
+                publishUploadStatus(session, status, detail);
+            }
+        }
+        try {
+            channel.writeJson(PeerProtocol.successResponse(requestId, Map.of("accepted", true)));
+        } catch (IOException exception) {
+            closeSilently();
+        }
+    }
+
+    private static boolean isValidUuid(JsonNode node) {
+        if (node == null || !node.isTextual()) return false;
+        try {
+            UUID.fromString(node.asText());
+            return true;
+        } catch (IllegalArgumentException exception) {
+            return false;
+        }
+    }
+
+    private static boolean isTerminalUploadStatus(String status) {
+        return "COMPLETED".equals(status) || "FAILED".equals(status)
+                || "CANCELLED".equals(status) || "PAUSED".equals(status)
+                || "INTERRUPTED".equals(status);
+    }
+
+    private static Map<String, Object> uploadSnapshot(UploadTransferSession session, String detail) {
+        return Map.ofEntries(
+                Map.entry("transferId", session.transferId.toString()),
+                Map.entry("peerId", session.peerId.toString()),
+                Map.entry("peerName", session.peerName),
+                Map.entry("peerHost", session.peerHost),
+                Map.entry("fileName", session.fileName),
+                Map.entry("sentBytes", session.sentBytes.get()),
+                Map.entry("totalBytes", session.totalBytes),
+                Map.entry("status", session.status),
+                Map.entry("detail", detail),
+                Map.entry("startedAt", session.startedAt),
+                Map.entry("updatedAt", java.time.Instant.now().toString()));
     }
 
     private void writeFileEndError(String requestId, long sentBytes, String code, String message) {
@@ -947,6 +1101,12 @@ public final class PeerConnection {
         incomingTransfers.clear();
         outboundTransfers.values().forEach(flag -> flag.set(true));
         outboundTransfers.clear();
+        for (UploadTransferSession session : uploadTransfers.values()) {
+            if ("TRANSFERRING".equals(session.status)) {
+                publishUploadStatus(session, "INTERRUPTED",
+                        "Connection to " + session.peerName + " (" + session.peerHost + ") was interrupted.");
+            }
+        }
 
         if (notifyRemote && !socket.isClosed()) {
             try {
@@ -961,6 +1121,32 @@ public final class PeerConnection {
             LOGGER.log(Level.WARNING, "Could not close socket for peer " + remotePeerId, exception);
         } finally {
             onClosed.run();
+        }
+    }
+
+    private static final class UploadTransferSession {
+        private final UUID transferId;
+        private final UUID peerId;
+        private final String peerName;
+        private final String peerHost;
+        private final String fileName;
+        private final long totalBytes;
+        private final String startedAt = java.time.Instant.now().toString();
+        private final java.util.concurrent.atomic.AtomicLong sentBytes =
+                new java.util.concurrent.atomic.AtomicLong();
+        private volatile String status = "TRANSFERRING";
+        private volatile String detail = "Preparing upload.";
+        private long lastPublishedBytes;
+        private long lastPublishedAtNanos;
+
+        private UploadTransferSession(UUID transferId, UUID peerId, String peerName, String peerHost,
+                String fileName, long totalBytes) {
+            this.transferId = transferId;
+            this.peerId = peerId;
+            this.peerName = peerName;
+            this.peerHost = peerHost;
+            this.fileName = fileName;
+            this.totalBytes = totalBytes;
         }
     }
 

@@ -207,12 +207,13 @@ Asynchronous event:
 {"type":"event","event":"connectionStatusChanged","data":{"peerId":"...","status":"CONNECTED"}}
 ```
 
-Supported commands: `peer.start`, `peer.stop`, `peer.connect`, `peer.disconnect`, `peer.status`, `peer.list`, `share.setDirectory`, `share.getDirectory`, `files.listLocal`, `files.listRemote`, `files.search`, `transfer.download`, `transfer.downloadMulti`, `transfer.cancel`, `transfer.list`, `app.shutdown`. Legacy operation names (`startPeer`, `stopPeer`, `setSharedDirectory`, `searchFiles`, `downloadFile`, etc.) are accepted as aliases.
+Supported commands: `peer.start`, `peer.stop`, `peer.connect`, `peer.disconnect`, `peer.status`, `peer.list`, `peer.getDeviceName`, `peer.setDeviceName`, `share.setDirectory`, `share.getDirectory`, `files.listLocal`, `files.listRemote`, `files.search`, `transfer.download`, `transfer.downloadMulti`, `transfer.cancel`, `transfer.list`, `app.shutdown`. Legacy operation names (`startPeer`, `stopPeer`, `setSharedDirectory`, `searchFiles`, `downloadFile`, etc.) are accepted as aliases.
 
 See [`docs/protocol.md`](docs/protocol.md) for the TCP handshake and connection framing contract.
 
 ## Peer security and network configuration
 
+- Each desktop device advertises a display name in the authenticated TLS handshake. The default is the operating-system hostname; users can set a persistent custom name such as `Laptop ABC` in Preferences. Connected peers display this name together with the peer IP and port. The display name is metadata, not an authentication factor; the certificate fingerprint remains the device identity.
 - Peer transport uses **TLS 1.3 with mutual certificate authentication**. Each installation creates and persists an RSA-3072 self-signed identity certificate; its SHA-256 fingerprint is the peer identity pin.
 - A new peer is rejected until **both devices trust each other's fingerprint**. Exchange the fingerprint through a separate trusted channel (in person, a verified call, or another authenticated channel). Do not approve a fingerprint received only over the connection being authenticated.
 - Every desktop installation uses the same **fixed P2P listening port `37611/TCP`**. The app binds to **`0.0.0.0` by default** (all local IPv4 interfaces), and displays reachable interface addresses together with their interface name and category (LAN, VM bridge, or generic VPN/tunnel); Docker/container-only and overlay-VPN-only interfaces are omitted. Both peers listen on `37611`, so a connection uses the remote device's IP and this fixed destination port. The outgoing TCP source port is still selected temporarily by the operating system; that is normal and does not change the peer's listening port.
@@ -227,6 +228,10 @@ See [`docs/protocol.md`](docs/protocol.md) for the TCP handshake and connection 
 - Because `0.0.0.0` listens on every local IPv4 interface, keep the listener on a trusted LAN/VPN and do not forward its port from your router to the public Internet. TLS 1.3 mutual authentication and certificate fingerprint pinning prevent untrusted peers from completing a session, but do not prevent connection attempts or denial-of-service. Only share folders with devices you explicitly trust.
 
 Before building a packaged desktop release, copy `.env.example` to `.env` and set `VITE_SIGNALING_URL` to the deployed public HTTPS signaling URL. During development, the URL can also be entered in the Internet Connectivity panel. Never put TURN shared secrets or other server credentials in the desktop `.env`; TURN credentials are minted by the server for each room.
+
+## LAN transfer monitoring
+
+The Transfers page tracks both downloads and outgoing uploads. When a trusted peer requests a file, the source device displays the remote peer's advertised device name, IP address, file name, sent-byte progress and final status. The receiver reports whether the download completed and passed its SHA-256 check, paused, failed or was cancelled. Outgoing transfer metadata is stored locally in Electron's `userData/upload-history.json`; the file contents remain in the selected shared directory and are never copied into the history file. If an upload is still active when the app closes, it is recovered as `INTERRUPTED`.
 
 ## Internet peer connectivity
 
@@ -249,6 +254,8 @@ Deployment and security details: [docs/internet-connectivity.md](docs/internet-c
 - [x] Outgoing TCP connection and protocol handshake
 - [x] Incoming TCP connection and protocol handshake
 - [x] Peer list, status events, and disconnect handling
+- [x] Authenticated peer display names with persistent desktop overrides
+- [x] Sender-side LAN upload progress and terminal status reporting
 - [x] Request-correlated JSON Lines responses and asynchronous events
 - [x] Bounded connection and handshake timeout
 - [x] Resource cleanup on peer stop / application shutdown
