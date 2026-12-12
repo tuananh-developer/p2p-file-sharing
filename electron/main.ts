@@ -11,6 +11,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
+import { hostname } from "node:os";
 import { JsonLineClient } from "./backend/JsonLineClient";
 import type { BackendEvent, BackendStatusSnapshot, InternetReceiveHandle, SharedDirectorySnapshot, TransferSnapshot } from "./shared/contracts";
 import { DeviceNameStore } from "./DeviceNameStore";
@@ -58,7 +59,10 @@ async function getConfiguredDeviceName(): Promise<string> {
   if (saved) return saved;
   const systemName = hostname().trim();
   if (systemName && systemName.length <= 64 &&
-      !/[\\u0000-\\u001f\\u007f]/.test(systemName)) {
+      !systemName.split("").some((character) => {
+        const code = character.charCodeAt(0);
+        return code < 32 || code === 127;
+      })) {
     return systemName;
   }
   return "Local device";
@@ -552,7 +556,10 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle("peer:set-device-name", async (_event, value: unknown) => {
     const deviceName = requireText(value, "deviceName", 64);
-    if (/[\\u0000-\\u001f\\u007f]/.test(deviceName)) {
+    if (deviceName.split("").some((character) => {
+      const code = character.charCodeAt(0);
+      return code < 32 || code === 127;
+    })) {
       throw new Error("Device name cannot contain control characters.");
     }
     await command("peer.setDeviceName", { deviceName });
