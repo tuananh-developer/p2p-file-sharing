@@ -407,6 +407,7 @@ public final class TransferService implements AutoCloseable {
                 markFailed(task, "INTERNAL_ERROR: The download could not be completed.");
             }
         } finally {
+            notifyRemoteTransferStatus(task);
             if (task.status != TransferStatus.COMPLETED && task.status != TransferStatus.PAUSED) {
                 deletePartQuietly(task.partPath);
                 deletePartQuietly(task.resumeManifestPath);
@@ -416,6 +417,24 @@ public final class TransferService implements AutoCloseable {
                 task.worker = null;
             }
             task.finished.countDown();
+        }
+    }
+
+    private void notifyRemoteTransferStatus(DownloadTask task) {
+        if (task.sourcePeerIds.isEmpty() || !task.status.isTerminal()) return;
+        Map<String, Object> payload = Map.of(
+                "transferId", task.taskId.toString(),
+                "fileName", task.fileName,
+                "status", task.status.name(),
+                "detail", task.detail == null ? "Transfer finished." : task.detail);
+        for (UUID peerId : task.sourcePeerIds) {
+            PeerConnection connection = connectionLookup.apply(peerId);
+            if (connection == null || connection.isClosed()) continue;
+            try {
+                connection.sendRequest(PeerProtocol.TRANSFER_STATUS, payload, 1_500);
+            } catch (RuntimeException exception) {
+                LOGGER.fine("Could not report transfer status to peer " + peerId + ": " + exception.getMessage());
+            }
         }
     }
 
@@ -484,7 +503,7 @@ public final class TransferService implements AutoCloseable {
                     return new PeerSourceInfo(peerId, null, "Peer is no longer connected.");
                 }
                 try {
-                    PeerConnection.FileMetadata metadata = connection.requestFileInfo(task.fileName);
+                    PeerConnection.FileMetadata metadata = connection.requestFileInfo(task.fileName, task.taskId);
                     if (!task.fileName.equals(metadata.fileName())) {
                         return new PeerSourceInfo(peerId, null, "Peer returned a different file name.");
                     }
@@ -672,7 +691,7 @@ public final class TransferService implements AutoCloseable {
 
             try {
                 long[] nextWritePosition = { offset };
-                connection.downloadFileRange(metadata, offset, length, new PeerConnection.DownloadSink() {
+                connection.downloadFileRange(task.taskId, metadata, offset, length, new PeerConnection.DownloadSink() {
                     @Override
                     public void onMetadata(PeerConnection.FileMetadata received) {
                         if (!metadata.equals(received)) {
