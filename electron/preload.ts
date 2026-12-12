@@ -39,12 +39,15 @@ const api: P2PBridgeApi = {
       ipcRenderer.invoke("transfer:download-multi", { peerIds, fileName }),
     cancel: (taskId) => ipcRenderer.invoke("transfer:cancel", taskId),
     list: () => ipcRenderer.invoke("transfer:list"),
-    listResumable: () => ipcRenderer.invoke("transfer:list-resumable"),
+    listResumable: (promptForDirectory) =>
+      ipcRenderer.invoke("transfer:list-resumable", promptForDirectory),
     resume: (taskId, peerIds) =>
       ipcRenderer.invoke("transfer:resume", { taskId, peerIds }),
   },
   uploadTransfers: {
     list: () => ipcRenderer.invoke("upload-transfer:list"),
+    cancel: (transferId, peerId) =>
+      ipcRenderer.invoke("upload-transfer:cancel", { transferId, peerId }),
   },
   internet: {
     openSharedFile: (fileName) =>
