@@ -53,6 +53,7 @@ public final class PeerConnection {
     private final Map<String, CompletableFuture<JsonNode>> pendingRequests = new ConcurrentHashMap<>();
     private final Map<String, BlockingQueue<JsonNode>> incomingTransfers = new ConcurrentHashMap<>();
     private final Map<String, AtomicBoolean> outboundTransfers = new ConcurrentHashMap<>();
+    private final Map<String, UUID> outboundTransferIds = new ConcurrentHashMap<>();
     private final Semaphore requestSlots = new Semaphore(8);
     private final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean(
             false);
@@ -112,6 +113,33 @@ public final class PeerConnection {
                         : com.tanh.file_sharing.model.ConnectionStatus.DISCONNECTED,
                 connectedAt,
                 remoteDeviceName);
+    }
+
+    /**
+     * Stops one outgoing upload without disconnecting the peer. Active ranged
+     * requests return TRANSFER_CANCELLED so the receiver can retain verified
+     * checkpoints and resume later.
+     */
+    public Map<String, Object> cancelUploadTransfer(UUID transferId) {
+        UploadTransferSession session = uploadTransfers.get(transferId);
+        if (session == null) {
+            throw new PeerException("UNKNOWN_UPLOAD", "No outgoing upload exists with id " + transferId + ".");
+        }
+        synchronized (session) {
+            if (!"TRANSFERRING".equals(session.status)) {
+                throw new PeerException("UPLOAD_ALREADY_FINISHED", "The outgoing upload is no longer active.");
+            }
+            session.cancelled.set(true);
+            for (Map.Entry<String, UUID> entry : outboundTransferIds.entrySet()) {
+                if (transferId.equals(entry.getValue())) {
+                    AtomicBoolean cancellation = outboundTransfers.get(entry.getKey());
+                    if (cancellation != null) cancellation.set(true);
+                }
+            }
+        }
+        String detail = "Upload stopped by this device. The receiver can resume from its saved ranges.";
+        publishUploadStatus(session, "CANCELLED", detail);
+        return uploadSnapshot(session, detail);
     }
 
     public void startReading(ExecutorService executor) {
@@ -886,13 +914,14 @@ public final class PeerConnection {
             writeErrorResponse(requestId, "DUPLICATE_REQUEST", "This transfer request is already active.");
             return;
         }
+        outboundTransferIds.put(requestId, upload == null ? null : upload.transferId);
 
         boolean metadataSent = false;
         long sentBytes = 0;
         long sequence = 0;
         try (SharedFileSource source = fileProvider.openFileRange(fileName, expectedSize)) {
-            if (cancellation.get()) {
-                throw new PeerException("TRANSFER_CANCELLED", "The requester cancelled the range.");
+            if (cancellation.get() || (upload != null && upload.cancelled.get())) {
+                throw new PeerException("TRANSFER_CANCELLED", "The upload was cancelled by a peer or stopped locally.");
             }
             if (source.size() != expectedSize || source.currentSize() != expectedSize) {
                 throw new PeerException("FILE_CHANGED", "The source file size changed after metadata discovery.");
@@ -907,8 +936,8 @@ public final class PeerConnection {
             metadataSent = true;
 
             while (sentBytes < requestedLength) {
-                if (closed.get() || cancellation.get()) {
-                    throw new PeerException("TRANSFER_CANCELLED", "The requester cancelled the range.");
+                if (closed.get() || cancellation.get() || (upload != null && upload.cancelled.get())) {
+                    throw new PeerException("TRANSFER_CANCELLED", "The upload was cancelled by a peer or stopped locally.");
                 }
                 int chunkLimit = (int) Math.min(MAX_FILE_CHUNK_BYTES, requestedLength - sentBytes);
                 ByteBuffer buffer = ByteBuffer.allocate(chunkLimit);
@@ -958,6 +987,7 @@ public final class PeerConnection {
             }
         } finally {
             outboundTransfers.remove(requestId, cancellation);
+            outboundTransferIds.remove(requestId);
         }
     }
 
@@ -1101,6 +1131,7 @@ public final class PeerConnection {
         incomingTransfers.clear();
         outboundTransfers.values().forEach(flag -> flag.set(true));
         outboundTransfers.clear();
+        outboundTransferIds.clear();
         for (UploadTransferSession session : uploadTransfers.values()) {
             if ("TRANSFERRING".equals(session.status)) {
                 publishUploadStatus(session, "INTERRUPTED",
@@ -1132,6 +1163,7 @@ public final class PeerConnection {
         private final String fileName;
         private final long totalBytes;
         private final String startedAt = java.time.Instant.now().toString();
+        private final AtomicBoolean cancelled = new AtomicBoolean(false);
         private final java.util.concurrent.atomic.AtomicLong sentBytes =
                 new java.util.concurrent.atomic.AtomicLong();
         private volatile String status = "TRANSFERRING";
