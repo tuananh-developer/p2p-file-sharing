@@ -776,8 +776,12 @@ function App() {
   const handleCancelUpload = (upload: UploadTransferSnapshot) => {
     const actionId = "upload-cancel-" + upload.transferId;
     void runAction(actionId, async () => {
-      await window.p2p.uploadTransfers.cancel(upload.transferId, upload.peerId);
-      setUploadTransfers(await window.p2p.uploadTransfers.list());
+      const stopped = await window.p2p.uploadTransfers.cancel(upload.transferId, upload.peerId);
+      setUploadTransfers((current) => current.map((item) =>
+        item.transferId === stopped.transferId && item.peerId === stopped.peerId
+          ? { ...item, ...stopped }
+          : item
+      ));
       setNotice({
         kind: "success",
         message: "Upload stopped. The receiver can continue later from its verified ranges.",
