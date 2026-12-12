@@ -583,6 +583,14 @@ public final class PeerService implements AutoCloseable {
         return transferService.cancel(taskId);
     }
 
+    public Map<String, Object> cancelUpload(UUID remotePeerId, UUID transferId) {
+        PeerConnection connection = activeConnections.get(remotePeerId);
+        if (connection == null || connection.isClosed()) {
+            throw new PeerException("PEER_NOT_CONNECTED", "The peer for this outgoing upload is not connected.");
+        }
+        return connection.cancelUploadTransfer(transferId);
+    }
+
     public List<TransferSnapshot> listTransfers() {
         return transferService.listTransfers();
     }
