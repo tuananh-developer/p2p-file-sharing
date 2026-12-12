@@ -40,6 +40,7 @@ import com.tanh.file_sharing.model.TransferSnapshot;
 import com.tanh.file_sharing.model.TransferStatus;
 import com.tanh.file_sharing.peer.PeerConnection;
 import com.tanh.file_sharing.peer.PeerException;
+import com.tanh.file_sharing.protocol.PeerProtocol;
 import com.tanh.file_sharing.sharing.SharedDirectoryService;
 
 /**
