@@ -86,15 +86,21 @@ function getDownloadDirectoryStore(): DownloadDirectoryStore {
   return downloadDirectoryStore;
 }
 
+function isAvailableDirectory(directory: string): boolean {
+  try {
+    return existsSync(directory) && statSync(directory).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 async function chooseDownloadDirectory(title = "Choose the download folder"): Promise<string | null> {
   const previous = await getDownloadDirectoryStore().list();
   const options: OpenDialogOptions = {
     title,
     properties: ["openDirectory", "createDirectory"]
   };
-  const preferred = previous.find((directory) =>
-    existsSync(directory) && statSync(directory).isDirectory()
-  );
+  const preferred = previous.find(isAvailableDirectory);
   if (preferred) options.defaultPath = preferred;
   const result = mainWindow
     ? await dialog.showOpenDialog(mainWindow, options)
@@ -752,9 +758,7 @@ function registerIpcHandlers(): void {
     requireBackendReady();
     let directories = await getDownloadDirectoryStore().list();
     const shouldPrompt = promptValue !== false;
-    const hasAvailableDirectory = directories.some((directory) =>
-      existsSync(directory) && statSync(directory).isDirectory()
-    );
+    const hasAvailableDirectory = directories.some(isAvailableDirectory);
     if (shouldPrompt && !hasAvailableDirectory) {
       const selectedPath = await chooseDownloadDirectory("Choose a folder to scan for interrupted downloads");
       if (!selectedPath) return null;
