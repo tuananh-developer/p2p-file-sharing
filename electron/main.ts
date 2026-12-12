@@ -737,6 +737,17 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle("upload-transfer:list", async () => getUploadHistoryStore().list());
 
+  ipcMain.handle("upload-transfer:cancel", async (_event, input: {
+    transferId?: unknown;
+    peerId?: unknown;
+  }) => {
+    const data = await command<{ upload: UploadTransferSnapshot }>("upload.cancel", {
+      peerId: requireUuid(input?.peerId, "peerId"),
+      transferId: requireUuid(input?.transferId, "transferId")
+    });
+    return data.upload;
+  });
+
   ipcMain.handle("transfer:list-resumable", async (_event, promptValue: unknown) => {
     requireBackendReady();
     let directories = await getDownloadDirectoryStore().list();
