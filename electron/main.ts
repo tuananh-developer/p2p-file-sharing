@@ -751,6 +751,7 @@ function registerIpcHandlers(): void {
       peerId: requireUuid(input?.peerId, "peerId"),
       transferId: requireUuid(input?.transferId, "transferId")
     });
+    await getUploadHistoryStore().upsert(data.upload);
     return data.upload;
   });
 
