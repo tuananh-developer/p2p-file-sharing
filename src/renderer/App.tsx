@@ -3274,10 +3274,12 @@ function mergeUploadTransferProgress(
 }
 
 function UploadTransferCard({ upload }: { upload: UploadTransferSnapshot }) {
-  const percent = upload.totalBytes > 0
-    ? Math.min(100, upload.sentBytes / upload.totalBytes * 100)
-    : 0;
   const completed = upload.status === "COMPLETED";
+  const percent = completed
+    ? 100
+    : upload.totalBytes > 0
+      ? Math.min(100, upload.sentBytes / upload.totalBytes * 100)
+      : 0;
   return (
     <div className="transfer-row">
       <FileTypeIcon name={upload.fileName} />
@@ -3297,7 +3299,9 @@ function UploadTransferCard({ upload }: { upload: UploadTransferSnapshot }) {
         </div>
         <div className="transfer-meta">
           <span>
-            {formatBytes(upload.sentBytes)} sent of {formatBytes(upload.totalBytes)} · {percent.toFixed(1)}%
+            {completed
+              ? formatBytes(upload.sentBytes) + " sent · receiver verified the download"
+              : formatBytes(upload.sentBytes) + " of " + formatBytes(upload.totalBytes) + " · " + percent.toFixed(1) + "%"}
           </span>
           <span>{new Date(upload.updatedAt).toLocaleString()}</span>
         </div>
