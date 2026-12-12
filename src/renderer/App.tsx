@@ -18,6 +18,7 @@ import type {
   SharedDirectorySnapshot,
   SharedFileSnapshot,
   TransferSnapshot,
+  UploadTransferSnapshot,
   ResumableDownloadSnapshot,
   SecuritySnapshot,
 } from "../../electron/shared/contracts";
@@ -171,6 +172,9 @@ function App() {
     FileSearchResponse["errors"]
   >([]);
   const [transfers, setTransfers] = useState<TransferSnapshot[]>([]);
+  const [uploadTransfers, setUploadTransfers] = useState<UploadTransferSnapshot[]>([]);
+  const [deviceName, setDeviceName] = useState("");
+  const [deviceNameInput, setDeviceNameInput] = useState("");
   const [resumableDownloads, setResumableDownloads] = useState<
     ResumableDownloadSnapshot[]
   >([]);
@@ -270,8 +274,17 @@ function App() {
   );
 
   const refreshAll = useCallback(async () => {
-    const status = await window.p2p.backend.getStatus();
+    const [status, uploadList, localDeviceName] = await Promise.all([
+      window.p2p.backend.getStatus(),
+      window.p2p.uploadTransfers.list().catch(() => []),
+      window.p2p.peer.getDeviceName().catch(() => ""),
+    ]);
     setBackend(status);
+    setUploadTransfers(uploadList);
+    if (localDeviceName) {
+      setDeviceName(localDeviceName);
+      setDeviceNameInput((current) => current || localDeviceName);
+    }
     if (status.status !== "READY") {
       setPeer(null);
       setPeers([]);
@@ -390,6 +403,12 @@ function App() {
         case "transferStatusChanged":
           setTransfers((current) => mergeTransferSnapshot(current, data));
           break;
+        case "uploadTransferStatusChanged":
+          setUploadTransfers((current) => mergeUploadTransferSnapshot(current, data));
+          break;
+        case "uploadTransferProgress":
+          setUploadTransfers((current) => mergeUploadTransferProgress(current, data));
+          break;
         case "activityLogged":
           addActivity(
             typeof data.message === "string"
@@ -454,6 +473,24 @@ function App() {
     },
     [addActivity],
   );
+
+  const handleSaveDeviceName = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const nextName = deviceNameInput.trim();
+    if (!nextName) {
+      setNotice({ kind: "error", message: "Enter a device name before saving." });
+      return;
+    }
+    void runAction("device-name-save", async () => {
+      const saved = await window.p2p.peer.setDeviceName(nextName);
+      setDeviceName(saved);
+      setDeviceNameInput(saved);
+      setNotice({
+        kind: "success",
+        message: "Device name saved. Connected peers will see it after reconnecting.",
+      });
+    });
+  };
 
   const handleStartPeer = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -905,13 +942,15 @@ function App() {
       (item) =>
         !["COMPLETED", "FAILED", "CANCELLED", "PAUSED"].includes(item.status),
     ).length +
+    uploadTransfers.filter((item) => item.status === "TRANSFERRING").length +
     internetTransfers.filter((item) =>
       ["OFFERED", "TRANSFERRING"].includes(item.status),
     ).length;
   const completedTransfers =
     transfers.filter((item) => item.status === "COMPLETED").length +
+    uploadTransfers.filter((item) => item.status === "COMPLETED").length +
     internetTransfers.filter((item) => item.status === "COMPLETED").length;
-  const totalTransferCount = transfers.length + internetTransfers.length;
+  const totalTransferCount = transfers.length + uploadTransfers.length + internetTransfers.length;
 
   return (
     <div className="mesh-app">
@@ -2143,9 +2182,14 @@ function App() {
                   <button
                     className="button secondary small"
                     onClick={() =>
-                      void runAction("transfer-refresh", async () =>
-                        setTransfers(await window.p2p.transfer.list()),
-                      )
+                      void runAction("transfer-refresh", async () => {
+                        const [downloads, uploads] = await Promise.all([
+                          window.p2p.transfer.list(),
+                          window.p2p.uploadTransfers.list(),
+                        ]);
+                        setTransfers(downloads);
+                        setUploadTransfers(uploads);
+                      })
                     }
                     disabled={backend.status !== "READY"}
                   >
@@ -2230,6 +2274,28 @@ function App() {
                         </div>
                       );
                     })}
+                  </div>
+                )}
+              </section>
+              <section className="surface">
+                <div className="surface-heading">
+                  <div>
+                    <h2>Outgoing uploads</h2>
+                    <p>Files this device is sending to connected peers.</p>
+                  </div>
+                  <span className="count-chip">{uploadTransfers.length} total</span>
+                </div>
+                {uploadTransfers.length === 0 ? (
+                  <Empty
+                    icon="upload"
+                    title="No outgoing uploads yet"
+                    detail="When another peer downloads a shared file, its device name, IP address and send progress will appear here."
+                  />
+                ) : (
+                  <div className="transfer-list">
+                    {uploadTransfers.map((upload) => (
+                      <UploadTransferCard key={upload.transferId + ":" + upload.peerId} upload={upload} />
+                    ))}
                   </div>
                 )}
               </section>
@@ -2492,6 +2558,44 @@ function App() {
 
           {activePage === "settings" && (
             <div className="page-content">
+              <section className="surface">
+                <div className="surface-heading">
+                  <div>
+                    <h2>Device identity</h2>
+                    <p>Name shown to other peers when they connect to this device.</p>
+                  </div>
+                  <span className="count-chip">LAN identity</span>
+                </div>
+                <form className="settings-form" onSubmit={handleSaveDeviceName}>
+                  <label>
+                    Device display name
+                    <input
+                      value={deviceNameInput}
+                      onChange={(event) => setDeviceNameInput(event.target.value)}
+                      placeholder="e.g. Laptop ABC"
+                      maxLength={64}
+                      disabled={backend.status !== "READY"}
+                    />
+                  </label>
+                  <div className="row-actions">
+                    <button
+                      className="button primary"
+                      type="submit"
+                      disabled={
+                        backend.status !== "READY" ||
+                        !deviceNameInput.trim() ||
+                        deviceNameInput.trim() === deviceName ||
+                        !!busy["device-name-save"]
+                      }
+                    >
+                      Save device name
+                    </button>
+                  </div>
+                </form>
+                <p className="hint">
+                  Defaults to this computer's hostname. A name change is shown to other peers after they reconnect.
+                </p>
+              </section>
               <section className="surface">
                 <div className="surface-heading">
                   <div>
@@ -2942,10 +3046,8 @@ function PeerList({
             <Icon name="monitor" />
           </span>
           <div>
-            <b>
-              {item.host}:{item.port}
-            </b>
-            <small>{item.peerId}</small>
+            <b>{item.deviceName || "Unknown device"}</b>
+            <small>{item.host}:{item.port} · {item.peerId.slice(0, 8)}</small>
           </div>
           <span
             className={
@@ -3132,6 +3234,76 @@ function formatPeerEndpoint(host: string, port: number): string {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function mergeUploadTransferSnapshot(
+  current: UploadTransferSnapshot[],
+  data: Record<string, unknown>,
+): UploadTransferSnapshot[] {
+  if (typeof data.transferId !== "string" || typeof data.peerId !== "string") {
+    return current;
+  }
+  const next = data as unknown as UploadTransferSnapshot;
+  const index = current.findIndex((item) =>
+    item.transferId === next.transferId && item.peerId === next.peerId
+  );
+  if (index < 0) return [next, ...current].slice(0, 500);
+  return current.map((item, itemIndex) => itemIndex === index ? { ...item, ...next } : item);
+}
+
+function mergeUploadTransferProgress(
+  current: UploadTransferSnapshot[],
+  data: Record<string, unknown>,
+): UploadTransferSnapshot[] {
+  if (typeof data.transferId !== "string" || typeof data.peerId !== "string") {
+    return current;
+  }
+  const index = current.findIndex((item) =>
+    item.transferId === data.transferId && item.peerId === data.peerId
+  );
+  if (index < 0) return current;
+  return current.map((item, itemIndex) => itemIndex === index
+    ? {
+        ...item,
+        sentBytes: typeof data.sentBytes === "number" ? data.sentBytes : item.sentBytes,
+        totalBytes: typeof data.totalBytes === "number" ? data.totalBytes : item.totalBytes,
+        updatedAt: typeof data.updatedAt === "string" ? data.updatedAt : item.updatedAt,
+        detail: typeof data.detail === "string" ? data.detail : item.detail,
+      }
+    : item);
+}
+
+function UploadTransferCard({ upload }: { upload: UploadTransferSnapshot }) {
+  const percent = upload.totalBytes > 0
+    ? Math.min(100, upload.sentBytes / upload.totalBytes * 100)
+    : 0;
+  const completed = upload.status === "COMPLETED";
+  return (
+    <div className="transfer-row">
+      <FileTypeIcon name={upload.fileName} />
+      <div className="transfer-main">
+        <div className="transfer-top">
+          <b>{upload.fileName}</b>
+          <span className={"state-chip " + (completed ? "success" : "")}>
+            {upload.status}
+          </span>
+        </div>
+        <small className="upload-peer-context">
+          To {upload.peerName} · {upload.peerHost}
+        </small>
+        <small>{upload.detail}</small>
+        <div className="progress-track">
+          <div className="progress-fill" style={{ width: percent.toFixed(1) + "%" }} />
+        </div>
+        <div className="transfer-meta">
+          <span>
+            {formatBytes(upload.sentBytes)} sent of {formatBytes(upload.totalBytes)} · {percent.toFixed(1)}%
+          </span>
+          <span>{new Date(upload.updatedAt).toLocaleString()}</span>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 function formatBytes(value: number): string {
