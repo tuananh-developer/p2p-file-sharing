@@ -13,8 +13,9 @@ import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { hostname } from "node:os";
 import { JsonLineClient } from "./backend/JsonLineClient";
-import type { BackendEvent, BackendStatusSnapshot, InternetReceiveHandle, SharedDirectorySnapshot, TransferSnapshot } from "./shared/contracts";
+import type { BackendEvent, BackendStatusSnapshot, InternetReceiveHandle, ResumableDownloadSnapshot, SharedDirectorySnapshot, TransferSnapshot, UploadTransferSnapshot } from "./shared/contracts";
 import { DeviceNameStore } from "./DeviceNameStore";
+import { DownloadDirectoryStore } from "./DownloadDirectoryStore";
 import { InternetReceiveStore } from "./InternetReceiveStore";
 import { SharedDirectoryStore } from "./SharedDirectoryStore";
 import { TransferHistoryStore } from "./TransferHistoryStore";
@@ -27,8 +28,9 @@ let mainWindow: BrowserWindow | null = null;
 let backendStatus: BackendStatusSnapshot = { status: "STARTING" };
 let backendStart: Promise<BackendStatusSnapshot> | null = null;
 let isQuitting = false;
-let resumableDirectory: string | null = null;
+const resumableDirectories = new Map<string, string>();
 let deviceNameStore: DeviceNameStore | null = null;
+let downloadDirectoryStore: DownloadDirectoryStore | null = null;
 let sharedDirectoryStore: SharedDirectoryStore | null = null;
 let transferHistoryStore: TransferHistoryStore | null = null;
 let uploadHistoryStore: UploadHistoryStore | null = null;
@@ -73,6 +75,34 @@ function getTransferHistoryStore(): TransferHistoryStore {
     transferHistoryStore = new TransferHistoryStore(join(app.getPath("userData"), "transfer-history.json"));
   }
   return transferHistoryStore;
+}
+
+function getDownloadDirectoryStore(): DownloadDirectoryStore {
+  if (!downloadDirectoryStore) {
+    downloadDirectoryStore = new DownloadDirectoryStore(
+      join(app.getPath("userData"), "download-directories.json")
+    );
+  }
+  return downloadDirectoryStore;
+}
+
+async function chooseDownloadDirectory(title = "Choose the download folder"): Promise<string | null> {
+  const previous = await getDownloadDirectoryStore().list();
+  const options: OpenDialogOptions = {
+    title,
+    properties: ["openDirectory", "createDirectory"]
+  };
+  const preferred = previous.find((directory) =>
+    existsSync(directory) && statSync(directory).isDirectory()
+  );
+  if (preferred) options.defaultPath = preferred;
+  const result = mainWindow
+    ? await dialog.showOpenDialog(mainWindow, options)
+    : await dialog.showOpenDialog(options);
+  const selectedPath = result.filePaths.at(0);
+  if (result.canceled || !selectedPath) return null;
+  await getDownloadDirectoryStore().remember(selectedPath);
+  return selectedPath;
 }
 
 const MAX_INTERNET_FILE_BYTES = 50 * 1024 * 1024 * 1024;
@@ -656,17 +686,8 @@ function registerIpcHandlers(): void {
     requireBackendReady();
     const peerId = requireUuid(input?.peerId, "peerId");
     const fileName = requireFileName(input?.fileName);
-    const options: OpenDialogOptions = {
-      title: "Choose the download folder",
-      properties: ["openDirectory", "createDirectory"]
-    };
-    const result = mainWindow
-      ? await dialog.showOpenDialog(mainWindow, options)
-      : await dialog.showOpenDialog(options);
-    const selectedPath = result.filePaths.at(0);
-    if (result.canceled || !selectedPath) {
-      return null;
-    }
+    const selectedPath = await chooseDownloadDirectory();
+    if (!selectedPath) return null;
     const data = await command<{ download: unknown }>("transfer.download", {
       peerId,
       fileName,
@@ -716,25 +737,36 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle("upload-transfer:list", async () => getUploadHistoryStore().list());
 
-  ipcMain.handle("transfer:list-resumable", async () => {
+  ipcMain.handle("transfer:list-resumable", async (_event, promptValue: unknown) => {
     requireBackendReady();
-    const options: OpenDialogOptions = {
-      title: "Choose the previous download folder",
-      properties: ["openDirectory"]
-    };
-    const result = mainWindow
-      ? await dialog.showOpenDialog(mainWindow, options)
-      : await dialog.showOpenDialog(options);
-    const selectedPath = result.filePaths.at(0);
-    if (result.canceled || !selectedPath) {
-      resumableDirectory = null;
-      return null;
+    let directories = await getDownloadDirectoryStore().list();
+    const shouldPrompt = promptValue !== false;
+    const hasAvailableDirectory = directories.some((directory) =>
+      existsSync(directory) && statSync(directory).isDirectory()
+    );
+    if (shouldPrompt && !hasAvailableDirectory) {
+      const selectedPath = await chooseDownloadDirectory("Choose a folder to scan for interrupted downloads");
+      if (!selectedPath) return null;
+      directories = await getDownloadDirectoryStore().list();
     }
-    resumableDirectory = selectedPath;
-    const data = await command<{ downloads: unknown[] }>("transfer.listResumable", {
-      destinationDir: selectedPath
-    });
-    return data.downloads;
+    resumableDirectories.clear();
+    const found: Array<ResumableDownloadSnapshot & { destinationDir: string }> = [];
+    for (const directory of directories) {
+      try {
+        if (!existsSync(directory) || !statSync(directory).isDirectory()) continue;
+        const data = await command<{ downloads: ResumableDownloadSnapshot[] }>("transfer.listResumable", {
+          destinationDir: directory
+        });
+        for (const download of data.downloads ?? []) {
+          if (!download || typeof download.taskId !== "string") continue;
+          resumableDirectories.set(download.taskId, directory);
+          found.push({ ...download, destinationDir: directory });
+        }
+      } catch (error) {
+        console.warn("[Electron] Could not scan a remembered download directory:", directory, error);
+      }
+    }
+    return found;
   });
 
   ipcMain.handle("internet:open-shared-file", (_event, fileName: unknown) =>
@@ -770,18 +802,19 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle("transfer:resume", async (_event, input: { taskId?: unknown; peerIds?: unknown }) => {
     requireBackendReady();
-    if (!resumableDirectory) {
-      throw new Error("Find interrupted downloads and select their folder first.");
-    }
     if (!Array.isArray(input?.peerIds) || input.peerIds.length < 1 || input.peerIds.length > 16) {
       throw new Error("peerIds must contain between 1 and 16 peer IDs.");
     }
     const peerIds = [...new Set(input.peerIds.map((value) => requireUuid(value, "peerId")))];
     const taskId = requireUuid(input?.taskId, "taskId");
+    const destinationDir = resumableDirectories.get(taskId);
+    if (!destinationDir) {
+      throw new Error("Scan remembered download folders before continuing this partial transfer.");
+    }
     const data = await command<{ download: unknown }>("transfer.resume", {
       taskId,
       peerIds,
-      destinationDir: resumableDirectory
+      destinationDir
     });
     return data.download;
   });
