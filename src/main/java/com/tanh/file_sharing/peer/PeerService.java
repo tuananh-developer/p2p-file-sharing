@@ -804,7 +804,8 @@ public final class PeerService implements AutoCloseable {
             RemotePeerSnapshot previous = knownPeers.get(remoteId);
             if (previous != null) {
                 RemotePeerSnapshot disconnected = new RemotePeerSnapshot(previous.peerId(), previous.host(),
-                        previous.port(), previous.direction(), ConnectionStatus.DISCONNECTED, previous.connectedAt());
+                        previous.port(), previous.direction(), ConnectionStatus.DISCONNECTED, previous.connectedAt(),
+                        previous.deviceName());
                 knownPeers.put(remoteId, disconnected);
                 events.publish("connectionStatusChanged", disconnected);
             }
