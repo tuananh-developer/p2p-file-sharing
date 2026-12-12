@@ -12,8 +12,9 @@ import { existsSync, statSync } from "node:fs";
 import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { JsonLineClient } from "./backend/JsonLineClient";
-import type { BackendEvent, BackendStatusSnapshot, InternetReceiveHandle, TransferSnapshot } from "./shared/contracts";
+import type { BackendEvent, BackendStatusSnapshot, InternetReceiveHandle, SharedDirectorySnapshot, TransferSnapshot } from "./shared/contracts";
 import { InternetReceiveStore } from "./InternetReceiveStore";
+import { SharedDirectoryStore } from "./SharedDirectoryStore";
 import { TransferHistoryStore } from "./TransferHistoryStore";
 
 const JAVA_MAIN_CLASS = "com.tanh.file_sharing.FileSharingApplication";
@@ -24,7 +25,15 @@ let backendStatus: BackendStatusSnapshot = { status: "STARTING" };
 let backendStart: Promise<BackendStatusSnapshot> | null = null;
 let isQuitting = false;
 let resumableDirectory: string | null = null;
+let sharedDirectoryStore: SharedDirectoryStore | null = null;
 let transferHistoryStore: TransferHistoryStore | null = null;
+
+function getSharedDirectoryStore(): SharedDirectoryStore {
+  if (!sharedDirectoryStore) {
+    sharedDirectoryStore = new SharedDirectoryStore(join(app.getPath("userData"), "shared-directory.json"));
+  }
+  return sharedDirectoryStore;
+}
 
 function getTransferHistoryStore(): TransferHistoryStore {
   if (!transferHistoryStore) {
@@ -287,11 +296,11 @@ bridge.on("event", (event: BackendEvent) => {
 
   if (event.event === "backendStatusChanged") {
     const state = event.data.status;
-    if (state === "READY") {
-      setBackendStatus({ status: "READY" });
-    } else if (state === "STOPPED" && !isQuitting) {
+    if (state === "STOPPED" && !isQuitting) {
       setBackendStatus({ status: "FAILED", error: "Java backend stopped unexpectedly." });
     }
+    // READY is published by startBackend only after saved local settings are restored.
+    if (state === "READY") return;
   }
   publishEvent(event);
 });
@@ -319,6 +328,24 @@ bridge.on("exit", (result: { code: number | null; signal: NodeJS.Signals | null;
   }
   publishEvent({ event: "backendProcessExited", data: result });
 });
+
+async function restoreSavedSharedDirectory(): Promise<void> {
+  const savedPath = await getSharedDirectoryStore().getPath();
+  if (!savedPath) return;
+
+  try {
+    await bridge.request<{ sharedDirectory: SharedDirectorySnapshot }>(
+      "share.setDirectory",
+      { path: savedPath }
+    );
+  } catch (error) {
+    // Keep the saved path so a temporarily unavailable mount can be restored on a later launch.
+    console.warn(
+      "[Electron] The previously selected shared directory is currently unavailable. Choose it again when accessible.",
+      error
+    );
+  }
+}
 
 async function startBackend(): Promise<BackendStatusSnapshot> {
   if (backendStart) {
@@ -358,6 +385,7 @@ async function startBackend(): Promise<BackendStatusSnapshot> {
       if (bridge.getState() !== "READY") {
         throw new Error("Java backend exited before the desktop bridge became ready.");
       }
+      await restoreSavedSharedDirectory();
       setBackendStatus({ status: "READY" });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -523,10 +551,17 @@ function registerIpcHandlers(): void {
     if (result.canceled || !selectedPath) {
       return null;
     }
-    const data = await command<{ sharedDirectory: unknown }>(
+    const data = await command<{ sharedDirectory: SharedDirectorySnapshot }>(
       "share.setDirectory",
       { path: selectedPath }
     );
+    if (data.sharedDirectory.configured && data.sharedDirectory.path) {
+      try {
+        await getSharedDirectoryStore().setPath(data.sharedDirectory.path);
+      } catch (error) {
+        console.error("[Electron] The shared directory is active but could not be saved for the next launch:", error);
+      }
+    }
     return data.sharedDirectory;
   });
 
