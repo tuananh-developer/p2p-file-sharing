@@ -12,8 +12,9 @@ import { existsSync, statSync } from "node:fs";
 import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { JsonLineClient } from "./backend/JsonLineClient";
-import type { BackendEvent, BackendStatusSnapshot, InternetReceiveHandle } from "./shared/contracts";
+import type { BackendEvent, BackendStatusSnapshot, InternetReceiveHandle, TransferSnapshot } from "./shared/contracts";
 import { InternetReceiveStore } from "./InternetReceiveStore";
+import { TransferHistoryStore } from "./TransferHistoryStore";
 
 const JAVA_MAIN_CLASS = "com.tanh.file_sharing.FileSharingApplication";
 const bridge = new JsonLineClient();
@@ -23,6 +24,14 @@ let backendStatus: BackendStatusSnapshot = { status: "STARTING" };
 let backendStart: Promise<BackendStatusSnapshot> | null = null;
 let isQuitting = false;
 let resumableDirectory: string | null = null;
+let transferHistoryStore: TransferHistoryStore | null = null;
+
+function getTransferHistoryStore(): TransferHistoryStore {
+  if (!transferHistoryStore) {
+    transferHistoryStore = new TransferHistoryStore(join(app.getPath("userData"), "transfer-history.json"));
+  }
+  return transferHistoryStore;
+}
 
 const MAX_INTERNET_FILE_BYTES = 50 * 1024 * 1024 * 1024;
 const MAX_INTERNET_CHUNK_BYTES = 48 * 1024;
@@ -268,6 +277,14 @@ function setBackendStatus(status: BackendStatusSnapshot): void {
 }
 
 bridge.on("event", (event: BackendEvent) => {
+  if (event.event === "transferStatusChanged") {
+    void getTransferHistoryStore().upsert(event.data)
+      .catch((error: unknown) => console.error("[Electron] Could not save LAN transfer status:", error));
+  } else if (event.event === "transferProgress") {
+    void getTransferHistoryStore().recordProgress(event.data)
+      .catch((error: unknown) => console.error("[Electron] Could not save LAN transfer progress:", error));
+  }
+
   if (event.event === "backendStatusChanged") {
     const state = event.data.status;
     if (state === "READY") {
@@ -599,8 +616,8 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle("transfer:list", async () => {
-    const data = await command<{ transfers: unknown[] }>("transfer.list");
-    return data.transfers;
+    const data = await command<{ transfers: TransferSnapshot[] }>("transfer.list");
+    return getTransferHistoryStore().list(data.transfers);
   });
 
   ipcMain.handle("transfer:list-resumable", async () => {
@@ -797,6 +814,7 @@ registerIpcHandlers();
 
 app.whenReady().then(async () => {
   installContentSecurityPolicy();
+  await getTransferHistoryStore().load();
   await startBackend();
   createWindow();
 
@@ -822,7 +840,12 @@ app.on("before-quit", (event) => {
   isQuitting = true;
   void cleanupInternetFileHandles()
     .catch((error: unknown) => console.error("[Electron] Could not clean up Internet transfers:", error))
-    .finally(() => bridge.shutdown(25_000).finally(() => app.exit(0)));
+    .finally(async () => {
+      await bridge.shutdown(25_000).catch((error: unknown) =>
+        console.error("[Electron] Could not stop the Java backend cleanly:", error));
+      await transferHistoryStore?.flush();
+      app.exit(0);
+    });
 });
 
 process.on("SIGINT", () => app.quit());
