@@ -1055,18 +1055,18 @@ public final class PeerConnection {
     }
 
     private static Map<String, Object> uploadSnapshot(UploadTransferSession session, String detail) {
-        return Map.of(
-                "transferId", session.transferId.toString(),
-                "peerId", session.peerId.toString(),
-                "peerName", session.peerName,
-                "peerHost", session.peerHost,
-                "fileName", session.fileName,
-                "sentBytes", session.sentBytes.get(),
-                "totalBytes", session.totalBytes,
-                "status", session.status,
-                "detail", detail,
-                "startedAt", session.startedAt,
-                "updatedAt", java.time.Instant.now().toString());
+        return Map.ofEntries(
+                Map.entry("transferId", session.transferId.toString()),
+                Map.entry("peerId", session.peerId.toString()),
+                Map.entry("peerName", session.peerName),
+                Map.entry("peerHost", session.peerHost),
+                Map.entry("fileName", session.fileName),
+                Map.entry("sentBytes", session.sentBytes.get()),
+                Map.entry("totalBytes", session.totalBytes),
+                Map.entry("status", session.status),
+                Map.entry("detail", detail),
+                Map.entry("startedAt", session.startedAt),
+                Map.entry("updatedAt", java.time.Instant.now().toString()));
     }
 
     private void writeFileEndError(String requestId, long sentBytes, String code, String message) {
