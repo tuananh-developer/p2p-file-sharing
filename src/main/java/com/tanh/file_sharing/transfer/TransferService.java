@@ -422,15 +422,20 @@ public final class TransferService implements AutoCloseable {
     }
 
     private void notifyRemoteTransferStatus(DownloadTask task) {
-        if (task.sourcePeerIds.isEmpty() || !task.status.isTerminal()) return;
-        Map<String, Object> payload = Map.of(
-                "transferId", task.taskId.toString(),
-                "fileName", task.fileName,
-                "status", task.status.name(),
-                "detail", task.detail == null ? "Transfer finished." : task.detail);
-        for (UUID peerId : task.sourcePeerIds) {
+        if (task.candidatePeerIds.isEmpty() || !task.status.isTerminal()) return;
+        for (UUID peerId : task.candidatePeerIds) {
             PeerConnection connection = connectionLookup.apply(peerId);
             if (connection == null || connection.isClosed()) continue;
+            boolean selectedSource = task.sourcePeerIds.contains(peerId);
+            String remoteStatus = selectedSource ? task.status.name() : "CANCELLED";
+            String remoteDetail = selectedSource
+                    ? (task.detail == null ? "Transfer finished." : task.detail)
+                    : "This peer was not selected as a source for the download.";
+            Map<String, Object> payload = Map.of(
+                    "transferId", task.taskId.toString(),
+                    "fileName", task.fileName,
+                    "status", remoteStatus,
+                    "detail", remoteDetail);
             try {
                 connection.sendRequest(PeerProtocol.TRANSFER_STATUS, payload, 1_500);
             } catch (RuntimeException exception) {
@@ -1059,6 +1064,7 @@ public final class TransferService implements AutoCloseable {
         private final Object progressLock = new Object();
         private final UUID taskId;
         private final UUID peerId;
+        private final List<UUID> candidatePeerIds;
         private volatile List<UUID> sourcePeerIds;
         private final boolean multiSource;
         private final String fileName;
@@ -1094,6 +1100,7 @@ public final class TransferService implements AutoCloseable {
                 ResumeManifestStore.Manifest resumeManifest, Path resumeManifestPath) {
             this.taskId = taskId;
             this.peerId = peerIds.getFirst();
+            this.candidatePeerIds = List.copyOf(peerIds);
             this.sourcePeerIds = List.copyOf(peerIds);
             this.multiSource = multiSource;
             this.fileName = fileName;
