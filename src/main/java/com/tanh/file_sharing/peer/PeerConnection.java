@@ -5,6 +5,7 @@ import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.util.Base64;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
@@ -188,11 +189,17 @@ public final class PeerConnection {
      * downloads.
      */
     public FileMetadata requestFileInfo(String fileName) {
+        return requestFileInfo(fileName, null);
+    }
+
+    public FileMetadata requestFileInfo(String fileName, UUID transferId) {
         if (fileName == null || fileName.isBlank()) {
             throw new PeerException("INVALID_ARGUMENT", "A file name is required.");
         }
-        JsonNode data = sendRequest(PeerProtocol.REQUEST_FILE_INFO,
-                Map.of("fileName", fileName), 60_000);
+        Map<String, Object> payload = new java.util.LinkedHashMap<>();
+        payload.put("fileName", fileName);
+        if (transferId != null) payload.put("transferId", transferId.toString());
+        JsonNode data = sendRequest(PeerProtocol.REQUEST_FILE_INFO, payload, 60_000);
         JsonNode nameNode = data.get("fileName");
         JsonNode sizeNode = data.get("size");
         JsonNode hashNode = data.get("sha256");
@@ -219,6 +226,17 @@ public final class PeerConnection {
             DownloadSink sink,
             long metadataTimeoutMillis,
             BooleanSupplier cancelled) throws InterruptedException {
+        downloadFileRange(null, expectedMetadata, offset, length, sink, metadataTimeoutMillis, cancelled);
+    }
+
+    public void downloadFileRange(
+            UUID transferId,
+            FileMetadata expectedMetadata,
+            long offset,
+            long length,
+            DownloadSink sink,
+            long metadataTimeoutMillis,
+            BooleanSupplier cancelled) throws InterruptedException {
         if (closed.get()) {
             throw new PeerException("PEER_NOT_CONNECTED", "The peer connection is no longer active.");
         }
@@ -235,12 +253,14 @@ public final class PeerConnection {
         incomingTransfers.put(requestId, frames);
 
         try {
-            channel.writeJson(PeerProtocol.request(requestId, PeerProtocol.REQUEST_FILE_RANGE, Map.of(
-                    "fileName", expectedMetadata.fileName(),
-                    "size", expectedMetadata.size(),
-                    "sha256", expectedMetadata.sha256(),
-                    "offset", offset,
-                    "length", length)));
+            Map<String, Object> rangePayload = new java.util.LinkedHashMap<>();
+            rangePayload.put("fileName", expectedMetadata.fileName());
+            rangePayload.put("size", expectedMetadata.size());
+            rangePayload.put("sha256", expectedMetadata.sha256());
+            rangePayload.put("offset", offset);
+            rangePayload.put("length", length);
+            if (transferId != null) rangePayload.put("transferId", transferId.toString());
+            channel.writeJson(PeerProtocol.request(requestId, PeerProtocol.REQUEST_FILE_RANGE, rangePayload));
 
             JsonNode response;
             try {
