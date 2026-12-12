@@ -89,6 +89,7 @@ export interface ResumableDownloadSnapshot {
   receivedBytes: number;
   totalChunks: number;
   completedChunks: number;
+  destinationDir?: string;
 }
 
 export interface TransferSnapshot {
@@ -180,11 +181,12 @@ export interface P2PBridgeApi {
     downloadMulti(peerIds: string[], fileName: string): Promise<DownloadAccepted | null>;
     cancel(taskId: string): Promise<TransferSnapshot>;
     list(): Promise<TransferSnapshot[]>;
-    listResumable(): Promise<ResumableDownloadSnapshot[] | null>;
+    listResumable(promptForDirectory?: boolean): Promise<ResumableDownloadSnapshot[] | null>;
     resume(taskId: string, peerIds: string[]): Promise<DownloadAccepted>;
   };
   uploadTransfers: {
     list(): Promise<UploadTransferSnapshot[]>;
+    cancel(transferId: string, peerId: string): Promise<UploadTransferSnapshot>;
   };
   internet: {
     openSharedFile(fileName: string): Promise<InternetSharedFileHandle>;
