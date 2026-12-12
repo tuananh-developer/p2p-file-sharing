@@ -49,6 +49,8 @@ class PeerUploadMonitoringTest {
         Files.write(shared.resolve("large.bin"), contents);
 
         try {
+            source.trustPeerFingerprint(receiver.getSecuritySnapshot().localFingerprint());
+            receiver.trustPeerFingerprint(source.getSecuritySnapshot().localFingerprint());
             source.setDeviceName("Laptop Fedora");
             receiver.setDeviceName("Ubuntu VM");
 
