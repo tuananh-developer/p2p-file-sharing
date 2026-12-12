@@ -914,7 +914,7 @@ public final class PeerConnection {
             writeErrorResponse(requestId, "DUPLICATE_REQUEST", "This transfer request is already active.");
             return;
         }
-        outboundTransferIds.put(requestId, upload == null ? null : upload.transferId);
+        if (upload != null) outboundTransferIds.put(requestId, upload.transferId);
 
         boolean metadataSent = false;
         long sentBytes = 0;
