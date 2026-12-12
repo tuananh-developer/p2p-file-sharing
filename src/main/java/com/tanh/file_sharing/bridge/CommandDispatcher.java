@@ -70,6 +70,8 @@ public final class CommandDispatcher {
                     requiredText(body, "destinationDir")));
             case "transfer.cancel" -> Map.of("transfer",
                     peerService.cancelDownload(requiredUuid(body, "taskId")));
+            case "upload.cancel" -> Map.of("upload", peerService.cancelUpload(
+                    requiredUuid(body, "peerId"), requiredUuid(body, "transferId")));
             case "transfer.listResumable" -> Map.of("downloads",
                     peerService.listResumableDownloads(requiredText(body, "destinationDir")));
             case "transfer.resume" -> Map.of("download", peerService.resumeDownload(
