@@ -383,7 +383,7 @@ public final class PeerService implements AutoCloseable {
         }
         return knownPeers.getOrDefault(remotePeerId, new RemotePeerSnapshot(
                 known.peerId(), known.host(), known.port(), known.direction(),
-                ConnectionStatus.DISCONNECTED, known.connectedAt()));
+                ConnectionStatus.DISCONNECTED, known.connectedAt(), known.deviceName()));
     }
 
     public PeerSnapshot getPeerStatus() {
