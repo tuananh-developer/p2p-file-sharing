@@ -13,6 +13,8 @@ const api: P2PBridgeApi = {
     list: () => ipcRenderer.invoke("peer:list"),
     connect: (input) => ipcRenderer.invoke("peer:connect", input),
     disconnect: (peerId) => ipcRenderer.invoke("peer:disconnect", peerId),
+    getDeviceName: () => ipcRenderer.invoke("peer:get-device-name"),
+    setDeviceName: (name) => ipcRenderer.invoke("peer:set-device-name", name),
   },
   security: {
     getStatus: () => ipcRenderer.invoke("security:status"),
@@ -40,6 +42,9 @@ const api: P2PBridgeApi = {
     listResumable: () => ipcRenderer.invoke("transfer:list-resumable"),
     resume: (taskId, peerIds) =>
       ipcRenderer.invoke("transfer:resume", { taskId, peerIds }),
+  },
+  uploadTransfers: {
+    list: () => ipcRenderer.invoke("upload-transfer:list"),
   },
   internet: {
     openSharedFile: (fileName) =>
