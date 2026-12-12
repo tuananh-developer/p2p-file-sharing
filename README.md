@@ -76,6 +76,8 @@ Lấy trạng thái thư mục chia sẻ:
 {"id":"share-status-1","command":"share.getDirectory","payload":{}}
 ```
 
+Trong desktop Electron, đường dẫn được chọn sẽ được lưu cục bộ tại `userData/shared-directory.json` và tự khôi phục mỗi khi app hoặc Java backend khởi động. Java Core vẫn kiểm tra lại thư mục có tồn tại và có quyền đọc hay không. Nếu thư mục đang nằm trên ổ đĩa/mount chưa khả dụng, app sẽ không bật chia sẻ; đường dẫn đã lưu được giữ lại để thử khôi phục ở lần khởi động tiếp theo. Ứng dụng không tự tạo, di chuyển hoặc xóa thư mục được chọn. Khi chạy Java Core độc lập qua JSON Lines, cấu hình vẫn chỉ tồn tại trong phiên process đó.
+
 Liệt kê file local ở cấp đầu của thư mục đã chọn:
 
 ```json
@@ -250,7 +252,7 @@ Deployment and security details: [docs/internet-connectivity.md](docs/internet-c
 - [x] Request-correlated JSON Lines responses and asynchronous events
 - [x] Bounded connection and handshake timeout
 - [x] Resource cleanup on peer stop / application shutdown
-- [x] Session-scoped shared directory selection and safe top-level file listing
+- [x] Persistent desktop shared-directory selection with startup validation and safe top-level file listing
 - [x] Remote file-list requests, case-insensitive search and per-peer error isolation
 - [x] Single-source and multi-source ranged transfers, per-range progress, cancellation and final SHA-256 verification
 - [x] Electron Java process lifecycle, startup readiness, correlated responses and shutdown cleanup
