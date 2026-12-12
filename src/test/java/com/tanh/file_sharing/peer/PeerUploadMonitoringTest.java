@@ -31,8 +31,11 @@ class PeerUploadMonitoringTest {
         int sourcePort = availablePort();
         int receiverPort = distinctPort(sourcePort);
         CopyOnWriteArrayList<ObservedEvent> sourceEvents = new CopyOnWriteArrayList<>();
-        EventPublisher sourcePublisher = (name, data) ->
+        EventPublisher sourcePublisher = (name, data) -> {
+            if (name.equals("uploadTransferStatusChanged") || name.equals("uploadTransferProgress")) {
                 sourceEvents.add(new ObservedEvent(name, eventData(data)));
+            }
+        };
 
         PeerService source = new PeerService(mapper, sourcePublisher, UUID.randomUUID(),
                 temporaryDirectory.resolve("source-security"));
