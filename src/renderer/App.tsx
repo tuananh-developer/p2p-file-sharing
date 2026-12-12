@@ -1233,18 +1233,7 @@ function App() {
                   Add shared folder
                 </button>
               )}
-              {activePage === "transfers" && (
-                <button
-                  className="button secondary"
-                  onClick={handleFindResumable}
-                  disabled={
-                    backend.status !== "READY" || !!busy["transfer-resumable"]
-                  }
-                >
-                  <Icon name="refresh" />
-                  Scan for partials
-                </button>
-              )}
+
               {activePage === "devices" && (
                 <span className="state-chip">
                   <i className={connectedPeers.length ? "online" : ""} />
@@ -2244,15 +2233,18 @@ function App() {
                           : transfer.status === "COMPLETED"
                             ? 100
                             : 0;
+                      const resumable = resumableDownloads.find(
+                        (item) => item.taskId === transfer.taskId,
+                      );
+                      const displayPercent = resumable && resumable.totalBytes > 0
+                        ? Math.min(100, resumable.receivedBytes / resumable.totalBytes * 100)
+                        : percent;
                       const terminal = [
                         "COMPLETED",
                         "FAILED",
                         "CANCELLED",
                         "PAUSED",
                       ].includes(transfer.status);
-                      const resumable = resumableDownloads.find(
-                        (item) => item.taskId === transfer.taskId,
-                      );
                       return (
                         <div className="transfer-row" key={transfer.taskId}>
                           <FileTypeIcon
@@ -2278,7 +2270,7 @@ function App() {
                             <div className="progress-track">
                               <div
                                 className="progress-fill"
-                                style={{ width: percent.toFixed(1) + "%" }}
+                                style={{ width: displayPercent.toFixed(1) + "%" }}
                               />
                             </div>
                             <div className="transfer-meta">
