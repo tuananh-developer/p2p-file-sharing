@@ -2287,7 +2287,7 @@ function App() {
                 </div>
                 {uploadTransfers.length === 0 ? (
                   <Empty
-                    icon="upload"
+                    icon="transfer"
                     title="No outgoing uploads yet"
                     detail="When another peer downloads a shared file, its device name, IP address and send progress will appear here."
                   />
