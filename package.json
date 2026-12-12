@@ -1,6 +1,6 @@
 {
   "name": "p2p-file-sharing-desktop",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "description": "Electron and React desktop shell for the Java P2P file sharing core",
   "main": "dist/electron/main.js",
