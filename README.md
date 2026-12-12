@@ -207,7 +207,7 @@ Asynchronous event:
 {"type":"event","event":"connectionStatusChanged","data":{"peerId":"...","status":"CONNECTED"}}
 ```
 
-Supported commands: `peer.start`, `peer.stop`, `peer.connect`, `peer.disconnect`, `peer.status`, `peer.list`, `peer.getDeviceName`, `peer.setDeviceName`, `share.setDirectory`, `share.getDirectory`, `files.listLocal`, `files.listRemote`, `files.search`, `transfer.download`, `transfer.downloadMulti`, `transfer.cancel`, `transfer.list`, `app.shutdown`. Legacy operation names (`startPeer`, `stopPeer`, `setSharedDirectory`, `searchFiles`, `downloadFile`, etc.) are accepted as aliases.
+Supported commands: `peer.start`, `peer.stop`, `peer.connect`, `peer.disconnect`, `peer.status`, `peer.list`, `peer.getDeviceName`, `peer.setDeviceName`, `share.setDirectory`, `share.getDirectory`, `files.listLocal`, `files.listRemote`, `files.search`, `transfer.download`, `transfer.downloadMulti`, `transfer.cancel`, `transfer.list`, `upload.cancel`, `app.shutdown`. Legacy operation names (`startPeer`, `stopPeer`, `setSharedDirectory`, `searchFiles`, `downloadFile`, etc.) are accepted as aliases.
 
 See [`docs/protocol.md`](docs/protocol.md) for the TCP handshake and connection framing contract.
 
@@ -231,7 +231,9 @@ Before building a packaged desktop release, copy `.env.example` to `.env` and se
 
 ## LAN transfer monitoring
 
-The Transfers page tracks both downloads and outgoing uploads. When a trusted peer requests a file, the source device displays the remote peer's advertised device name, IP address, file name, sent-byte progress and final status. The receiver reports whether the download completed and passed its SHA-256 check, paused, failed or was cancelled. Outgoing transfer metadata is stored locally in Electron's `userData/upload-history.json`; the file contents remain in the selected shared directory and are never copied into the history file. If an upload is still active when the app closes, it is recovered as `INTERRUPTED`.
+The Transfers page tracks both downloads and outgoing uploads. When a trusted peer requests a file, the source device displays the remote peer's advertised device name, IP address, file name, sent-byte progress and final status. The sender can stop one active upload without disconnecting the peer; the receiver keeps its verified ranges in a resumable `PAUSED` download. Outgoing transfer metadata is stored locally in Electron's `userData/upload-history.json`; file contents remain in the selected shared directory and are never copied into the history file. If an upload is still active when the app closes, it is recovered as `INTERRUPTED`.
+
+Download destinations are remembered locally (up to 12 recently used folders) in `userData/download-directories.json`. At startup the app scans remembered folders for valid `.part.resume` manifests; **Scan for partials** rescans those folders without opening a folder picker. A folder is requested once only when no remembered destination is currently available. Verified partials and their **Continue** action appear directly in the Download queue.
 
 ## Internet peer connectivity
 
