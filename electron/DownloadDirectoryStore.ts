@@ -10,7 +10,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function normalizeDirectory(value: unknown): string | null {
-  if (typeof value !== "string" || !value.trim() || value.includes("\\0")) return null;
+  if (typeof value !== "string" || !value.trim() || value.includes("\0")) return null;
   try {
     return resolve(value.trim());
   } catch {
