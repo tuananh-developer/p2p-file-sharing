@@ -27,6 +27,7 @@ import {
   type InternetIncomingFileOffer,
   type InternetSessionSnapshot,
   type InternetTransferProgress,
+  type IceTransportPolicyMode,
 } from "./internetPeer";
 
 type WorkspacePage =
@@ -192,6 +193,8 @@ function App() {
     message: string;
   } | null>(null);
   const [inviteInput, setInviteInput] = useState("");
+  const [iceTransportPolicy, setIceTransportPolicy] =
+    useState<IceTransportPolicyMode>("all");
   const [internetState, setInternetState] = useState<InternetSessionSnapshot>({
     status: "IDLE",
     invite: null,
@@ -200,6 +203,10 @@ function App() {
     remoteConfirmed: false,
     secure: false,
     detail: "No Internet peer session.",
+    iceTransportPolicy: "all",
+    selectedRoute: "UNKNOWN",
+    localCandidateType: null,
+    remoteCandidateType: null,
   });
   const [incomingInternetFile, setIncomingInternetFile] =
     useState<InternetIncomingFileOffer | null>(null);
@@ -855,7 +862,7 @@ function App() {
   const handleCreateInternetInvite = () => {
     void runAction("internet-create", async () => {
       const session = createInternetSession();
-      const invite = await session.createInvite(SIGNALING_URL);
+      const invite = await session.createInvite(SIGNALING_URL, iceTransportPolicy);
       setNotice({
         kind: "success",
         message:
@@ -939,6 +946,10 @@ function App() {
         remoteConfirmed: false,
         secure: false,
         detail: "Internet peer session closed.",
+        iceTransportPolicy: "all",
+        selectedRoute: "UNKNOWN",
+        localCandidateType: null,
+        remoteCandidateType: null,
       });
       setIncomingInternetFile(null);
     });
@@ -1950,6 +1961,30 @@ function App() {
                   sharing files.
                 </div>
                 <p className="hint">Signaling is configured automatically by Mesh. No server URL needs to be entered.</p>
+                <div className="ice-mode-control">
+                  <label className="field-full" htmlFor="ice-transport-policy">
+                    ICE connection mode for new invites
+                    <select
+                      id="ice-transport-policy"
+                      value={iceTransportPolicy}
+                      onChange={(event) =>
+                        setIceTransportPolicy(event.target.value as IceTransportPolicyMode)
+                      }
+                      disabled={
+                        !!internetSession.current ||
+                        !!busy["internet-create"] ||
+                        !!busy["internet-join"]
+                      }
+                    >
+                      <option value="all">Auto — allow direct and TURN paths</option>
+                      <option value="relay">Force TURN Relay — demo / testing</option>
+                    </select>
+                  </label>
+                  <p>
+                    The selected mode is embedded in the invite code. The joining device automatically adopts
+                    the sender's mode, so both peers use the same ICE policy.
+                  </p>
+                </div>
                 <div className="two-column invite-columns">
                   <div className="invite-panel">
                     <h3>Create an invite</h3>
@@ -1982,7 +2017,9 @@ function App() {
                   </div>
                   <div className="invite-panel">
                     <h3>Join an invite</h3>
-                    <p>Paste the complete code shared by the other person.</p>
+                    <p>
+                      Paste the complete code shared by the other person. The ICE mode is read from the invite.
+                    </p>
                     <label className="field-full">
                       <textarea
                         rows={3}
@@ -2023,6 +2060,42 @@ function App() {
                     </button>
                   )}
                 </div>
+                {internetState.status !== "IDLE" && (
+                  <div className="ice-route-card">
+                    <div className="ice-route-heading">
+                      <strong>ICE transport diagnostics</strong>
+                      <span className="state-chip">
+                        {internetState.iceTransportPolicy === "relay"
+                          ? "Force TURN Relay"
+                          : "Auto"}
+                      </span>
+                    </div>
+                    <div className="ice-route-grid">
+                      <div className="ice-route-item">
+                        <small>Selected path</small>
+                        <b>
+                          {internetState.selectedRoute === "RELAY"
+                            ? "TURN relay"
+                            : internetState.selectedRoute === "DIRECT"
+                              ? "Direct ICE"
+                              : "Waiting for selected pair"}
+                        </b>
+                      </div>
+                      <div className="ice-route-item">
+                        <small>Local candidate</small>
+                        <b>{internetState.localCandidateType ?? "—"}</b>
+                      </div>
+                      <div className="ice-route-item">
+                        <small>Remote candidate</small>
+                        <b>{internetState.remoteCandidateType ?? "—"}</b>
+                      </div>
+                    </div>
+                    <p>
+                      The selected path is read from the active WebRTC candidate pair. A relay candidate on either
+                      side means the connection is using TURN.
+                    </p>
+                  </div>
+                )}
                 {internetState.authenticationCode && (
                   <div className="safety-code">
                     <div>

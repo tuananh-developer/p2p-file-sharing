@@ -5,6 +5,9 @@ const CHUNK_BYTES = 48 * 1024;
 const WINDOW_BYTES = CHUNK_BYTES * 4;
 const MAX_FILE_BYTES = 50 * 1024 * 1024 * 1024;
 
+export type IceTransportPolicyMode = "all" | "relay";
+export type IceSelectedRoute = "DIRECT" | "RELAY" | "UNKNOWN";
+
 export interface InternetSessionSnapshot {
   status: "IDLE" | "SIGNALING" | "CONNECTING" | "VERIFYING" | "CONNECTED" | "CLOSED" | "FAILED";
   invite: string | null;
@@ -13,6 +16,10 @@ export interface InternetSessionSnapshot {
   remoteConfirmed: boolean;
   secure: boolean;
   detail: string;
+  iceTransportPolicy: IceTransportPolicyMode;
+  selectedRoute: IceSelectedRoute;
+  localCandidateType: string | null;
+  remoteCandidateType: string | null;
 }
 
 export interface InternetIncomingFileOffer {
@@ -40,6 +47,7 @@ interface Invite {
   roomSecret: string;
   hostPeerId: string;
   expiresAt: number;
+  iceTransportPolicy?: IceTransportPolicyMode;
 }
 
 interface SignalMessage {
@@ -141,6 +149,9 @@ function decodeInvite(value: string): Invite {
       typeof invite.roomId !== "string" || !/^[A-Za-z0-9_-]{20,40}$/.test(invite.roomId) ||
       typeof invite.roomSecret !== "string" || !/^[A-Za-z0-9_-]{40,64}$/.test(invite.roomSecret) ||
       typeof invite.hostPeerId !== "string" || !/^[0-9a-f-]{36}$/i.test(invite.hostPeerId) ||
+      (invite.iceTransportPolicy !== undefined &&
+        invite.iceTransportPolicy !== "all" &&
+        invite.iceTransportPolicy !== "relay") ||
       typeof invite.expiresAt !== "number" || !Number.isSafeInteger(invite.expiresAt) ||
       invite.expiresAt <= Date.now()) {
     throw new Error("Invite code is malformed or expired.");
@@ -151,12 +162,19 @@ function decodeInvite(value: string): Invite {
     roomId: invite.roomId,
     roomSecret: invite.roomSecret,
     hostPeerId: invite.hostPeerId.toLowerCase(),
-    expiresAt: invite.expiresAt
+    expiresAt: invite.expiresAt,
+    // Older invite codes do not contain a policy; keep them compatible with Auto.
+    iceTransportPolicy: invite.iceTransportPolicy ?? "all"
   };
 }
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function isTurnServer(server: RTCIceServer): boolean {
+  const urls = Array.isArray(server.urls) ? server.urls : [server.urls];
+  return urls.some((url) => typeof url === "string" && /^turns?:/i.test(url.trim()));
 }
 
 async function stableTransferId(fileName: string, size: number, sha256: string): Promise<string> {
@@ -471,6 +489,10 @@ export class InternetPeerSession {
   private roomSecret = "";
   private remotePeerId = "";
   private inviteCode: string | null = null;
+  private iceTransportPolicy: IceTransportPolicyMode = "all";
+  private selectedRoute: IceSelectedRoute = "UNKNOWN";
+  private localCandidateType: string | null = null;
+  private remoteCandidateType: string | null = null;
   private pc: RTCPeerConnection | null = null;
   private channel: RTCDataChannel | null = null;
   private pollAbort: AbortController | null = null;
@@ -508,6 +530,10 @@ export class InternetPeerSession {
       localConfirmed: this.localConfirmed,
       remoteConfirmed: this.remoteConfirmed,
       secure,
+      iceTransportPolicy: this.iceTransportPolicy,
+      selectedRoute: this.selectedRoute,
+      localCandidateType: this.localCandidateType,
+      remoteCandidateType: this.remoteCandidateType,
       detail: this.closed ? "Internet peer session closed." :
         secure ? "DTLS-encrypted DataChannel verified by matching safety codes." :
         this.authCode ? "Compare the safety code with the other person before confirming." :
@@ -526,8 +552,15 @@ export class InternetPeerSession {
     this.callbacks.onState({ ...this.snapshot(), status: "FAILED", detail: message });
   }
 
-  async createInvite(signalingUrl: string): Promise<string> {
+  async createInvite(
+    signalingUrl: string,
+    iceTransportPolicy: IceTransportPolicyMode = "all"
+  ): Promise<string> {
     this.assertFresh();
+    this.iceTransportPolicy = iceTransportPolicy;
+    this.selectedRoute = "UNKNOWN";
+    this.localCandidateType = null;
+    this.remoteCandidateType = null;
     this.serverUrl = normalizeUrl(signalingUrl);
     this.publish();
     try {
@@ -548,13 +581,16 @@ export class InternetPeerSession {
         roomId: room.roomId,
         roomSecret: room.roomSecret,
         hostPeerId: this.peerId,
-        expiresAt: room.expiresAt
+        expiresAt: room.expiresAt,
+        iceTransportPolicy: this.iceTransportPolicy
       });
       await this.createConnection(true);
       this.startPolling();
       this.publish();
       return this.inviteCode;
     } catch (error) {
+      // Do not leave a copyable invite behind when its ICE transport could not be created.
+      this.inviteCode = null;
       this.fail(error);
       throw error;
     }
@@ -569,6 +605,11 @@ export class InternetPeerSession {
       this.roomId = invite.roomId;
       this.roomSecret = invite.roomSecret;
       this.remotePeerId = invite.hostPeerId;
+      this.iceTransportPolicy = invite.iceTransportPolicy ?? "all";
+      this.selectedRoute = "UNKNOWN";
+      this.localCandidateType = null;
+      this.remoteCandidateType = null;
+      this.publish();
       await this.request("/v1/rooms/" + this.roomId + "/join", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -611,28 +652,106 @@ export class InternetPeerSession {
     return body as T;
   }
 
+  private async refreshSelectedIceRoute(connection: RTCPeerConnection): Promise<void> {
+    try {
+      const report = await connection.getStats();
+      if (this.closed || this.pc !== connection) return;
+
+      const records = Array.from(report.values()) as unknown as IceDiagnosticStats[];
+      const recordsById = new Map(records.map((record) => [record.id, record]));
+      const selectedPairIds = new Set(
+        records
+          .filter((record) => record.type === "transport")
+          .map((record) => record.selectedCandidatePairId)
+          .filter((id): id is string => typeof id === "string")
+      );
+      const selectedPair =
+        records.find((record) =>
+          record.type === "candidate-pair" && selectedPairIds.has(record.id)
+        ) ??
+        records.find((record) =>
+          record.type === "candidate-pair" &&
+          record.state === "succeeded" &&
+          record.nominated === true
+        );
+
+      if (!selectedPair) return;
+
+      const local = selectedPair.localCandidateId
+        ? recordsById.get(selectedPair.localCandidateId)
+        : undefined;
+      const remote = selectedPair.remoteCandidateId
+        ? recordsById.get(selectedPair.remoteCandidateId)
+        : undefined;
+      const localType = local?.candidateType ?? null;
+      const remoteType = remote?.candidateType ?? null;
+      if (!localType || !remoteType) return;
+
+      const selectedRoute: IceSelectedRoute =
+        localType === "relay" || remoteType === "relay" ? "RELAY" : "DIRECT";
+      const changed =
+        this.selectedRoute !== selectedRoute ||
+        this.localCandidateType !== localType ||
+        this.remoteCandidateType !== remoteType;
+
+      this.selectedRoute = selectedRoute;
+      this.localCandidateType = localType;
+      this.remoteCandidateType = remoteType;
+
+      if (changed) {
+        console.info("[ICE selected path]", {
+          policy: this.iceTransportPolicy,
+          selectedRoute,
+          localCandidateType: localType,
+          remoteCandidateType: remoteType
+        });
+        this.publish();
+      }
+    } catch (error) {
+      console.warn("[ICE route] Could not read selected ICE candidate pair:", error);
+    }
+  }
+
   private async createConnection(initiator: boolean): Promise<void> {
     let iceServers: RTCIceServer[] = [{ urls: "stun:stun.l.google.com:19302" }];
+    let turnConfigError: unknown = null;
     try {
       const config = await this.request<{ iceServers?: RTCIceServer[] }>(
         "/v1/rooms/" + this.roomId + "/turn-credentials",
         { method: "POST" }
       );
-      if (Array.isArray(config.iceServers) && config.iceServers.length) iceServers = config.iceServers;
+      if (Array.isArray(config.iceServers) && config.iceServers.length) {
+        iceServers = config.iceServers;
+      }
     } catch (error) {
-      this.callbacks.onError("TURN relay is not configured or unavailable; trying direct ICE only. " + errorText(error));
+      turnConfigError = error;
+    }
+
+    const turnAvailable = iceServers.some(isTurnServer);
+    if (!turnAvailable) {
+      const detail = turnConfigError
+        ? errorText(turnConfigError)
+        : "The signaling service did not return any TURN server URLs.";
+      if (this.iceTransportPolicy === "relay") {
+        throw new Error(
+          "Force TURN Relay was selected, but TURN is unavailable. Configure a reachable TURN server and valid credentials. " +
+          detail
+        );
+      }
+      this.callbacks.onError(
+        "TURN relay is unavailable; continuing with direct ICE candidates only. " + detail
+      );
     }
 
     const connection = new RTCPeerConnection({
       iceServers,
       iceCandidatePoolSize: 2,
-      // Diagnostic mode: force relay-to-relay ICE checks on both peers.
-      iceTransportPolicy: "relay"
+      iceTransportPolicy: this.iceTransportPolicy
     });
     this.pc = connection;
 
     console.info("[ICE configuration]", {
-      iceTransportPolicy: "relay",
+      iceTransportPolicy: this.iceTransportPolicy,
       iceCandidatePoolSize: 2,
       iceServers: iceServers.map((server) => ({
         urls: server.urls,
@@ -683,6 +802,7 @@ export class InternetPeerSession {
         this.fail(new Error("ICE connection failed. Inspect candidate-pair diagnostics for the failed path."));
       } else {
         this.publish();
+        void this.refreshSelectedIceRoute(connection);
       }
     };
 
@@ -690,6 +810,7 @@ export class InternetPeerSession {
       const state = connection.iceConnectionState;
       console.info("[ICE state]", state);
       scheduleIceDiagnostics(connection, state);
+      void this.refreshSelectedIceRoute(connection);
 
       if (state === "failed") {
         this.fail(new Error("ICE connectivity checks failed. Inspect requestsSent/responsesReceived and candidate addresses in the ICE diagnostics."));
@@ -711,6 +832,7 @@ export class InternetPeerSession {
     channel.binaryType = "arraybuffer";
     channel.onopen = () => {
       this.publish();
+      if (this.pc) void this.refreshSelectedIceRoute(this.pc);
       void this.updateSafetyCode().catch((error) => this.fail(error));
     };
     channel.onclose = () => this.publish();

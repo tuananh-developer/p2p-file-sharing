@@ -312,6 +312,18 @@ input, textarea { accent-color: var(--md-primary); }
 .invite-panel p { margin: 5px 0 11px; color: #84919a; font-size: 9px; line-height: 1.5; }
 .invite-panel .field-full { margin-top: 11px; }
 .session-footer { min-height: 38px; margin-top: 9px; display: flex; align-items: center; justify-content: space-between; gap: 10px; color: #84919a; font-size: 9px; }
+.ice-mode-control { margin: 12px 0 4px; padding: 12px; border: 1px solid #dbe2e6; border-radius: 10px; background: #f8fafb; }
+.ice-mode-control .field-full select { width: 100%; min-height: 42px; padding: 9px 11px; border: 1px solid #cbd4da; border-radius: 8px; background: #fff; color: #23323e; outline: 0; font-size: 11px; }
+.ice-mode-control .field-full select:focus { border-color: #6e9350; box-shadow: 0 0 0 2px rgba(83,124,49,.12); }
+.ice-mode-control p { margin: 7px 0 0; color: #84919a; font-size: 9px; line-height: 1.5; }
+.ice-route-card { margin-top: 10px; padding: 12px; border: 1px solid #dbe2e6; border-radius: 10px; background: #f8fafb; }
+.ice-route-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; color: #283741; font-size: 10px; }
+.ice-route-grid { margin-top: 10px; display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 9px; }
+.ice-route-item { min-width: 0; padding: 9px; display: flex; flex-direction: column; gap: 5px; border-radius: 8px; background: #fff; }
+.ice-route-item small { color: #84919a; font-size: 9px; }
+.ice-route-item b { overflow-wrap: anywhere; color: #35444d; font: 700 11px ui-monospace,monospace; text-transform: uppercase; }
+.ice-route-card > p { margin: 9px 0 0; color: #84919a; font-size: 9px; line-height: 1.5; }
+@media (max-width: 720px) { .ice-route-grid { grid-template-columns: 1fr; } }
 .safety-code { margin-top: 12px; padding: 15px; display: flex; justify-content: space-between; gap: 15px; border: 1px solid #cbd9b6; border-radius: 12px; background: #f0f7e9; }
 .safety-code > div:first-child { display: flex; flex-direction: column; gap: 6px; }
 .safety-code small { color: #60764a; font: 9px ui-monospace,monospace; letter-spacing: .1em; }
