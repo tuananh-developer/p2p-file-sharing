@@ -605,7 +605,7 @@ export class InternetPeerSession {
       this.roomId = invite.roomId;
       this.roomSecret = invite.roomSecret;
       this.remotePeerId = invite.hostPeerId;
-      this.iceTransportPolicy = invite.iceTransportPolicy;
+      this.iceTransportPolicy = invite.iceTransportPolicy ?? "all";
       this.selectedRoute = "UNKNOWN";
       this.localCandidateType = null;
       this.remoteCandidateType = null;
