@@ -655,7 +655,7 @@ export class InternetPeerSession {
   private async refreshSelectedIceRoute(connection: RTCPeerConnection): Promise<void> {
     try {
       const report = await connection.getStats();
-      if (this.pc !== connection) return;
+      if (this.closed || this.pc !== connection) return;
 
       const records = Array.from(report.values()) as unknown as IceDiagnosticStats[];
       const recordsById = new Map(records.map((record) => [record.id, record]));
