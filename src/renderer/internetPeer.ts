@@ -589,6 +589,8 @@ export class InternetPeerSession {
       this.publish();
       return this.inviteCode;
     } catch (error) {
+      // Do not leave a copyable invite behind when its ICE transport could not be created.
+      this.inviteCode = null;
       this.fail(error);
       throw error;
     }
