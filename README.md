@@ -23,6 +23,8 @@ Electron Main quản lý tiến trình Java, IPC và quyền truy cập hệ th�
 ### Kết nối qua Internet
 
 - Tạo invite có thời hạn để hai thiết bị thiết lập phiên WebRTC.
+- Chọn ICE mode **Auto** (cho phép direct và TURN) hoặc **Force TURN Relay** để kiểm thử relay; mode được nhúng trong invite để cả hai peer áp dụng giống nhau.
+- Hiển thị candidate pair đang được chọn, gồm đường **Direct ICE** hoặc **TURN relay** và loại candidate ở hai phía.
 - DataChannel truyền file theo chunk nhị phân 48 KiB, với tối đa 4 chunk đang chờ ACK.
 - Xác minh mã an toàn 8 chữ số được tạo từ DTLS SHA-256 fingerprints; cả hai phía phải xác nhận.
 - Lưu checkpoint nhận file bền vững và hỗ trợ tiếp tục Internet transfer sau khi ứng dụng/phiên bị gián đoạn.
@@ -175,7 +177,7 @@ Internet transport sử dụng WebRTC DataChannel và cần signaling service c�
 4. Đợi WebRTC kết nối, sau đó so sánh mã an toàn 8 chữ số qua kênh riêng và xác nhận trên cả hai thiết bị.
 5. Sender chọn file; receiver chấp nhận và chọn thư mục đích.
 
-STUN có thể giúp tạo kết nối trực tiếp nhưng không đảm bảo hoạt động với mọi NAT/firewall. Với mạng restrictive hoặc symmetric NAT cần một TURN relay có thể truy cập được. Cloudflare Worker chỉ đóng vai trò signaling, **không phải TURN server**. Hãy xem [docs/internet-connectivity.md](docs/internet-connectivity.md) và tài liệu triển khai tương ứng.
+Ở chế độ **Auto**, ICE được phép chọn đường trực tiếp hoặc TURN relay tùy khả năng kết nối. Chế độ **Force TURN Relay** giới hạn candidate được sử dụng vào relay để kiểm thử TURN; nếu signaling không cấp TURN server, ứng dụng báo lỗi thay vì âm thầm chuyển sang direct. Mode do người tạo invite chọn và được nhúng trong invite để peer tham gia tự động áp dụng cùng policy. STUN hỗ trợ khám phá candidate nhưng không đảm bảo kết nối trực tiếp với mọi NAT/firewall. Cloudflare Worker chỉ đóng vai trò signaling, **không phải TURN server**. Hãy xem [docs/internet-connectivity.md](docs/internet-connectivity.md) và tài liệu triển khai tương ứng.
 
 WebRTC receiver lưu partial và checkpoint trong vùng user-data riêng của ứng dụng. Khi resume, app kiểm tra lại danh tính transfer (tên, kích thước và SHA-256), chỉ tiếp tục từ checkpoint đã ghi bền vững và xác minh SHA-256 cuối cùng trước khi publish file. Giới hạn kích thước hiện tại của Internet transfer là 50 GiB.
 
