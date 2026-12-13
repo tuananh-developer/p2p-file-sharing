@@ -34,7 +34,7 @@ This is separate from the existing Java TCP listener. STUN discovers candidate a
 
 The no-VPS deployment is in `infra/cloudflare-signaling/`. It uses a Cloudflare Worker as the public HTTPS API and SQLite-backed Durable Objects as short-lived room coordinators. It preserves the current desktop API, so the app can keep using its existing invite flow and long polling.
 
-The Worker is only the rendezvous point: it stores room metadata and forwards small SDP/ICE control messages. It never receives file contents. After ICE establishes a direct path, file chunks flow between the two desktop peers over the WebRTC DataChannel. Neither the sender's nor receiver's computer has to run a public signaling server or stay online as a server 24/7; both devices only need to stay online during their own transfer session.
+The Worker is only the rendezvous point: it stores room metadata and forwards small SDP/ICE control messages. It never receives file contents. After ICE establishes a viable candidate pair, file chunks flow over the WebRTC DataChannel either directly between the two peers or through a separately operated TURN relay. Neither the sender's nor receiver's computer has to run a public signaling server or stay online as a server 24/7; both devices only need to stay online during their own transfer session.
 
 STUN helps discover usable network candidates but cannot guarantee direct connectivity through every NAT/firewall. When direct ICE fails, a separate TURN service such as coturn is required to relay traffic. Cloudflare Workers is not a TURN service. See `infra/cloudflare-signaling/README.md` for deployment and Free-plan limits.
 
