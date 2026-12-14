@@ -166,7 +166,7 @@ public final class InternetReceiveStore implements AutoCloseable {
             if (checkpoint) {
                 try {
                     receive.handle.force(true);
-                    saveManifest(receive.manifestPath, new ResumeManifest(
+                    saveManifest(receive.manifest, new ResumeManifest(
                             MANIFEST_VERSION,
                             receive.identity.transferId(),
                             receive.identity.fileName(),
@@ -238,7 +238,7 @@ public final class InternetReceiveStore implements AutoCloseable {
             try {
                 if (receive.nextOffset > receive.persistedOffset) {
                     receive.handle.force(true);
-                    saveManifest(receive.manifestPath, new ResumeManifest(
+                    saveManifest(receive.manifest, new ResumeManifest(
                             MANIFEST_VERSION,
                             receive.identity.transferId(),
                             receive.identity.fileName(),
