@@ -435,7 +435,7 @@ export class InternetPeerSession {
           status,
           detail: String(data.detail ?? "")
         });
-        if (status === "COMPLETED" || status === "FAILED" || status === "CANCELLED") {
+        if (status === "COMPLETED" || status === "FAILED" || status === "CANCELLED" || status === "INTERRUPTED") {
           this.incomingOffer = null;
           this.callbacks.onIncomingFile(null);
         }
@@ -601,16 +601,18 @@ export class InternetPeerSession {
     await this.files.sendFile({ sessionId: this.sessionId, fileName });
   }
 
-  async acceptIncomingFile(): Promise<void> {
+  async acceptIncomingFile(): Promise<boolean> {
     const offer = this.incomingOffer;
     if (!offer || !this.isSecure()) throw new Error("There is no verified incoming file offer.");
-    await this.files.acceptFile({
+    const accepted = await this.files.acceptFile({
       sessionId: this.sessionId,
       transferId: offer.transferId,
       fileName: offer.fileName
     });
+    if (!accepted) return false;
     this.incomingOffer = null;
     this.callbacks.onIncomingFile(null);
+    return true;
   }
 
   async rejectIncomingFile(): Promise<void> {

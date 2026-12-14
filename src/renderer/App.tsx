@@ -907,7 +907,8 @@ function App() {
     void runAction("internet-accept-file", async () => {
       if (!internetSession.current)
         throw new Error("No Internet session is active.");
-      await internetSession.current.acceptIncomingFile();
+      const accepted = await internetSession.current.acceptIncomingFile();
+      if (!accepted) return;
       setNotice({
         kind: "success",
         message: "Download destination selected. Receiving file.",
@@ -917,7 +918,7 @@ function App() {
 
   const handleRejectInternetFile = () => {
     void runAction("internet-reject-file", async () => {
-      internetSession.current?.rejectIncomingFile();
+      await internetSession.current?.rejectIncomingFile();
       setNotice({ kind: "info", message: "Incoming file offer rejected." });
     });
   };

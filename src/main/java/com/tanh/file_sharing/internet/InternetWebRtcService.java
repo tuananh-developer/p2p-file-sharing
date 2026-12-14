@@ -150,6 +150,16 @@ public final class InternetWebRtcService implements AutoCloseable {
             throw new IllegalArgumentException("The safety code must contain eight digits in NNNN-NNNN format.");
         }
         session.expectedSafetyCode = code;
+        String pending = session.pendingRemoteSafetyCode;
+        if (pending != null) {
+            if (pending.equals(code)) {
+                session.remoteConfirmed = true;
+                publish("internetRemoteSafetyConfirmed", Map.of("sessionId", session.id, "confirmed", true));
+            } else {
+                publishError(session, "The remote peer confirmed a different safety code.");
+            }
+            session.pendingRemoteSafetyCode = null;
+        }
         return Map.of("ready", session.controlChannel != null);
     }
 
@@ -450,7 +460,11 @@ public final class InternetWebRtcService implements AutoCloseable {
         try {
             if ("security-confirm".equals(type)) {
                 String code = message.path("authenticationCode").asText("");
-                if (session.expectedSafetyCode == null || !session.expectedSafetyCode.equals(code)) {
+                if (session.expectedSafetyCode == null) {
+                    session.pendingRemoteSafetyCode = code;
+                    return;
+                }
+                if (!session.expectedSafetyCode.equals(code)) {
                     throw new IllegalArgumentException("The remote peer confirmed a different safety code.");
                 }
                 session.remoteConfirmed = true;
@@ -1066,6 +1080,7 @@ public final class InternetWebRtcService implements AutoCloseable {
         private volatile DataChannel fileChannel;
         private volatile Subscription statsSubscription;
         private volatile String expectedSafetyCode;
+        private volatile String pendingRemoteSafetyCode;
         private volatile boolean localConfirmed;
         private volatile boolean remoteConfirmed;
         private volatile Outgoing activeOutgoing;
