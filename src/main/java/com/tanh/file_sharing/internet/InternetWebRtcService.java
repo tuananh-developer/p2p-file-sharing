@@ -3,11 +3,13 @@ package com.tanh.file_sharing.internet;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tanh.file_sharing.event.EventPublisher;
-import com.tanh.file_sharing.peer.PeerService;
 import com.tanh.file_sharing.model.SharedDirectorySnapshot;
+import com.tanh.file_sharing.peer.PeerService;
+import com.tanh.file_sharing.sharing.SharedDirectoryService;
 import dev.onvoid.webrtc.client.AudioMode;
 import dev.onvoid.webrtc.client.ChannelState;
 import dev.onvoid.webrtc.client.DataChannel;
+import dev.onvoid.webrtc.client.Message;
 import dev.onvoid.webrtc.client.Peer;
 import dev.onvoid.webrtc.client.PeerOptions;
 import dev.onvoid.webrtc.client.PeerState;
@@ -15,42 +17,50 @@ import dev.onvoid.webrtc.client.PeerStats;
 import dev.onvoid.webrtc.client.SignalMessage;
 import dev.onvoid.webrtc.client.Subscription;
 import dev.onvoid.webrtc.client.WebRtc;
-import dev.onvoid.webrtc.client.transfer.FileTransfers;
-import dev.onvoid.webrtc.client.transfer.IncomingTransfer;
-import dev.onvoid.webrtc.client.transfer.OutgoingTransfer;
-import dev.onvoid.webrtc.client.transfer.Transfer;
-import dev.onvoid.webrtc.client.transfer.TransferOffer;
-import dev.onvoid.webrtc.client.transfer.TransferOptions;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
-import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Owns Internet PeerConnections and DataChannels inside the Java process.
- * Signaling is intentionally supplied by the desktop shell: the peer API
- * emits browser-compatible SDP/ICE JSON and accepts the same JSON back.
+ * Owns Internet PeerConnections, DataChannels and resumable file-byte transfer
+ * inside the Java process. HTTPS signaling remains a desktop-shell concern.
  */
 public final class InternetWebRtcService implements AutoCloseable {
     public static final long MAX_FILE_BYTES = 50L * 1024 * 1024 * 1024;
     private static final int CHUNK_BYTES = 48 * 1024;
-    private static final int ACK_WINDOW_BYTES = CHUNK_BYTES * 4;
+    private static final long ACK_WINDOW_BYTES = CHUNK_BYTES * 4L;
+    private static final int FRAME_MAGIC = 0x50324653; // "P2FS"
+    private static final byte FRAME_VERSION = 1;
+    private static final int FRAME_HEADER_BYTES = Integer.BYTES + 1 + 16 + Long.BYTES + Integer.BYTES;
     private static final String CONTROL_LABEL = "p2p-control";
     private static final String FILE_LABEL = "p2p-file-transfer";
 
     private final ObjectMapper mapper;
     private final EventPublisher events;
     private final PeerService peerService;
+    private final InternetReceiveStore receiveStore;
+    private final ExecutorService transferExecutor;
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
     private volatile WebRtc runtime;
     private volatile boolean closed;
@@ -59,6 +69,13 @@ public final class InternetWebRtcService implements AutoCloseable {
         this.mapper = mapper;
         this.events = events == null ? EventPublisher.noop() : events;
         this.peerService = peerService;
+        Path workingDirectory = Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize();
+        this.receiveStore = new InternetReceiveStore(mapper, workingDirectory.resolve("internet-transfer-resume"));
+        this.transferExecutor = Executors.newFixedThreadPool(2, runnable -> {
+            Thread thread = new Thread(runnable, "p2p-internet-transfer");
+            thread.setDaemon(true);
+            return thread;
+        });
     }
 
     public Map<String, Object> create(String sessionId, boolean polite, String icePolicy, JsonNode iceServers) {
@@ -67,24 +84,20 @@ public final class InternetWebRtcService implements AutoCloseable {
         if (!"all".equals(icePolicy) && !"relay".equals(icePolicy)) {
             throw new IllegalArgumentException("iceTransportPolicy must be 'all' or 'relay'.");
         }
-        if (sessions.containsKey(sessionId)) {
-            throw new IllegalArgumentException("An Internet peer session with this ID already exists.");
-        }
-
-        PeerOptions.Builder options = PeerOptions.builder()
-                .name("p2p-" + sessionId.substring(0, 8))
-                .polite(polite)
-                .relayOnly("relay".equals(icePolicy))
-                .channelSendLimit(16L * 1024 * 1024)
-                .channelReceiveLimit(16L * 1024 * 1024);
-
-        configureIceServers(options, iceServers, "relay".equals(icePolicy));
         Session session = new Session(sessionId, icePolicy);
         if (sessions.putIfAbsent(sessionId, session) != null) {
             throw new IllegalArgumentException("An Internet peer session with this ID already exists.");
         }
 
         try {
+            PeerOptions.Builder options = PeerOptions.builder()
+                    .name("p2p-" + sessionId.substring(0, 8))
+                    .polite(polite)
+                    .relayOnly("relay".equals(icePolicy))
+                    .channelSendLimit(16L * 1024 * 1024)
+                    .channelReceiveLimit(16L * 1024 * 1024);
+            configureIceServers(options, iceServers, "relay".equals(icePolicy));
+
             Peer peer = getRuntime().createPeer(options
                     .signaling(message -> publish("internetSignal", Map.of(
                             "sessionId", sessionId,
@@ -92,9 +105,7 @@ public final class InternetWebRtcService implements AutoCloseable {
                     .build());
             session.peer = peer;
             peer.onStateChange(state -> publishPeerState(session, state));
-            peer.onError(error -> publish("internetError", Map.of(
-                    "sessionId", sessionId,
-                    "message", safeMessage(error))));
+            peer.onError(error -> publishError(session, safeMessage(error)));
             peer.onChannel(channel -> attachChannel(session, channel));
             session.statsSubscription = peer.onStats(Duration.ofSeconds(2), stats -> publishStats(session, stats));
 
@@ -102,12 +113,12 @@ public final class InternetWebRtcService implements AutoCloseable {
                 attachChannel(session, peer.createChannel(CONTROL_LABEL));
                 attachChannel(session, peer.createChannel(FILE_LABEL));
             }
-
             publishPeerState(session, peer.state());
-            return Map.of("sessionId", sessionId, "state", peer.state().name(), "iceTransportPolicy", icePolicy);
+            return Map.of("sessionId", sessionId, "state", peer.state().name(),
+                    "iceTransportPolicy", icePolicy);
         } catch (RuntimeException error) {
             sessions.remove(sessionId, session);
-            closeSession(session);
+            closeSession(session, false);
             throw new IllegalStateException("Could not create the Java WebRTC peer: " + safeMessage(error), error);
         }
     }
@@ -127,9 +138,6 @@ public final class InternetWebRtcService implements AutoCloseable {
             throw new IllegalArgumentException("The safety code must contain eight digits in NNNN-NNNN format.");
         }
         session.expectedSafetyCode = code;
-        if (session.remoteConfirmed) {
-            publish("internetRemoteSafetyConfirmed", Map.of("sessionId", sessionId, "confirmed", true));
-        }
         return Map.of("ready", session.controlChannel != null);
     }
 
@@ -142,110 +150,164 @@ public final class InternetWebRtcService implements AutoCloseable {
             throw new IllegalStateException("The Java WebRTC control DataChannel is not open.");
         }
         if (!session.localConfirmed) {
-            try {
-                String payload = mapper.writeValueAsString(Map.of(
-                        "type", "security-confirm",
-                        "authenticationCode", code));
-                session.controlChannel.send(payload).get(5, TimeUnit.SECONDS);
-                session.localConfirmed = true;
-            } catch (Exception error) {
-                throw new IllegalStateException("Could not send the local safety-code confirmation.", error);
-            }
+            sendControl(session, Map.of("type", "security-confirm", "authenticationCode", code));
+            session.localConfirmed = true;
         }
-        publish("internetLocalSafetyConfirmed", Map.of("sessionId", sessionId, "confirmed", true));
+        publish("internetLocalSafetyConfirmed", Map.of("sessionId", session.id, "confirmed", true));
         return Map.of("confirmed", true);
     }
 
     public Map<String, Object> sendFile(String sessionId, String filePath) {
         Session session = requireSecureSession(sessionId);
-        if (session.fileTransfers == null) {
-            throw new IllegalStateException("The Java WebRTC file DataChannel is not ready.");
-        }
-        if (session.activeTransfer != null && !session.activeTransfer.whenDone().isDone()) {
-            throw new IllegalStateException("Finish the current Internet transfer first.");
+        synchronized (session) {
+            if (session.activeOutgoing != null || session.activeReceive != null || session.incomingOffer != null) {
+                throw new IllegalStateException("Finish or cancel the current Internet transfer first.");
+            }
         }
 
-        Path source = validateSharedFile(filePath);
+        Path sourcePath = validateSharedFile(filePath);
+        Outgoing outgoing;
         try {
-            long size = Files.size(source);
-            if (size > MAX_FILE_BYTES) {
-                throw new IllegalArgumentException("The selected file exceeds the 50 GiB Internet transfer limit.");
+            BasicFileAttributes before = Files.readAttributes(sourcePath, BasicFileAttributes.class,
+                    LinkOption.NOFOLLOW_LINKS);
+            FileChannel source = FileChannel.open(sourcePath,
+                    java.util.Set.<java.nio.file.OpenOption>of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS));
+            boolean handedOff = false;
+            try {
+                long size = source.size();
+                if (size < 0 || size > MAX_FILE_BYTES) {
+                    throw new IllegalArgumentException("The selected file exceeds the 50 GiB Internet transfer limit.");
+                }
+                String sha256 = hashFile(source, size);
+                BasicFileAttributes after = Files.readAttributes(sourcePath, BasicFileAttributes.class,
+                        LinkOption.NOFOLLOW_LINKS);
+                if (source.size() != size || before.size() != after.size()
+                        || !before.lastModifiedTime().equals(after.lastModifiedTime())
+                        || (before.fileKey() != null && !before.fileKey().equals(after.fileKey()))) {
+                    throw new IOException("The shared file changed while it was being prepared for transfer.");
+                }
+                String transferId = stableTransferId(sourcePath.getFileName().toString(), size, sha256);
+                outgoing = new Outgoing(transferId, sourcePath.getFileName().toString(), size, sha256, source);
+                handedOff = true;
+            } finally {
+                if (!handedOff) source.close();
             }
-            OutgoingTransfer transfer = session.fileTransfers.send(source);
-            session.activeTransfer = transfer;
-            monitorTransfer(session, transfer, "SENDING");
-            publishTransfer(session, transfer, "SENDING", transfer.progress().bytes(),
-                    transfer.size(), "OFFERED", "Waiting for the recipient to accept.");
-            return Map.of("transferId", transfer.id(), "fileName", transfer.name(), "size", transfer.size());
         } catch (IOException error) {
-            throw new IllegalStateException("Could not open the selected shared file.", error);
+            throw new IllegalStateException("Could not prepare the selected shared file.", error);
         }
+
+        synchronized (session) {
+            if (session.activeOutgoing != null || session.activeReceive != null || session.incomingOffer != null) {
+                outgoing.close();
+                throw new IllegalStateException("Another Internet transfer became active.");
+            }
+            session.activeOutgoing = outgoing;
+        }
+        publishTransfer(session, outgoing.transferId, outgoing.fileName, "SENDING", 0, outgoing.size,
+                "OFFERED", "Waiting for the recipient to accept the file.");
+        sendControl(session, Map.of(
+                "type", "file-offer",
+                "transferId", outgoing.transferId,
+                "fileName", outgoing.fileName,
+                "size", outgoing.size,
+                "sha256", outgoing.sha256));
+        return Map.of("transferId", outgoing.transferId, "fileName", outgoing.fileName,
+                "size", outgoing.size, "sha256", outgoing.sha256);
     }
 
     public Map<String, Object> acceptFile(String sessionId, String transferId, String targetPath) {
         Session session = requireSecureSession(sessionId);
-        TransferOffer offer = session.offers.remove(transferId);
-        if (offer == null) {
-            throw new IllegalArgumentException("The incoming file offer is no longer available.");
+        PendingOffer offer;
+        synchronized (session) {
+            offer = session.incomingOffer;
+            if (offer == null || !offer.identity.transferId().equals(transferId)) {
+                throw new IllegalArgumentException("The incoming file offer is no longer available.");
+            }
+            if (session.activeReceive != null || session.activeOutgoing != null) {
+                throw new IllegalStateException("Another Internet transfer is already active.");
+            }
         }
-        if (targetPath == null || targetPath.isBlank() || targetPath.length() > 4096) {
-            session.offers.putIfAbsent(transferId, offer);
-            throw new IllegalArgumentException("A valid destination path is required.");
-        }
+
         Path target = Path.of(targetPath).toAbsolutePath().normalize();
-        Path parent = target.getParent();
-        if (parent == null || !Files.isDirectory(parent)) {
-            session.offers.putIfAbsent(transferId, offer);
-            throw new IllegalArgumentException("The destination directory does not exist.");
-        }
-        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
-            session.offers.putIfAbsent(transferId, offer);
-            throw new IllegalArgumentException("The destination already exists. Choose a different file name; overwriting is disabled.");
-        }
         try {
-            IncomingTransfer transfer = offer.accept(target);
-            session.activeTransfer = transfer;
-            monitorTransfer(session, transfer, "RECEIVING");
-            publishTransfer(session, transfer, "RECEIVING", transfer.progress().bytes(),
-                    transfer.size(), "TRANSFERRING", "Receiving file through Java WebRTC.");
-            return Map.of("transferId", transfer.id(), "fileName", transfer.name(), "targetPath", target.toString());
-        } catch (RuntimeException error) {
-            throw new IllegalStateException("Could not accept the incoming file.", error);
+            InternetReceiveStore.Receive receive = receiveStore.begin(offer.identity, target);
+            synchronized (session) {
+                if (session.incomingOffer != offer || session.activeReceive != null) {
+                    receiveStore.suspend(receive);
+                    throw new IllegalStateException("The incoming file offer changed before it could be accepted.");
+                }
+                session.activeReceive = receive;
+                session.incomingOffer = null;
+            }
+            publishTransfer(session, offer.identity.transferId(), offer.identity.fileName(), "RECEIVING",
+                    receive.nextOffset(), offer.identity.size(), "TRANSFERRING",
+                    receive.nextOffset() > 0 ? "Resuming from a verified durable checkpoint." : "Receiving file through Java WebRTC.");
+            sendControl(session, Map.of(
+                    "type", "file-accept",
+                    "transferId", offer.identity.transferId(),
+                    "nextOffset", receive.nextOffset()));
+            return Map.of("transferId", offer.identity.transferId(),
+                    "fileName", offer.identity.fileName(), "offset", receive.nextOffset());
+        } catch (IOException error) {
+            throw new IllegalStateException("Could not prepare the destination for the incoming file: "
+                    + safeMessage(error), error);
         }
     }
 
     public Map<String, Object> rejectFile(String sessionId, String transferId) {
         Session session = requireSession(sessionId);
-        TransferOffer offer = session.offers.remove(transferId);
-        if (offer != null) {
-            offer.reject("The recipient declined the file.");
-            publish("internetTransferProgress", Map.of(
-                    "sessionId", sessionId,
-                    "transferId", transferId,
-                    "fileName", offer.safeFileName(),
-                    "direction", "RECEIVING",
-                    "transferredBytes", 0,
-                    "totalBytes", offer.size(),
-                    "status", "CANCELLED",
-                    "detail", "Incoming file offer declined."));
+        PendingOffer offer = session.incomingOffer;
+        if (offer != null && offer.identity.transferId().equals(transferId)) {
+            session.incomingOffer = null;
+            sendControl(session, Map.of("type", "file-reject", "transferId", transferId));
+            publishTransfer(session, transferId, offer.identity.fileName(), "RECEIVING",
+                    offer.resumeOffset, offer.identity.size(), "CANCELLED", "Incoming file offer declined.");
         }
         return Map.of("rejected", offer != null);
     }
 
     public Map<String, Object> cancelTransfer(String sessionId) {
         Session session = requireSession(sessionId);
-        Transfer active = session.activeTransfer;
-        if (active != null && !active.whenDone().isDone()) {
-            active.cancel();
+        Outgoing outgoing;
+        InternetReceiveStore.Receive receive;
+        PendingOffer offer;
+        synchronized (session) {
+            outgoing = session.activeOutgoing;
+            receive = session.activeReceive;
+            offer = session.incomingOffer;
+            session.activeOutgoing = null;
+            session.activeReceive = null;
+            session.incomingOffer = null;
         }
-        return Map.of("cancelled", active != null);
+
+        if (outgoing != null) {
+            sendControl(session, Map.of("type", "file-cancel", "transferId", outgoing.transferId));
+            outgoing.close();
+            publishTransfer(session, outgoing.transferId, outgoing.fileName, "SENDING",
+                    outgoing.acked, outgoing.size, "CANCELLED", "Internet transfer cancelled.");
+        }
+        if (receive != null) {
+            sendControl(session, Map.of("type", "file-cancel", "transferId", receive.identity().transferId()));
+            try {
+                receiveStore.abort(receive);
+            } catch (IOException error) {
+                publishError(session, "Could not remove the cancelled partial file: " + safeMessage(error));
+            }
+            publishTransfer(session, receive.identity().transferId(), receive.identity().fileName(),
+                    "RECEIVING", receive.nextOffset(), receive.identity().size(), "CANCELLED",
+                    "Internet transfer cancelled and its partial data removed.");
+        }
+        if (offer != null) {
+            sendControl(session, Map.of("type", "file-reject", "transferId", offer.identity.transferId()));
+            publishTransfer(session, offer.identity.transferId(), offer.identity.fileName(), "RECEIVING",
+                    offer.resumeOffset, offer.identity.size(), "CANCELLED", "Incoming file offer declined.");
+        }
+        return Map.of("cancelled", outgoing != null || receive != null || offer != null);
     }
 
     public Map<String, Object> close(String sessionId) {
         Session session = sessions.remove(sessionId);
-        if (session != null) {
-            closeSession(session);
-        }
+        if (session != null) closeSession(session, true);
         return Map.of("closed", true);
     }
 
@@ -254,14 +316,11 @@ public final class InternetWebRtcService implements AutoCloseable {
         if (servers != null && servers.isArray()) {
             int count = 0;
             for (JsonNode server : servers) {
-                if (!server.isObject()) {
-                    continue;
-                }
+                if (!server.isObject()) continue;
                 JsonNode urlsNode = server.get("urls");
-                List<String> urls = new ArrayList<>();
-                if (urlsNode != null && urlsNode.isTextual()) {
-                    urls.add(urlsNode.asText());
-                } else if (urlsNode != null && urlsNode.isArray()) {
+                java.util.List<String> urls = new java.util.ArrayList<>();
+                if (urlsNode != null && urlsNode.isTextual()) urls.add(urlsNode.asText());
+                else if (urlsNode != null && urlsNode.isArray()) {
                     urlsNode.forEach(value -> {
                         if (value.isTextual()) urls.add(value.asText());
                     });
@@ -271,16 +330,11 @@ public final class InternetWebRtcService implements AutoCloseable {
                 for (String url : urls) {
                     String normalized = url.trim();
                     if (!(normalized.startsWith("stun:") || normalized.startsWith("stuns:")
-                            || normalized.startsWith("turn:") || normalized.startsWith("turns:"))) {
-                        continue;
-                    }
-                    if (++count > 16) {
-                        throw new IllegalArgumentException("At most 16 ICE server URLs may be configured.");
-                    }
-                    if (normalized.startsWith("turn:") || normalized.startsWith("turns:")) {
+                            || normalized.startsWith("turn:") || normalized.startsWith("turns:"))) continue;
+                    if (++count > 16) throw new IllegalArgumentException("At most 16 ICE server URLs may be configured.");
+                    boolean turn = normalized.startsWith("turn:") || normalized.startsWith("turns:");
+                    if (turn) {
                         hasTurn = true;
-                    }
-                    if (normalized.startsWith("turn:") || normalized.startsWith("turns:")) {
                         if (username == null || credential == null) {
                             throw new IllegalArgumentException("TURN URLs require username and credential values.");
                         }
@@ -306,14 +360,14 @@ public final class InternetWebRtcService implements AutoCloseable {
         }
         try {
             Path root = Path.of(shared.path()).toRealPath();
-            Path candidate = Path.of(input).toRealPath();
-            if (!candidate.getParent().equals(root) || !Files.isRegularFile(candidate, LinkOption.NOFOLLOW_LINKS)
-                    || Files.isSymbolicLink(Path.of(input))) {
-                throw new IllegalArgumentException("Only regular files directly inside the configured shared directory can be sent.");
+            Path original = Path.of(input);
+            if (Files.isSymbolicLink(original)) {
+                throw new IllegalArgumentException("Symbolic links cannot be sent.");
             }
-            long size = Files.size(candidate);
-            if (size < 0 || size > MAX_FILE_BYTES) {
-                throw new IllegalArgumentException("The selected file exceeds the 50 GiB Internet transfer limit.");
+            Path candidate = original.toRealPath();
+            if (!candidate.getParent().equals(root)
+                    || !Files.isRegularFile(candidate, LinkOption.NOFOLLOW_LINKS)) {
+                throw new IllegalArgumentException("Only regular files directly inside the configured shared directory can be sent.");
             }
             return candidate;
         } catch (IOException error) {
@@ -328,31 +382,12 @@ public final class InternetWebRtcService implements AutoCloseable {
                 return;
             }
             session.controlChannel = channel;
-            channel.onStateChange(state -> publish("internetControlChannelState", Map.of(
-                    "sessionId", session.id, "state", state.name())));
-            channel.onMessage(message -> {
-                if (!message.isText()) {
-                    publishError(session, "The control DataChannel received an unexpected binary message.");
-                    return;
-                }
-                try {
-                    JsonNode payload = mapper.readTree(message.text());
-                    if (!"security-confirm".equals(payload.path("type").asText())) {
-                        throw new IllegalArgumentException("Unsupported control message.");
-                    }
-                    String code = payload.path("authenticationCode").asText("");
-                    if (session.expectedSafetyCode == null || !session.expectedSafetyCode.equals(code)) {
-                        throw new IllegalArgumentException("The remote peer confirmed a different safety code.");
-                    }
-                    session.remoteConfirmed = true;
-                    publish("internetRemoteSafetyConfirmed", Map.of(
-                            "sessionId", session.id, "confirmed", true));
-                } catch (Exception error) {
-                    publishError(session, safeMessage(error));
-                }
+            channel.onStateChange(state -> {
+                publish("internetControlChannelState", Map.of("sessionId", session.id, "state", state.name()));
+                if (state == ChannelState.CLOSED) pauseActiveTransfer(session, "The Internet control channel closed.");
             });
-            publish("internetControlChannelState", Map.of(
-                    "sessionId", session.id, "state", channel.state().name()));
+            channel.onMessage(message -> handleControlMessage(session, message));
+            publish("internetControlChannelState", Map.of("sessionId", session.id, "state", channel.state().name()));
             return;
         }
 
@@ -362,77 +397,382 @@ public final class InternetWebRtcService implements AutoCloseable {
                 return;
             }
             session.fileChannel = channel;
-            channel.onStateChange(state -> publish("internetFileChannelState", Map.of(
-                    "sessionId", session.id, "state", state.name())));
-            session.fileTransfers = FileTransfers.over(channel, TransferOptions.builder()
-                    .chunkSize(CHUNK_BYTES)
-                    .window(ACK_WINDOW_BYTES)
-                    .resumable(true)
-                    .build());
-            session.fileTransfers.onOffer(offer -> handleOffer(session, offer));
-            publish("internetFileChannelState", Map.of(
-                    "sessionId", session.id, "state", channel.state().name()));
+            channel.onStateChange(state -> {
+                publish("internetFileChannelState", Map.of("sessionId", session.id, "state", state.name()));
+                if (state == ChannelState.CLOSED) pauseActiveTransfer(session, "The Internet file channel closed.");
+            });
+            channel.onMessage(message -> handleFileMessage(session, message));
+            publish("internetFileChannelState", Map.of("sessionId", session.id, "state", channel.state().name()));
         }
     }
 
-    private void handleOffer(Session session, TransferOffer offer) {
-        if (!isSecure(session)) {
-            offer.reject("Verify both safety codes before transferring files.");
-            publishError(session, "A file offer arrived before both peers confirmed the safety code.");
+    private void handleControlMessage(Session session, Message message) {
+        if (!message.isText()) {
+            publishError(session, "The control DataChannel received an unexpected binary message.");
             return;
         }
-        if (offer.size() < 0 || offer.size() > MAX_FILE_BYTES) {
-            offer.reject("The file exceeds the 50 GiB transfer limit.");
-            publishError(session, "The remote peer offered a file larger than 50 GiB.");
+        final JsonNode payload;
+        try {
+            payload = mapper.readTree(message.text());
+        } catch (IOException error) {
+            publishError(session, "The remote peer sent invalid control JSON.");
             return;
         }
-        if (session.activeTransfer != null && !session.activeTransfer.whenDone().isDone()) {
-            offer.reject("Another transfer is already active.");
+        if (payload == null || !payload.isObject()) {
+            publishError(session, "The remote peer sent an invalid control message.");
             return;
         }
-        session.offers.put(offer.id(), offer);
-        publish("internetIncomingFileOffer", Map.of(
-                "sessionId", session.id,
-                "transferId", offer.id(),
-                "fileName", offer.safeFileName(),
-                "size", offer.size(),
-                "sha256", "",
-                "resumeOffset", 0));
-        publish("internetTransferProgress", Map.of(
-                "sessionId", session.id,
-                "transferId", offer.id(),
-                "fileName", offer.safeFileName(),
-                "direction", "RECEIVING",
-                "transferredBytes", 0,
-                "totalBytes", offer.size(),
-                "status", "OFFERED",
-                "detail", "Waiting for the recipient to accept."));
+        try {
+            transferExecutor.execute(() -> processControl(session, payload));
+        } catch (RuntimeException error) {
+            publishError(session, "Could not queue an Internet control message: " + safeMessage(error));
+        }
     }
 
-    private void monitorTransfer(Session session, Transfer transfer, String direction) {
-        transfer.onProgress(progress -> publishTransfer(session, transfer, direction,
-                progress.bytes(), progress.size(), "TRANSFERRING",
-                direction.equals("SENDING") ? "Sending file through Java WebRTC." : "Receiving file through Java WebRTC."));
-        transfer.whenDone().whenComplete((ignored, error) -> {
-            if (session.activeTransfer == transfer) {
-                session.activeTransfer = null;
+    private void processControl(Session session, JsonNode message) {
+        String type = message.path("type").asText("");
+        try {
+            if ("security-confirm".equals(type)) {
+                String code = message.path("authenticationCode").asText("");
+                if (session.expectedSafetyCode == null || !session.expectedSafetyCode.equals(code)) {
+                    throw new IllegalArgumentException("The remote peer confirmed a different safety code.");
+                }
+                session.remoteConfirmed = true;
+                publish("internetRemoteSafetyConfirmed", Map.of("sessionId", session.id, "confirmed", true));
+                return;
             }
-            if (error == null) {
-                publishTransfer(session, transfer, direction, transfer.size(), transfer.size(),
-                        "COMPLETED", "File transferred and SHA-256 verified by the Java WebRTC transfer layer.");
-            } else {
-                publishTransfer(session, transfer, direction, transfer.progress().bytes(), transfer.size(),
-                        "FAILED", "Transfer failed: " + safeMessage(error));
+            if (!isSecure(session)) {
+                throw new IllegalStateException("The remote peer attempted file transfer before safety-code verification.");
             }
-        });
+
+            switch (type) {
+                case "file-offer" -> receiveOffer(session, message);
+                case "file-accept" -> acceptedOffer(session, message);
+                case "file-reject" -> rejectedOffer(session, message);
+                case "file-ack" -> acknowledged(session, message);
+                case "file-end" -> finishIncoming(session, message);
+                case "file-complete" -> finishOutgoing(session, message);
+                case "file-cancel" -> remoteCancel(session, message);
+                default -> throw new IllegalArgumentException("Unsupported Internet file-transfer control message.");
+            }
+        } catch (Exception error) {
+            publishError(session, safeMessage(error));
+        }
     }
 
-    private void publishTransfer(Session session, Transfer transfer, String direction,
+    private void receiveOffer(Session session, JsonNode message) throws IOException {
+        String transferId = message.path("transferId").asText("");
+        String fileName = message.path("fileName").asText("");
+        long size = message.path("size").asLong(-1);
+        String sha256 = message.path("sha256").asText("").toLowerCase();
+        if (!isUuid(transferId) || !SharedDirectoryService.isSafeFileName(fileName)
+                || fileName.length() > 255 || size < 0 || size > MAX_FILE_BYTES
+                || !sha256.matches("(?i)^[0-9a-f]{64}$")) {
+            sendControl(session, Map.of("type", "file-reject", "transferId", transferId));
+            return;
+        }
+        synchronized (session) {
+            if (session.activeReceive != null || session.activeOutgoing != null || session.incomingOffer != null) {
+                sendControl(session, Map.of("type", "file-reject", "transferId", transferId));
+                return;
+            }
+        }
+        InternetReceiveStore.Identity identity =
+                new InternetReceiveStore.Identity(transferId, fileName, size, sha256);
+        long resumeOffset = receiveStore.inspect(identity);
+        if (resumeOffset < 0 || resumeOffset > size
+                || (resumeOffset != size && resumeOffset % CHUNK_BYTES != 0)) {
+            sendControl(session, Map.of("type", "file-reject", "transferId", transferId));
+            throw new IOException("The saved partial transfer has an invalid checkpoint.");
+        }
+        PendingOffer offer = new PendingOffer(identity, resumeOffset);
+        synchronized (session) {
+            if (session.activeReceive != null || session.activeOutgoing != null || session.incomingOffer != null) {
+                sendControl(session, Map.of("type", "file-reject", "transferId", transferId));
+                return;
+            }
+            session.incomingOffer = offer;
+        }
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("sessionId", session.id);
+        data.put("transferId", transferId);
+        data.put("fileName", fileName);
+        data.put("size", size);
+        data.put("sha256", sha256);
+        data.put("resumeOffset", resumeOffset);
+        publish("internetIncomingFileOffer", data);
+        publishTransfer(session, transferId, fileName, "RECEIVING", resumeOffset, size,
+                "OFFERED", resumeOffset > 0
+                        ? "A saved partial transfer is available to resume."
+                        : "Waiting for you to accept the incoming file.");
+    }
+
+    private void acceptedOffer(Session session, JsonNode message) {
+        String transferId = message.path("transferId").asText("");
+        long nextOffset = message.path("nextOffset").asLong(-1);
+        Outgoing outgoing = session.activeOutgoing;
+        if (outgoing == null || !outgoing.transferId.equals(transferId)) return;
+        synchronized (outgoing) {
+            if (nextOffset < outgoing.acked || nextOffset > outgoing.size
+                    || (nextOffset != outgoing.size && nextOffset % CHUNK_BYTES != 0)
+                    || (outgoing.nextOffset > 0 && nextOffset > outgoing.nextOffset)) {
+                throw new IllegalArgumentException("The recipient requested an invalid resume offset.");
+            }
+            outgoing.nextOffset = Math.max(outgoing.nextOffset, nextOffset);
+            outgoing.acked = Math.max(outgoing.acked, nextOffset);
+        }
+        pumpOutgoing(session, outgoing);
+    }
+
+    private void rejectedOffer(Session session, JsonNode message) {
+        String transferId = message.path("transferId").asText("");
+        Outgoing outgoing = session.activeOutgoing;
+        if (outgoing == null || !outgoing.transferId.equals(transferId)) return;
+        synchronized (session) {
+            if (session.activeOutgoing == outgoing) session.activeOutgoing = null;
+        }
+        outgoing.close();
+        publishTransfer(session, outgoing.transferId, outgoing.fileName, "SENDING", outgoing.acked,
+                outgoing.size, "FAILED", "The recipient declined the file.");
+    }
+
+    private void acknowledged(Session session, JsonNode message) {
+        String transferId = message.path("transferId").asText("");
+        long nextOffset = message.path("nextOffset").asLong(-1);
+        Outgoing outgoing = session.activeOutgoing;
+        if (outgoing == null || !outgoing.transferId.equals(transferId)) return;
+        synchronized (outgoing) {
+            if (nextOffset < outgoing.acked || nextOffset > outgoing.nextOffset
+                    || (nextOffset != outgoing.size && nextOffset % CHUNK_BYTES != 0)) {
+                throw new IllegalArgumentException("The recipient sent an invalid file acknowledgement.");
+            }
+            outgoing.acked = nextOffset;
+        }
+        publishTransfer(session, transferId, outgoing.fileName, "SENDING",
+                nextOffset, outgoing.size, "TRANSFERRING", "Sending file to the remote peer.");
+        pumpOutgoing(session, outgoing);
+    }
+
+    private void finishIncoming(Session session, JsonNode message) throws IOException {
+        String transferId = message.path("transferId").asText("");
+        InternetReceiveStore.Receive receive = session.activeReceive;
+        if (receive == null || !receive.identity().transferId().equals(transferId)) return;
+        InternetReceiveStore.Completed completed = receiveStore.complete(receive);
+        synchronized (session) {
+            if (session.activeReceive == receive) session.activeReceive = null;
+        }
+        sendControl(session, Map.of("type", "file-complete", "transferId", transferId));
+        publishTransfer(session, transferId, completed.fileName(), "RECEIVING",
+                completed.size(), completed.size(), "COMPLETED", "File received and SHA-256 verified.");
+    }
+
+    private void finishOutgoing(Session session, JsonNode message) {
+        String transferId = message.path("transferId").asText("");
+        Outgoing outgoing = session.activeOutgoing;
+        if (outgoing == null || !outgoing.transferId.equals(transferId)) return;
+        synchronized (outgoing) {
+            if (!outgoing.endSent || outgoing.acked != outgoing.size) {
+                throw new IllegalArgumentException("The recipient reported completion before all file bytes were acknowledged.");
+            }
+        }
+        synchronized (session) {
+            if (session.activeOutgoing == outgoing) session.activeOutgoing = null;
+        }
+        outgoing.close();
+        publishTransfer(session, transferId, outgoing.fileName, "SENDING", outgoing.size,
+                outgoing.size, "COMPLETED", "Recipient verified the file SHA-256.");
+    }
+
+    private void remoteCancel(Session session, JsonNode message) throws IOException {
+        String transferId = message.path("transferId").asText("");
+        Outgoing outgoing = session.activeOutgoing;
+        if (outgoing != null && outgoing.transferId.equals(transferId)) {
+            synchronized (session) {
+                if (session.activeOutgoing == outgoing) session.activeOutgoing = null;
+            }
+            outgoing.close();
+            publishTransfer(session, transferId, outgoing.fileName, "SENDING", outgoing.acked,
+                    outgoing.size, "CANCELLED", "The remote peer cancelled the transfer.");
+        }
+        InternetReceiveStore.Receive receive = session.activeReceive;
+        if (receive != null && receive.identity().transferId().equals(transferId)) {
+            synchronized (session) {
+                if (session.activeReceive == receive) session.activeReceive = null;
+            }
+            receiveStore.abort(receive);
+            publishTransfer(session, transferId, receive.identity().fileName(), "RECEIVING",
+                    receive.nextOffset(), receive.identity().size(), "CANCELLED",
+                    "The remote peer cancelled the transfer.");
+        }
+        PendingOffer offer = session.incomingOffer;
+        if (offer != null && offer.identity.transferId().equals(transferId)) {
+            session.incomingOffer = null;
+            publishTransfer(session, transferId, offer.identity.fileName(), "RECEIVING",
+                    offer.resumeOffset, offer.identity.size(), "CANCELLED", "The remote peer cancelled the offer.");
+        }
+    }
+
+    private void handleFileMessage(Session session, Message message) {
+        if (message.isText()) {
+            publishError(session, "The file DataChannel received an unexpected text message.");
+            return;
+        }
+        byte[] frame = message.bytes();
+        try {
+            transferExecutor.execute(() -> processFileFrame(session, frame));
+        } catch (RuntimeException error) {
+            publishError(session, "Could not queue an incoming file chunk: " + safeMessage(error));
+        }
+    }
+
+    private void processFileFrame(Session session, byte[] frame) {
+        try {
+            if (frame.length <= FRAME_HEADER_BYTES || frame.length > FRAME_HEADER_BYTES + CHUNK_BYTES) {
+                throw new IOException("The remote peer sent an invalid binary file frame length.");
+            }
+            ByteBuffer buffer = ByteBuffer.wrap(frame).order(ByteOrder.BIG_ENDIAN);
+            if (buffer.getInt() != FRAME_MAGIC || buffer.get() != FRAME_VERSION) {
+                throw new IOException("The remote peer sent an unsupported binary file frame.");
+            }
+            UUID transferUuid = new UUID(buffer.getLong(), buffer.getLong());
+            String transferId = transferUuid.toString();
+            long offset = buffer.getLong();
+            int length = buffer.getInt();
+            if (length < 1 || length > CHUNK_BYTES || buffer.remaining() != length) {
+                throw new IOException("The remote peer sent an invalid file chunk length.");
+            }
+            byte[] chunk = new byte[length];
+            buffer.get(chunk);
+            InternetReceiveStore.Receive receive = session.activeReceive;
+            if (receive == null || !receive.identity().transferId().equalsIgnoreCase(transferId)
+                    || offset != receive.nextOffset() || offset + length > receive.identity().size()) {
+                throw new IOException("The remote peer sent a file chunk out of order or for an unknown transfer.");
+            }
+            InternetReceiveStore.WriteResult result = receiveStore.write(receive, offset, chunk);
+            if (result.committedOffset() > session.lastReceiveAck) {
+                session.lastReceiveAck = result.committedOffset();
+                sendControl(session, Map.of("type", "file-ack", "transferId", transferId,
+                        "nextOffset", result.committedOffset()));
+            }
+            publishTransfer(session, transferId, receive.identity().fileName(), "RECEIVING",
+                    result.nextOffset(), receive.identity().size(), "TRANSFERRING",
+                    "Receiving file through Java WebRTC.");
+        } catch (Exception error) {
+            publishError(session, safeMessage(error));
+        }
+    }
+
+    private void pumpOutgoing(Session session, Outgoing outgoing) {
+        if (!outgoing.pumping.compareAndSet(false, true)) return;
+        try {
+            transferExecutor.execute(() -> {
+                try {
+                    while (!outgoing.cancelled
+                            && outgoing.nextOffset < outgoing.size
+                            && outgoing.nextOffset - outgoing.acked < ACK_WINDOW_BYTES) {
+                        int length = (int) Math.min(CHUNK_BYTES, outgoing.size - outgoing.nextOffset);
+                        byte[] frame = new byte[FRAME_HEADER_BYTES + length];
+                        ByteBuffer buffer = ByteBuffer.wrap(frame).order(ByteOrder.BIG_ENDIAN);
+                        UUID id = UUID.fromString(outgoing.transferId);
+                        buffer.putInt(FRAME_MAGIC);
+                        buffer.put(FRAME_VERSION);
+                        buffer.putLong(id.getMostSignificantBits());
+                        buffer.putLong(id.getLeastSignificantBits());
+                        buffer.putLong(outgoing.nextOffset);
+                        buffer.putInt(length);
+                        ByteBuffer payload = ByteBuffer.wrap(frame, FRAME_HEADER_BYTES, length);
+                        readFully(outgoing.source, payload, outgoing.nextOffset);
+                        DataChannel channel = session.fileChannel;
+                        if (channel == null || channel.state() != ChannelState.OPEN) {
+                            throw new IOException("The Java WebRTC file DataChannel is not open.");
+                        }
+                        channel.send(frame).get(30, TimeUnit.SECONDS);
+                        outgoing.nextOffset += length;
+                    }
+                    if (!outgoing.cancelled && outgoing.nextOffset == outgoing.size
+                            && outgoing.acked == outgoing.size && !outgoing.endSent) {
+                        outgoing.endSent = true;
+                        sendControl(session, Map.of("type", "file-end", "transferId", outgoing.transferId));
+                    }
+                } catch (Exception error) {
+                    if (!outgoing.cancelled) {
+                        pauseOutgoing(session, outgoing, "File sending was interrupted: " + safeMessage(error));
+                    }
+                } finally {
+                    outgoing.pumping.set(false);
+                    if (!outgoing.cancelled && session.activeOutgoing == outgoing
+                            && (outgoing.nextOffset - outgoing.acked < ACK_WINDOW_BYTES)
+                            && outgoing.nextOffset < outgoing.size) {
+                        // An ACK can arrive while this pump is winding down.
+                        if (outgoing.acked > 0) pumpOutgoing(session, outgoing);
+                    }
+                }
+            });
+        } catch (RuntimeException error) {
+            outgoing.pumping.set(false);
+            pauseOutgoing(session, outgoing, "Could not start the file sender: " + safeMessage(error));
+        }
+    }
+
+    private void pauseOutgoing(Session session, Outgoing outgoing, String detail) {
+        synchronized (session) {
+            if (session.activeOutgoing != outgoing) return;
+            session.activeOutgoing = null;
+        }
+        outgoing.cancelled = true;
+        outgoing.close();
+        publishTransfer(session, outgoing.transferId, outgoing.fileName, "SENDING",
+                outgoing.acked, outgoing.size, "INTERRUPTED", detail + " Send the same file again after reconnecting to resume.");
+    }
+
+    private void pauseActiveTransfer(Session session, String detail) {
+        Outgoing outgoing;
+        InternetReceiveStore.Receive receive;
+        synchronized (session) {
+            outgoing = session.activeOutgoing;
+            receive = session.activeReceive;
+            session.activeOutgoing = null;
+            session.activeReceive = null;
+        }
+        if (outgoing != null) {
+            outgoing.cancelled = true;
+            outgoing.close();
+            publishTransfer(session, outgoing.transferId, outgoing.fileName, "SENDING",
+                    outgoing.acked, outgoing.size, "INTERRUPTED",
+                    detail + " Send the same file again after reconnecting to resume.");
+        }
+        if (receive != null) {
+            try {
+                receiveStore.suspend(receive);
+            } catch (IOException error) {
+                detail += " The last durable checkpoint was retained; suspend reported: " + safeMessage(error);
+            }
+            publishTransfer(session, receive.identity().transferId(), receive.identity().fileName(),
+                    "RECEIVING", receive.persistedOffset(), receive.identity().size(), "INTERRUPTED",
+                    detail + " Rejoin and accept the same file to resume.");
+        }
+    }
+
+    private void sendControl(Session session, Map<String, ?> message) {
+        DataChannel channel = session.controlChannel;
+        if (channel == null || channel.state() != ChannelState.OPEN) {
+            throw new IllegalStateException("The Java WebRTC control DataChannel is not open.");
+        }
+        try {
+            channel.send(mapper.writeValueAsString(message)).whenComplete((ignored, error) -> {
+                if (error != null) publishError(session, "Could not send an Internet control message: " + safeMessage(error));
+            });
+        } catch (IOException error) {
+            throw new IllegalStateException("Could not encode an Internet control message.", error);
+        }
+    }
+
+    private void publishTransfer(Session session, String transferId, String fileName, String direction,
             long transferred, long total, String status, String detail) {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("sessionId", session.id);
-        payload.put("transferId", transfer.id());
-        payload.put("fileName", transfer.name());
+        payload.put("transferId", transferId);
+        payload.put("fileName", fileName);
         payload.put("direction", direction);
         payload.put("transferredBytes", transferred);
         payload.put("totalBytes", total);
@@ -442,18 +782,19 @@ public final class InternetWebRtcService implements AutoCloseable {
     }
 
     private void publishPeerState(Session session, PeerState state) {
-        Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("sessionId", session.id);
-        payload.put("state", state.name());
-        payload.put("iceTransportPolicy", session.icePolicy);
-        publish("internetPeerState", payload);
+        publish("internetPeerState", Map.of(
+                "sessionId", session.id,
+                "state", state.name(),
+                "iceTransportPolicy", session.icePolicy));
+        if (state == PeerState.FAILED || state == PeerState.CLOSED) {
+            pauseActiveTransfer(session, "The Internet peer connection " + state.name().toLowerCase() + ".");
+        }
     }
 
     private void publishStats(Session session, PeerStats stats) {
-        String candidateType = stats.candidateType();
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("sessionId", session.id);
-        payload.put("localCandidateType", candidateType);
+        payload.put("localCandidateType", stats.candidateType());
         payload.put("remoteCandidateType", null);
         payload.put("selectedRoute", stats.transport() == null
                 ? "UNKNOWN" : stats.transport().relayed() ? "RELAY" : "DIRECT");
@@ -501,21 +842,70 @@ public final class InternetWebRtcService implements AutoCloseable {
         }
     }
 
-    private static void requireSessionId(String value) {
-        if (value == null || !value.matches("[0-9a-fA-F-]{36}")) {
-            throw new IllegalArgumentException("A valid Internet session UUID is required.");
+    private static String stableTransferId(String fileName, long size, String sha256) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            String identity = "p2p-file-sharing-internet-resume-v1\0"
+                    + fileName + "\0" + size + "\0" + sha256.toLowerCase();
+            byte[] hash = digest.digest(identity.getBytes(StandardCharsets.UTF_8));
+            char[] hex = HexFormat.of().formatHex(hash).substring(0, 32).toCharArray();
+            hex[12] = '4';
+            int variant = Character.digit(hex[16], 16);
+            hex[16] = Character.forDigit((variant & 0x3) | 0x8, 16);
+            String compact = new String(hex);
+            return compact.substring(0, 8) + "-" + compact.substring(8, 12) + "-"
+                    + compact.substring(12, 16) + "-" + compact.substring(16, 20) + "-"
+                    + compact.substring(20);
+        } catch (NoSuchAlgorithmException error) {
+            throw new IllegalStateException("SHA-256 is required by this Java runtime.", error);
         }
     }
 
+    private static String hashFile(FileChannel file, long size) throws IOException {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            ByteBuffer buffer = ByteBuffer.allocate(1024 * 1024);
+            long offset = 0;
+            while (offset < size) {
+                buffer.clear();
+                buffer.limit((int) Math.min(buffer.capacity(), size - offset));
+                int read = file.read(buffer, offset);
+                if (read <= 0) throw new IOException("The shared file ended while hashing.");
+                digest.update(buffer.array(), 0, read);
+                offset += read;
+            }
+            return HexFormat.of().formatHex(digest.digest());
+        } catch (NoSuchAlgorithmException error) {
+            throw new IllegalStateException("SHA-256 is required by this Java runtime.", error);
+        }
+    }
+
+    private static void readFully(FileChannel file, ByteBuffer buffer, long position) throws IOException {
+        while (buffer.hasRemaining()) {
+            int read = file.read(buffer, position);
+            if (read <= 0) throw new IOException("The shared file changed while it was being sent.");
+            position += read;
+        }
+    }
+
+    private static boolean isUuid(String value) {
+        return value != null && value.matches("(?i)^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$");
+    }
+
+    private static void requireSessionId(String value) {
+        if (!isUuid(value)) throw new IllegalArgumentException("A valid Internet session UUID is required.");
+    }
+
     private static String textOrNull(JsonNode node) {
-        return node != null && node.isTextual() && !node.asText().isBlank() ? node.asText().trim() : null;
+        return node != null && node.isTextual() && !node.asText().isBlank()
+                ? node.asText().trim() : null;
     }
 
     private void publishError(Session session, String message) {
         publish("internetError", Map.of("sessionId", session.id, "message", message));
     }
 
-    private void publish(String event, Map<String, ?> payload) {
+    private void publish(String event, Object payload) {
         events.publish(event, payload);
     }
 
@@ -530,36 +920,50 @@ public final class InternetWebRtcService implements AutoCloseable {
         if (closed) throw new IllegalStateException("The Internet WebRTC service is closed.");
     }
 
-    private void closeSession(Session session) {
+    private void closeSession(Session session, boolean publishClosed) {
         if (!session.closed.compareAndSet(false, true)) return;
-        session.offers.values().forEach(offer -> {
-            try { offer.reject("The Internet session is closing."); } catch (RuntimeException ignored) { }
-        });
-        session.offers.clear();
-        if (session.activeTransfer != null && !session.activeTransfer.whenDone().isDone()) {
-            session.activeTransfer.cancel();
-        }
-        if (session.fileTransfers != null) {
-            try { session.fileTransfers.close(); } catch (RuntimeException ignored) { }
+        pauseActiveTransfer(session, "The Internet peer session was closed.");
+        PendingOffer offer = session.incomingOffer;
+        session.incomingOffer = null;
+        if (offer != null) {
+            publishTransfer(session, offer.identity.transferId(), offer.identity.fileName(), "RECEIVING",
+                    offer.resumeOffset, offer.identity.size(), "INTERRUPTED",
+                    "The session closed before the incoming file was accepted.");
         }
         if (session.statsSubscription != null) {
             try { session.statsSubscription.close(); } catch (RuntimeException ignored) { }
         }
+        if (session.controlChannel != null) {
+            try { session.controlChannel.close(); } catch (RuntimeException ignored) { }
+        }
+        if (session.fileChannel != null) {
+            try { session.fileChannel.close(); } catch (RuntimeException ignored) { }
+        }
         if (session.peer != null) {
             try { session.peer.close(); } catch (RuntimeException ignored) { }
         }
-        publish("internetPeerState", Map.of(
-                "sessionId", session.id,
-                "state", "CLOSED",
-                "iceTransportPolicy", session.icePolicy));
+        if (publishClosed) {
+            publish("internetPeerState", Map.of(
+                    "sessionId", session.id,
+                    "state", "CLOSED",
+                    "iceTransportPolicy", session.icePolicy));
+        }
     }
 
     @Override
     public void close() {
         if (closed) return;
         closed = true;
-        sessions.values().forEach(this::closeSession);
+        sessions.values().forEach(session -> closeSession(session, false));
         sessions.clear();
+        receiveStore.close();
+        transferExecutor.shutdown();
+        try {
+            if (!transferExecutor.awaitTermination(3, TimeUnit.SECONDS)) transferExecutor.shutdownNow();
+        } catch (InterruptedException error) {
+            transferExecutor.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
         WebRtc current = runtime;
         runtime = null;
         if (current != null) {
@@ -571,20 +975,58 @@ public final class InternetWebRtcService implements AutoCloseable {
         private final String id;
         private final String icePolicy;
         private final AtomicBoolean closed = new AtomicBoolean();
-        private final Map<String, TransferOffer> offers = new ConcurrentHashMap<>();
         private volatile Peer peer;
         private volatile DataChannel controlChannel;
         private volatile DataChannel fileChannel;
-        private volatile FileTransfers fileTransfers;
-        private volatile Transfer activeTransfer;
         private volatile Subscription statsSubscription;
         private volatile String expectedSafetyCode;
         private volatile boolean localConfirmed;
         private volatile boolean remoteConfirmed;
+        private volatile Outgoing activeOutgoing;
+        private volatile InternetReceiveStore.Receive activeReceive;
+        private volatile PendingOffer incomingOffer;
+        private volatile long lastReceiveAck;
 
         private Session(String id, String icePolicy) {
             this.id = id;
             this.icePolicy = icePolicy;
+        }
+    }
+
+    private static final class PendingOffer {
+        private final InternetReceiveStore.Identity identity;
+        private final long resumeOffset;
+
+        private PendingOffer(InternetReceiveStore.Identity identity, long resumeOffset) {
+            this.identity = identity;
+            this.resumeOffset = resumeOffset;
+        }
+    }
+
+    private static final class Outgoing implements AutoCloseable {
+        private final String transferId;
+        private final String fileName;
+        private final long size;
+        private final String sha256;
+        private final FileChannel source;
+        private final AtomicBoolean pumping = new AtomicBoolean();
+        private volatile long nextOffset;
+        private volatile long acked;
+        private volatile boolean endSent;
+        private volatile boolean cancelled;
+
+        private Outgoing(String transferId, String fileName, long size, String sha256, FileChannel source) {
+            this.transferId = transferId;
+            this.fileName = fileName;
+            this.size = size;
+            this.sha256 = sha256;
+            this.source = source;
+        }
+
+        @Override
+        public void close() {
+            cancelled = true;
+            try { source.close(); } catch (IOException ignored) { }
         }
     }
 }
