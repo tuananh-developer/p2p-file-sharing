@@ -581,8 +581,8 @@ public final class InternetWebRtcService implements AutoCloseable {
             sendControl(session, Map.of("type", "file-cancel", "transferId", transferId));
             publishTransfer(session, transferId, receive.identity().fileName(), "RECEIVING",
                     receive.persistedOffset(), receive.identity().size(), "FAILED",
-                    "Could not publish the verified file: " + safeMessage(error)
-                            + ". The durable partial was retained; send the same file again to retry.");
+                    "Could not finalize the received file: " + safeMessage(error)
+                            + ". Send the same file again to retry; any valid durable checkpoint is reused.");
         }
     }
 
