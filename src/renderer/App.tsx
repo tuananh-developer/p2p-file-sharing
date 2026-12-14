@@ -2172,16 +2172,9 @@ function App() {
                     <div>
                       <b>Incoming file: {incomingInternetFile.fileName}</b>
                       <small>
-                        {formatBytes(incomingInternetFile.size)} · SHA-256
-                        verification required
+                        {formatBytes(incomingInternetFile.size)} · Java WebRTC transfer
                       </small>
-                      {incomingInternetFile.resumeOffset > 0 && (
-                        <small className="resume-hint">
-                          Resume available: {formatBytes(incomingInternetFile.resumeOffset)} already received
-                          ({Math.floor(incomingInternetFile.resumeOffset / Math.max(1, incomingInternetFile.size) * 100)}%)
-                        </small>
-                      )}
-                      <code>{incomingInternetFile.sha256}</code>
+                      <small>SHA-256 is verified by the Java receiver before completion.</small>
                     </div>
                     <div className="row-actions">
                       <button

@@ -939,7 +939,7 @@ function registerIpcHandlers(): void {
     const sessionId = requireUuid(input?.sessionId, "sessionId");
     const transferId = requireInternetTransferId(input?.transferId);
     const fileName = requireFileName(input?.fileName);
-    const options: OpenDialogOptions = {
+    const options = {
       title: "Save incoming peer file",
       defaultPath: fileName,
       buttonLabel: "Save file"
