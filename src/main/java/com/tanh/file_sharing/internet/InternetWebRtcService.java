@@ -293,13 +293,15 @@ public final class InternetWebRtcService implements AutoCloseable {
         }
 
         if (outgoing != null) {
-            sendControl(session, Map.of("type", "file-cancel", "transferId", outgoing.transferId));
+            try { sendControl(session, Map.of("type", "file-cancel", "transferId", outgoing.transferId)); }
+            catch (RuntimeException ignored) { }
             outgoing.close();
             publishTransfer(session, outgoing.transferId, outgoing.fileName, "SENDING",
                     outgoing.acked, outgoing.size, "CANCELLED", "Internet transfer cancelled.");
         }
         if (receive != null) {
-            sendControl(session, Map.of("type", "file-cancel", "transferId", receive.identity().transferId()));
+            try { sendControl(session, Map.of("type", "file-cancel", "transferId", receive.identity().transferId())); }
+            catch (RuntimeException ignored) { }
             try {
                 receiveStore.abort(receive);
             } catch (IOException error) {
@@ -310,7 +312,8 @@ public final class InternetWebRtcService implements AutoCloseable {
                     "Internet transfer cancelled and its partial data removed.");
         }
         if (offer != null) {
-            sendControl(session, Map.of("type", "file-reject", "transferId", offer.identity.transferId()));
+            try { sendControl(session, Map.of("type", "file-reject", "transferId", offer.identity.transferId())); }
+            catch (RuntimeException ignored) { }
             publishTransfer(session, offer.identity.transferId(), offer.identity.fileName(), "RECEIVING",
                     offer.resumeOffset, offer.identity.size(), "CANCELLED", "Incoming file offer declined.");
         }
@@ -683,9 +686,11 @@ public final class InternetWebRtcService implements AutoCloseable {
             synchronized (session) {
                 if (session.closed.get()) return;
                 receive = session.activeReceive;
-                if (receive == null || !receive.identity().transferId().equalsIgnoreCase(transferId)
-                        || offset != receive.nextOffset() || offset + length > receive.identity().size()) {
-                    throw new IOException("The remote peer sent a file chunk out of order or for an unknown transfer.");
+                // Data already in flight when a user cancels can arrive after
+                // the control message. Ignore frames for a transfer no longer active.
+                if (receive == null || !receive.identity().transferId().equalsIgnoreCase(transferId)) return;
+                if (offset != receive.nextOffset() || offset + length > receive.identity().size()) {
+                    throw new IOException("The remote peer sent a file chunk out of order.");
                 }
                 result = receiveStore.write(receive, offset, chunk);
                 if (result.committedOffset() > session.lastReceiveAck) {
@@ -700,12 +705,21 @@ public final class InternetWebRtcService implements AutoCloseable {
                     "Receiving file through Java WebRTC.");
         } catch (Exception error) {
             currentReceive = session.activeReceive;
-            if (currentReceive != null) {
-                failIncoming(session, currentReceive, safeMessage(error));
-            } else {
+            if (currentReceive != null && !session.closed.get()) {
+                if (isDataChannelUnavailable(session)) {
+                    pauseActiveTransfer(session, "The data channel closed while a chunk was being written.");
+                } else {
+                    failIncoming(session, currentReceive, safeMessage(error));
+                }
+            } else if (!session.closed.get()) {
                 publishError(session, safeMessage(error));
             }
         }
+    }
+
+    private boolean isDataChannelUnavailable(Session session) {
+        return session.controlChannel == null || session.controlChannel.state() != ChannelState.OPEN
+                || session.fileChannel == null || session.fileChannel.state() != ChannelState.OPEN;
     }
 
     private void failIncoming(Session session, InternetReceiveStore.Receive receive, String detail) {
@@ -753,12 +767,15 @@ public final class InternetWebRtcService implements AutoCloseable {
                         buffer.putInt(length);
                         ByteBuffer payload = ByteBuffer.wrap(frame, FRAME_HEADER_BYTES, length);
                         readFully(outgoing.source, payload, outgoing.nextOffset);
+                        long frameOffset = outgoing.nextOffset;
+                        // Advance before handing the frame to WebRTC: a fast
+                        // receiver can acknowledge it before send() completes.
+                        outgoing.nextOffset += length;
                         DataChannel channel = session.fileChannel;
                         if (channel == null || channel.state() != ChannelState.OPEN) {
                             throw new IOException("The Java WebRTC file DataChannel is not open.");
                         }
                         channel.send(frame).get(30, TimeUnit.SECONDS);
-                        outgoing.nextOffset += length;
                     }
                     if (!outgoing.cancelled && outgoing.nextOffset == outgoing.size
                             && outgoing.acked == outgoing.size && !outgoing.endSent) {
@@ -799,11 +816,14 @@ public final class InternetWebRtcService implements AutoCloseable {
     private void pauseActiveTransfer(Session session, String detail) {
         Outgoing outgoing;
         InternetReceiveStore.Receive receive;
+        PendingOffer pending;
         synchronized (session) {
             outgoing = session.activeOutgoing;
             receive = session.activeReceive;
+            pending = session.incomingOffer;
             session.activeOutgoing = null;
             session.activeReceive = null;
+            session.incomingOffer = null;
             session.lastReceiveAck = 0;
         }
         if (outgoing != null) {
@@ -822,6 +842,11 @@ public final class InternetWebRtcService implements AutoCloseable {
             publishTransfer(session, receive.identity().transferId(), receive.identity().fileName(),
                     "RECEIVING", receive.persistedOffset(), receive.identity().size(), "INTERRUPTED",
                     detail + " Rejoin and accept the same file to resume.");
+        }
+        if (pending != null) {
+            publishTransfer(session, pending.identity.transferId(), pending.identity.fileName(),
+                    "RECEIVING", pending.resumeOffset, pending.identity.size(), "INTERRUPTED",
+                    detail + " Reconnect and resend the same file to receive a new offer.");
         }
     }
 

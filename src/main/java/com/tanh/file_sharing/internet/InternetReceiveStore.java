@@ -52,7 +52,7 @@ public final class InternetReceiveStore implements AutoCloseable {
         }
     }
 
-    public long inspect(Identity identity) throws IOException {
+    public synchronized long inspect(Identity identity) throws IOException {
         validate(identity);
         ensureDirectory();
         Path manifestPath = manifestPath(identity.transferId());
@@ -67,7 +67,7 @@ public final class InternetReceiveStore implements AutoCloseable {
         return manifest.receivedBytes();
     }
 
-    public Receive begin(Identity identity, Path targetPath) throws IOException {
+    public synchronized Receive begin(Identity identity, Path targetPath) throws IOException {
         validate(identity);
         ensureDirectory();
         Path target = targetPath.toAbsolutePath().normalize();
