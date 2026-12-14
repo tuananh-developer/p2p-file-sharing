@@ -73,7 +73,7 @@ interface JavaPeerAdapter {
   setSafetyCode(input: { sessionId: string; code: string }): Promise<unknown>;
   confirmSafetyCode(input: { sessionId: string; code: string }): Promise<unknown>;
   sendFile(input: { sessionId: string; fileName: string }): Promise<unknown>;
-  acceptFile(input: { sessionId: string; transferId: string }): Promise<unknown>;
+  acceptFile(input: { sessionId: string; transferId: string; fileName: string }): Promise<unknown>;
   rejectFile(input: { sessionId: string; transferId: string }): Promise<unknown>;
   cancelTransfer(input: { sessionId: string }): Promise<unknown>;
   closePeer(input: { sessionId: string }): Promise<unknown>;
@@ -605,7 +605,11 @@ export class InternetPeerSession {
   async acceptIncomingFile(): Promise<void> {
     const offer = this.incomingOffer;
     if (!offer || !this.isSecure()) throw new Error("There is no verified incoming file offer.");
-    await this.files.acceptFile({ sessionId: this.sessionId, transferId: offer.transferId });
+    await this.files.acceptFile({
+      sessionId: this.sessionId,
+      transferId: offer.transferId,
+      fileName: offer.fileName
+    });
     this.incomingOffer = null;
     this.callbacks.onIncomingFile(null);
   }

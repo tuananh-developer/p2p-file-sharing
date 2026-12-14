@@ -78,7 +78,7 @@ public final class InternetWebRtcService implements AutoCloseable {
                 .channelSendLimit(16L * 1024 * 1024)
                 .channelReceiveLimit(16L * 1024 * 1024);
 
-        configureIceServers(options, iceServers);
+        configureIceServers(options, iceServers, "relay".equals(icePolicy));
         Session session = new Session(sessionId, icePolicy);
         if (sessions.putIfAbsent(sessionId, session) != null) {
             throw new IllegalArgumentException("An Internet peer session with this ID already exists.");
@@ -249,7 +249,7 @@ public final class InternetWebRtcService implements AutoCloseable {
         return Map.of("closed", true);
     }
 
-    private void configureIceServers(PeerOptions.Builder options, JsonNode servers) {
+    private void configureIceServers(PeerOptions.Builder options, JsonNode servers, boolean relayOnly) {
         boolean hasTurn = false;
         if (servers != null && servers.isArray()) {
             int count = 0;
@@ -291,15 +291,9 @@ public final class InternetWebRtcService implements AutoCloseable {
                 }
             }
         }
-        if (!hasTurn && currentPolicyIsRelay(options)) {
+        if (relayOnly && !hasTurn) {
             throw new IllegalArgumentException("Force TURN Relay requires a TURN URL and valid credentials.");
         }
-    }
-
-    // PeerOptions intentionally owns the final relay policy; this check is made
-    // by create() before constructing the peer using the request's policy.
-    private boolean currentPolicyIsRelay(PeerOptions.Builder ignored) {
-        return false;
     }
 
     private Path validateSharedFile(String input) {
@@ -461,7 +455,8 @@ public final class InternetWebRtcService implements AutoCloseable {
         payload.put("sessionId", session.id);
         payload.put("localCandidateType", candidateType);
         payload.put("remoteCandidateType", null);
-        payload.put("selectedRoute", "relay".equalsIgnoreCase(candidateType) ? "RELAY" : "UNKNOWN");
+        payload.put("selectedRoute", stats.transport() == null
+                ? "UNKNOWN" : stats.transport().relayed() ? "RELAY" : "DIRECT");
         payload.put("bytesSent", stats.bytesSent());
         payload.put("bytesReceived", stats.bytesReceived());
         payload.put("outgoingBitrate", stats.outgoingBitrate());
