@@ -456,6 +456,10 @@ public final class InternetWebRtcService implements AutoCloseable {
                 default -> throw new IllegalArgumentException("Unsupported Internet file-transfer control message.");
             }
         } catch (Exception error) {
+            String transferId = message.path("transferId").asText("");
+            if ("file-offer".equals(type) && isUuid(transferId)) {
+                sendControl(session, Map.of("type", "file-reject", "transferId", transferId));
+            }
             publishError(session, safeMessage(error));
         }
     }
@@ -516,7 +520,8 @@ public final class InternetWebRtcService implements AutoCloseable {
             if (nextOffset < outgoing.acked || nextOffset > outgoing.size
                     || (nextOffset != outgoing.size && nextOffset % CHUNK_BYTES != 0)
                     || (outgoing.nextOffset > 0 && nextOffset > outgoing.nextOffset)) {
-                throw new IllegalArgumentException("The recipient requested an invalid resume offset.");
+                failOutgoing(session, outgoing, "The recipient requested an invalid resume offset.");
+                return;
             }
             outgoing.nextOffset = Math.max(outgoing.nextOffset, nextOffset);
             outgoing.acked = Math.max(outgoing.acked, nextOffset);
@@ -544,7 +549,8 @@ public final class InternetWebRtcService implements AutoCloseable {
         synchronized (outgoing) {
             if (nextOffset < outgoing.acked || nextOffset > outgoing.nextOffset
                     || (nextOffset != outgoing.size && nextOffset % CHUNK_BYTES != 0)) {
-                throw new IllegalArgumentException("The recipient sent an invalid file acknowledgement.");
+                failOutgoing(session, outgoing, "The recipient sent an invalid file acknowledgement.");
+                return;
             }
             outgoing.acked = nextOffset;
         }
@@ -553,17 +559,31 @@ public final class InternetWebRtcService implements AutoCloseable {
         pumpOutgoing(session, outgoing);
     }
 
-    private void finishIncoming(Session session, JsonNode message) throws IOException {
+    private void finishIncoming(Session session, JsonNode message) {
         String transferId = message.path("transferId").asText("");
         InternetReceiveStore.Receive receive = session.activeReceive;
         if (receive == null || !receive.identity().transferId().equals(transferId)) return;
-        InternetReceiveStore.Completed completed = receiveStore.complete(receive);
-        synchronized (session) {
-            if (session.activeReceive == receive) session.activeReceive = null;
+        try {
+            InternetReceiveStore.Completed completed = receiveStore.complete(receive);
+            synchronized (session) {
+                if (session.activeReceive == receive) session.activeReceive = null;
+                session.lastReceiveAck = 0;
+            }
+            sendControl(session, Map.of("type", "file-complete", "transferId", transferId));
+            publishTransfer(session, transferId, completed.fileName(), "RECEIVING",
+                    completed.size(), completed.size(), "COMPLETED", "File received and SHA-256 verified.");
+        } catch (IOException error) {
+            synchronized (session) {
+                if (session.activeReceive == receive) session.activeReceive = null;
+                session.lastReceiveAck = 0;
+            }
+            try { receiveStore.suspend(receive); } catch (IOException ignored) { }
+            sendControl(session, Map.of("type", "file-cancel", "transferId", transferId));
+            publishTransfer(session, transferId, receive.identity().fileName(), "RECEIVING",
+                    receive.persistedOffset(), receive.identity().size(), "FAILED",
+                    "Could not publish the verified file: " + safeMessage(error)
+                            + ". The durable partial was retained; send the same file again to retry.");
         }
-        sendControl(session, Map.of("type", "file-complete", "transferId", transferId));
-        publishTransfer(session, transferId, completed.fileName(), "RECEIVING",
-                completed.size(), completed.size(), "COMPLETED", "File received and SHA-256 verified.");
     }
 
     private void finishOutgoing(Session session, JsonNode message) {
@@ -626,6 +646,7 @@ public final class InternetWebRtcService implements AutoCloseable {
     }
 
     private void processFileFrame(Session session, byte[] frame) {
+        InternetReceiveStore.Receive currentReceive = session.activeReceive;
         try {
             if (frame.length <= FRAME_HEADER_BYTES || frame.length > FRAME_HEADER_BYTES + CHUNK_BYTES) {
                 throw new IOException("The remote peer sent an invalid binary file frame length.");
@@ -658,8 +679,37 @@ public final class InternetWebRtcService implements AutoCloseable {
                     result.nextOffset(), receive.identity().size(), "TRANSFERRING",
                     "Receiving file through Java WebRTC.");
         } catch (Exception error) {
-            publishError(session, safeMessage(error));
+            if (currentReceive != null) {
+                failIncoming(session, currentReceive, safeMessage(error));
+            } else {
+                publishError(session, safeMessage(error));
+            }
         }
+    }
+
+    private void failIncoming(Session session, InternetReceiveStore.Receive receive, String detail) {
+        synchronized (session) {
+            if (session.activeReceive != receive) return;
+            session.activeReceive = null;
+            session.lastReceiveAck = 0;
+        }
+        try { receiveStore.abort(receive); } catch (IOException error) {
+            detail += " Partial-file cleanup failed: " + safeMessage(error);
+        }
+        sendControl(session, Map.of("type", "file-cancel", "transferId", receive.identity().transferId()));
+        publishTransfer(session, receive.identity().transferId(), receive.identity().fileName(), "RECEIVING",
+                receive.nextOffset(), receive.identity().size(), "FAILED", detail);
+    }
+
+    private void failOutgoing(Session session, Outgoing outgoing, String detail) {
+        synchronized (session) {
+            if (session.activeOutgoing != outgoing) return;
+            session.activeOutgoing = null;
+        }
+        sendControl(session, Map.of("type", "file-cancel", "transferId", outgoing.transferId));
+        outgoing.close();
+        publishTransfer(session, outgoing.transferId, outgoing.fileName, "SENDING",
+                outgoing.acked, outgoing.size, "FAILED", detail);
     }
 
     private void pumpOutgoing(Session session, Outgoing outgoing) {
