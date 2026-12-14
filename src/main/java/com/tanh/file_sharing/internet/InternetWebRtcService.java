@@ -260,6 +260,7 @@ public final class InternetWebRtcService implements AutoCloseable {
                 }
                 session.activeReceive = receive;
                 session.incomingOffer = null;
+                session.lastReceiveAck = receive.persistedOffset();
             }
             publishTransfer(session, offer.identity.transferId(), offer.identity.fileName(), "RECEIVING",
                     receive.nextOffset(), offer.identity.size(), "TRANSFERRING",
@@ -300,6 +301,7 @@ public final class InternetWebRtcService implements AutoCloseable {
             session.activeOutgoing = null;
             session.activeReceive = null;
             session.incomingOffer = null;
+            session.lastReceiveAck = 0;
         }
 
         if (outgoing != null) {
@@ -648,6 +650,7 @@ public final class InternetWebRtcService implements AutoCloseable {
         if (receive != null && receive.identity().transferId().equals(transferId)) {
             synchronized (session) {
                 if (session.activeReceive == receive) session.activeReceive = null;
+                session.lastReceiveAck = 0;
             }
             receiveStore.abort(receive);
             publishTransfer(session, transferId, receive.identity().fileName(), "RECEIVING",
