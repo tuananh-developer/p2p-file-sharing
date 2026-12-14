@@ -28,7 +28,7 @@ import {
   type InternetSessionSnapshot,
   type InternetTransferProgress,
   type IceTransportPolicyMode,
-} from "./internetPeer";
+} from "./internetPeerJava";
 
 type WorkspacePage =
   | "home"
@@ -825,20 +825,16 @@ function App() {
     const session = new InternetPeerSession(
       peer.peerId,
       {
-        openSharedFile: (fileName) =>
-          window.p2p.internet.openSharedFile(fileName),
-        readSharedFileChunk: (input) =>
-          window.p2p.internet.readSharedFileChunk(input),
-        closeSharedFile: (handleId) =>
-          window.p2p.internet.closeSharedFile(handleId),
-        getResumeOffset: (input) =>
-          window.p2p.internet.getResumeOffset(input),
-        beginReceive: (input) => window.p2p.internet.beginReceive(input),
-        writeReceivedChunk: (input) =>
-          window.p2p.internet.writeReceivedChunk(input),
-        completeReceive: (input) => window.p2p.internet.completeReceive(input),
-        abortReceive: (handleId) => window.p2p.internet.abortReceive(handleId),
-        suspendReceive: (handleId) => window.p2p.internet.suspendReceive(handleId),
+        createPeer: (input) => window.p2p.internet.createPeer(input),
+        signal: (input) => window.p2p.internet.signal(input),
+        setSafetyCode: (input) => window.p2p.internet.setSafetyCode(input),
+        confirmSafetyCode: (input) => window.p2p.internet.confirmSafetyCode(input),
+        sendFile: (input) => window.p2p.internet.sendFile(input),
+        acceptFile: (input) => window.p2p.internet.acceptFile(input),
+        rejectFile: (input) => window.p2p.internet.rejectFile(input),
+        cancelTransfer: (input) => window.p2p.internet.cancelTransfer(input),
+        closePeer: (input) => window.p2p.internet.closePeer(input),
+        onEvent: (listener) => window.p2p.onEvent(listener),
       },
       {
         onState: setInternetState,
