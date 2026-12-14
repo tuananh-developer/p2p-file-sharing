@@ -586,13 +586,12 @@ export class InternetPeerSession {
     }
   }
 
-  confirmSafetyCode(): void {
+  async confirmSafetyCode(): Promise<void> {
     if (!this.authCode || !this.controlChannelOpen) {
       throw new Error("The Java WebRTC connection is not ready for safety-code verification.");
     }
     if (this.localConfirmed) return;
-    void this.files.confirmSafetyCode({ sessionId: this.sessionId, code: this.authCode })
-      .catch((error) => this.fail(error));
+    await this.files.confirmSafetyCode({ sessionId: this.sessionId, code: this.authCode });
     this.localConfirmed = true;
     this.publish();
   }
