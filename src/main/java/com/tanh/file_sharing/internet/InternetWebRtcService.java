@@ -60,7 +60,9 @@ public final class InternetWebRtcService implements AutoCloseable {
     private final EventPublisher events;
     private final PeerService peerService;
     private final InternetReceiveStore receiveStore;
-    private final ExecutorService transferExecutor;
+    private final ExecutorService controlExecutor;
+    private final ExecutorService receiveExecutor;
+    private final ExecutorService sendExecutor;
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
     private volatile WebRtc runtime;
     private volatile boolean closed;
@@ -71,8 +73,18 @@ public final class InternetWebRtcService implements AutoCloseable {
         this.peerService = peerService;
         Path workingDirectory = Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize();
         this.receiveStore = new InternetReceiveStore(mapper, workingDirectory.resolve("internet-transfer-resume"));
-        this.transferExecutor = Executors.newFixedThreadPool(2, runnable -> {
-            Thread thread = new Thread(runnable, "p2p-internet-transfer");
+        this.controlExecutor = Executors.newSingleThreadExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "p2p-internet-control");
+            thread.setDaemon(true);
+            return thread;
+        });
+        this.receiveExecutor = Executors.newSingleThreadExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "p2p-internet-receive");
+            thread.setDaemon(true);
+            return thread;
+        });
+        this.sendExecutor = Executors.newFixedThreadPool(2, runnable -> {
+            Thread thread = new Thread(runnable, "p2p-internet-send");
             thread.setDaemon(true);
             return thread;
         });
@@ -423,13 +435,14 @@ public final class InternetWebRtcService implements AutoCloseable {
             return;
         }
         try {
-            transferExecutor.execute(() -> processControl(session, payload));
+            controlExecutor.execute(() -> processControl(session, payload));
         } catch (RuntimeException error) {
             publishError(session, "Could not queue an Internet control message: " + safeMessage(error));
         }
     }
 
     private void processControl(Session session, JsonNode message) {
+        if (session.closed.get()) return;
         String type = message.path("type").asText("");
         try {
             if ("security-confirm".equals(type)) {
@@ -639,14 +652,15 @@ public final class InternetWebRtcService implements AutoCloseable {
         }
         byte[] frame = message.bytes();
         try {
-            transferExecutor.execute(() -> processFileFrame(session, frame));
+            receiveExecutor.execute(() -> processFileFrame(session, frame));
         } catch (RuntimeException error) {
             publishError(session, "Could not queue an incoming file chunk: " + safeMessage(error));
         }
     }
 
     private void processFileFrame(Session session, byte[] frame) {
-        InternetReceiveStore.Receive currentReceive = session.activeReceive;
+        if (session.closed.get()) return;
+        InternetReceiveStore.Receive currentReceive = null;
         try {
             if (frame.length <= FRAME_HEADER_BYTES || frame.length > FRAME_HEADER_BYTES + CHUNK_BYTES) {
                 throw new IOException("The remote peer sent an invalid binary file frame length.");
@@ -664,21 +678,28 @@ public final class InternetWebRtcService implements AutoCloseable {
             }
             byte[] chunk = new byte[length];
             buffer.get(chunk);
-            InternetReceiveStore.Receive receive = session.activeReceive;
-            if (receive == null || !receive.identity().transferId().equalsIgnoreCase(transferId)
-                    || offset != receive.nextOffset() || offset + length > receive.identity().size()) {
-                throw new IOException("The remote peer sent a file chunk out of order or for an unknown transfer.");
+            InternetReceiveStore.Receive receive;
+            InternetReceiveStore.WriteResult result;
+            synchronized (session) {
+                if (session.closed.get()) return;
+                receive = session.activeReceive;
+                if (receive == null || !receive.identity().transferId().equalsIgnoreCase(transferId)
+                        || offset != receive.nextOffset() || offset + length > receive.identity().size()) {
+                    throw new IOException("The remote peer sent a file chunk out of order or for an unknown transfer.");
+                }
+                result = receiveStore.write(receive, offset, chunk);
+                if (result.committedOffset() > session.lastReceiveAck) {
+                    session.lastReceiveAck = result.committedOffset();
+                    sendControl(session, Map.of("type", "file-ack", "transferId", transferId,
+                            "nextOffset", result.committedOffset()));
+                }
             }
-            InternetReceiveStore.WriteResult result = receiveStore.write(receive, offset, chunk);
-            if (result.committedOffset() > session.lastReceiveAck) {
-                session.lastReceiveAck = result.committedOffset();
-                sendControl(session, Map.of("type", "file-ack", "transferId", transferId,
-                        "nextOffset", result.committedOffset()));
-            }
+            currentReceive = receive;
             publishTransfer(session, transferId, receive.identity().fileName(), "RECEIVING",
                     result.nextOffset(), receive.identity().size(), "TRANSFERRING",
                     "Receiving file through Java WebRTC.");
         } catch (Exception error) {
+            currentReceive = session.activeReceive;
             if (currentReceive != null) {
                 failIncoming(session, currentReceive, safeMessage(error));
             } else {
@@ -689,7 +710,7 @@ public final class InternetWebRtcService implements AutoCloseable {
 
     private void failIncoming(Session session, InternetReceiveStore.Receive receive, String detail) {
         synchronized (session) {
-            if (session.activeReceive != receive) return;
+            if (session.closed.get() || session.activeReceive != receive) return;
             session.activeReceive = null;
             session.lastReceiveAck = 0;
         }
@@ -715,7 +736,7 @@ public final class InternetWebRtcService implements AutoCloseable {
     private void pumpOutgoing(Session session, Outgoing outgoing) {
         if (!outgoing.pumping.compareAndSet(false, true)) return;
         try {
-            transferExecutor.execute(() -> {
+            sendExecutor.execute(() -> {
                 try {
                     while (!outgoing.cancelled
                             && outgoing.nextOffset < outgoing.size
@@ -783,6 +804,7 @@ public final class InternetWebRtcService implements AutoCloseable {
             receive = session.activeReceive;
             session.activeOutgoing = null;
             session.activeReceive = null;
+            session.lastReceiveAck = 0;
         }
         if (outgoing != null) {
             outgoing.cancelled = true;
@@ -987,18 +1009,26 @@ public final class InternetWebRtcService implements AutoCloseable {
         closed = true;
         sessions.values().forEach(session -> closeSession(session, false));
         sessions.clear();
+        controlExecutor.shutdown();
+        receiveExecutor.shutdown();
+        sendExecutor.shutdown();
+        awaitExecutor(controlExecutor);
+        awaitExecutor(receiveExecutor);
+        awaitExecutor(sendExecutor);
         receiveStore.close();
-        transferExecutor.shutdown();
-        try {
-            if (!transferExecutor.awaitTermination(3, TimeUnit.SECONDS)) transferExecutor.shutdownNow();
-        } catch (InterruptedException error) {
-            transferExecutor.shutdownNow();
-            Thread.currentThread().interrupt();
-        }
         WebRtc current = runtime;
         runtime = null;
         if (current != null) {
             try { current.close(); } catch (RuntimeException ignored) { }
+        }
+    }
+
+    private static void awaitExecutor(ExecutorService executor) {
+        try {
+            if (!executor.awaitTermination(5, TimeUnit.SECONDS)) executor.shutdownNow();
+        } catch (InterruptedException error) {
+            executor.shutdownNow();
+            Thread.currentThread().interrupt();
         }
     }
 
