@@ -2,6 +2,7 @@ package com.tanh.file_sharing.bridge;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.tanh.file_sharing.internet.InternetWebRtcService;
 import com.tanh.file_sharing.peer.PeerException;
 import com.tanh.file_sharing.peer.PeerService;
 import com.tanh.file_sharing.peer.NetworkAddressResolver;
@@ -14,9 +15,15 @@ import java.util.UUID;
 /** Maps JSON Lines command names to Java P2P Core operations. */
 public final class CommandDispatcher {
     private final PeerService peerService;
+    private final InternetWebRtcService internetWebRtcService;
 
     public CommandDispatcher(PeerService peerService) {
+        this(peerService, null);
+    }
+
+    public CommandDispatcher(PeerService peerService, InternetWebRtcService internetWebRtcService) {
         this.peerService = peerService;
+        this.internetWebRtcService = internetWebRtcService;
     }
 
     public Map<String, Object> dispatch(String command, JsonNode payload) {
@@ -29,8 +36,6 @@ public final class CommandDispatcher {
         return switch (normalize(command)) {
             case "peer.start" -> {
                 int requestedPort = optionalInt(body, "port", PeerService.DEFAULT_LISTENING_PORT);
-                // Older desktop builds sent 0 for OS-assigned ports. Keep the bridge
-                // compatible while ensuring every desktop peer now listens consistently.
                 int listeningPort = requestedPort == 0 ? PeerService.DEFAULT_LISTENING_PORT : requestedPort;
                 yield Map.of("peer", peerService.startPeer(
                         optionalText(body, "bindAddress", NetworkAddressResolver.AUTO_BIND_ADDRESS), listeningPort));
@@ -79,20 +84,62 @@ public final class CommandDispatcher {
                     optionalPeerIds(body, "peerIds"),
                     requiredText(body, "destinationDir")));
             case "transfer.list" -> Map.of("transfers", peerService.listTransfers());
+            case "internet.peer.create" -> Map.of("session",
+                    internet().create(requiredText(body, "sessionId"), requiredBoolean(body, "polite"),
+                            requiredPolicy(body), body.get("iceServers")));
+            case "internet.peer.signal" -> Map.of("result",
+                    internet().signal(requiredText(body, "sessionId"), requiredText(body, "message")));
+            case "internet.peer.setSafetyCode" -> Map.of("result",
+                    internet().setSafetyCode(requiredText(body, "sessionId"), requiredText(body, "code")));
+            case "internet.peer.confirmSafetyCode" -> Map.of("result",
+                    internet().confirmSafetyCode(requiredText(body, "sessionId"), requiredText(body, "code")));
+            case "internet.peer.sendFile" -> Map.of("transfer",
+                    internet().sendFile(requiredText(body, "sessionId"), requiredText(body, "filePath")));
+            case "internet.peer.acceptFile" -> Map.of("transfer",
+                    internet().acceptFile(requiredText(body, "sessionId"), requiredText(body, "transferId"),
+                            requiredText(body, "targetPath")));
+            case "internet.peer.rejectFile" -> Map.of("result",
+                    internet().rejectFile(requiredText(body, "sessionId"), requiredText(body, "transferId")));
+            case "internet.peer.cancelTransfer" -> Map.of("result",
+                    internet().cancelTransfer(requiredText(body, "sessionId")));
+            case "internet.peer.close" -> Map.of("result",
+                    internet().close(requiredText(body, "sessionId")));
             case "app.shutdown" -> shutdownApplication();
             default -> throw new PeerException("UNKNOWN_COMMAND", "Unsupported command: " + command);
         };
     }
 
+    private InternetWebRtcService internet() {
+        if (internetWebRtcService == null) {
+            throw new PeerException("FEATURE_UNAVAILABLE", "Java WebRTC is not configured for this process.");
+        }
+        return internetWebRtcService;
+    }
+
+    private static String requiredPolicy(JsonNode body) {
+        String value = requiredText(body, "iceTransportPolicy");
+        if (!"all".equals(value) && !"relay".equals(value)) {
+            throw new PeerException("INVALID_ARGUMENT", "iceTransportPolicy must be 'all' or 'relay'.");
+        }
+        return value;
+    }
+
+    private static boolean requiredBoolean(JsonNode body, String field) {
+        JsonNode value = body.get(field);
+        if (value == null || !value.isBoolean()) {
+            throw new PeerException("INVALID_ARGUMENT", "Field '" + field + "' is required and must be boolean.");
+        }
+        return value.asBoolean();
+    }
+
     private Map<String, Object> shutdownApplication() {
         peerService.close();
+        if (internetWebRtcService != null) internetWebRtcService.close();
         return Map.of("status", "SHUTDOWN");
     }
 
     private static String normalize(String command) {
-        if (command == null) {
-            return "";
-        }
+        if (command == null) return "";
         return switch (command) {
             case "startPeer" -> "peer.start";
             case "stopPeer" -> "peer.stop";
@@ -124,9 +171,7 @@ public final class CommandDispatcher {
 
     private static String optionalText(JsonNode payload, String field, String defaultValue) {
         JsonNode value = payload.get(field);
-        if (value == null || value.isNull()) {
-            return defaultValue;
-        }
+        if (value == null || value.isNull()) return defaultValue;
         if (!value.isTextual() || value.asText().isBlank()) {
             throw new PeerException("INVALID_ARGUMENT", "Field '" + field + "' must be a non-empty string.");
         }
@@ -135,12 +180,9 @@ public final class CommandDispatcher {
 
     private static int optionalInt(JsonNode payload, String field, int defaultValue) {
         JsonNode value = payload.get(field);
-        if (value == null || value.isNull()) {
-            return defaultValue;
-        }
+        if (value == null || value.isNull()) return defaultValue;
         if (!value.canConvertToInt()) {
-            throw new PeerException("INVALID_ARGUMENT",
-                    "Field '" + field + "' must be an integer.");
+            throw new PeerException("INVALID_ARGUMENT", "Field '" + field + "' must be an integer.");
         }
         return value.asInt();
     }
@@ -156,9 +198,7 @@ public final class CommandDispatcher {
 
     private static String optionalQuery(JsonNode payload, String field) {
         JsonNode value = payload.get(field);
-        if (value == null || value.isNull()) {
-            return "";
-        }
+        if (value == null || value.isNull()) return "";
         if (!value.isTextual()) {
             throw new PeerException("INVALID_ARGUMENT", "Field '" + field + "' must be a string.");
         }
@@ -167,14 +207,11 @@ public final class CommandDispatcher {
 
     private static List<UUID> optionalPeerIds(JsonNode payload, String field) {
         JsonNode value = payload.get(field);
-        if (value == null || value.isNull()) {
-            return null;
-        }
+        if (value == null || value.isNull()) return null;
         if (!value.isArray() || value.size() > 100) {
             throw new PeerException("INVALID_ARGUMENT",
                     "Field '" + field + "' must be an array containing at most 100 peer IDs.");
         }
-
         List<UUID> peerIds = new ArrayList<>();
         for (JsonNode item : value) {
             if (!item.isTextual() || item.asText().isBlank()) {

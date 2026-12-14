@@ -201,6 +201,20 @@ export interface P2PBridgeApi {
     completeReceive(input: { handleId: string; sha256: string }): Promise<{ fileName: string; size: number; sha256: string }>;
     abortReceive(handleId: string): Promise<void>;
     suspendReceive(handleId: string): Promise<void>;
+    createPeer(input: {
+      sessionId: string;
+      polite: boolean;
+      iceTransportPolicy: "all" | "relay";
+      iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }>;
+    }): Promise<unknown>;
+    signal(input: { sessionId: string; message: string }): Promise<unknown>;
+    setSafetyCode(input: { sessionId: string; code: string }): Promise<unknown>;
+    confirmSafetyCode(input: { sessionId: string; code: string }): Promise<unknown>;
+    sendFile(input: { sessionId: string; fileName: string }): Promise<unknown>;
+    acceptFile(input: { sessionId: string; transferId: string; fileName: string }): Promise<unknown>;
+    rejectFile(input: { sessionId: string; transferId: string }): Promise<unknown>;
+    cancelTransfer(input: { sessionId: string }): Promise<unknown>;
+    closePeer(input: { sessionId: string }): Promise<unknown>;
   };
   onEvent(listener: (event: BackendEvent) => void): () => void;
 }

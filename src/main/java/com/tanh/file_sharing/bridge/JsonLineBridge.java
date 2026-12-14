@@ -3,6 +3,7 @@ package com.tanh.file_sharing.bridge;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tanh.file_sharing.event.EventPublisher;
+import com.tanh.file_sharing.internet.InternetWebRtcService;
 import com.tanh.file_sharing.peer.PeerException;
 import com.tanh.file_sharing.peer.PeerService;
 
@@ -30,20 +31,33 @@ public final class JsonLineBridge implements AutoCloseable {
     private final ObjectMapper objectMapper;
     private final JsonLineWriter output;
     private final PeerService peerService;
+    private final InternetWebRtcService internetWebRtcService;
     private final CommandDispatcher dispatcher;
     private final Reader input;
     private final ExecutorService commandExecutor;
     private volatile boolean running = true;
 
     public JsonLineBridge(ObjectMapper objectMapper, JsonLineWriter output, PeerService peerService) {
-        this(objectMapper, output, peerService, new InputStreamReader(System.in, StandardCharsets.UTF_8));
+        this(objectMapper, output, peerService, null, new InputStreamReader(System.in, StandardCharsets.UTF_8));
     }
 
     public JsonLineBridge(ObjectMapper objectMapper, JsonLineWriter output, PeerService peerService, Reader input) {
+        this(objectMapper, output, peerService, null, input);
+    }
+
+    public JsonLineBridge(ObjectMapper objectMapper, JsonLineWriter output, PeerService peerService,
+            InternetWebRtcService internetWebRtcService) {
+        this(objectMapper, output, peerService, internetWebRtcService,
+                new InputStreamReader(System.in, StandardCharsets.UTF_8));
+    }
+
+    private JsonLineBridge(ObjectMapper objectMapper, JsonLineWriter output, PeerService peerService,
+            InternetWebRtcService internetWebRtcService, Reader input) {
         this.objectMapper = objectMapper;
         this.output = output;
         this.peerService = peerService;
-        this.dispatcher = new CommandDispatcher(peerService);
+        this.internetWebRtcService = internetWebRtcService;
+        this.dispatcher = new CommandDispatcher(peerService, internetWebRtcService);
         this.input = input;
         this.commandExecutor = Executors.newSingleThreadExecutor(runnable -> {
             Thread thread = new Thread(runnable, "p2p-bridge-command");
@@ -53,12 +67,12 @@ public final class JsonLineBridge implements AutoCloseable {
     }
 
     public void run() {
-        EventPublisher events = (eventName, data) -> output.write(Map.of(
+        EventPublisher bridgeEvents = (eventName, data) -> output.write(Map.of(
                 "type", "event",
                 "event", eventName,
                 "data", data == null ? Map.of() : data));
 
-        events.publish("backendStatusChanged", Map.of("status", "READY"));
+        bridgeEvents.publish("backendStatusChanged", Map.of("status", "READY"));
         try (BufferedReader reader = input instanceof BufferedReader bufferedReader
                 ? bufferedReader : new BufferedReader(input)) {
             String line;
@@ -104,8 +118,9 @@ public final class JsonLineBridge implements AutoCloseable {
             running = false;
             commandExecutor.shutdown();
             awaitCommands();
+            if (internetWebRtcService != null) internetWebRtcService.close();
             peerService.close();
-            events.publish("backendStatusChanged", Map.of("status", "STOPPED"));
+            bridgeEvents.publish("backendStatusChanged", Map.of("status", "STOPPED"));
         }
     }
 
@@ -113,6 +128,7 @@ public final class JsonLineBridge implements AutoCloseable {
     public void close() {
         running = false;
         commandExecutor.shutdownNow();
+        if (internetWebRtcService != null) internetWebRtcService.close();
         peerService.close();
     }
 
@@ -122,6 +138,10 @@ public final class JsonLineBridge implements AutoCloseable {
             writeSuccess(requestId, data);
         } catch (PeerException exception) {
             writeError(requestId, exception.getCode(), exception.getMessage());
+        } catch (IllegalArgumentException exception) {
+            writeError(requestId, "INVALID_ARGUMENT", exception.getMessage());
+        } catch (IllegalStateException exception) {
+            writeError(requestId, "INVALID_STATE", exception.getMessage());
         } catch (RuntimeException exception) {
             LOGGER.log(Level.SEVERE, "Unexpected failure while handling command '" + command + "'.", exception);
             writeError(requestId, "INTERNAL_ERROR", "The backend could not complete the command.");
@@ -162,7 +182,6 @@ public final class JsonLineBridge implements AutoCloseable {
         Map<String, Object> error = new LinkedHashMap<>();
         error.put("code", code);
         error.put("message", message == null ? "Unknown error." : message);
-
         Map<String, Object> response = new LinkedHashMap<>();
         response.put("type", "response");
         response.put("id", requestId);
@@ -175,14 +194,10 @@ public final class JsonLineBridge implements AutoCloseable {
         StringBuilder line = new StringBuilder();
         int next;
         while ((next = reader.read()) != -1) {
-            if (next == '\n') {
-                return line.toString();
-            }
+            if (next == '\n') return line.toString();
             if (next != '\r') {
                 if (line.length() >= maxChars) {
-                    while ((next = reader.read()) != -1 && next != '\n') {
-                        // Discard the rest of the oversized command.
-                    }
+                    while ((next = reader.read()) != -1 && next != '\n') { }
                     return " ".repeat(maxChars + 1);
                 }
                 line.append((char) next);

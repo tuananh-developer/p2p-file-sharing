@@ -68,6 +68,15 @@ const api: P2PBridgeApi = {
       ipcRenderer.invoke("internet:abort-receive", handleId),
     suspendReceive: (handleId) =>
       ipcRenderer.invoke("internet:suspend-receive", handleId),
+    createPeer: (input) => ipcRenderer.invoke("internet:peer-create", input),
+    signal: (input) => ipcRenderer.invoke("internet:peer-signal", input),
+    setSafetyCode: (input) => ipcRenderer.invoke("internet:peer-set-safety-code", input),
+    confirmSafetyCode: (input) => ipcRenderer.invoke("internet:peer-confirm-safety-code", input),
+    sendFile: (input) => ipcRenderer.invoke("internet:peer-send-file", input),
+    acceptFile: (input) => ipcRenderer.invoke("internet:peer-accept-file", input),
+    rejectFile: (input) => ipcRenderer.invoke("internet:peer-reject-file", input),
+    cancelTransfer: (input) => ipcRenderer.invoke("internet:peer-cancel-transfer", input),
+    closePeer: (input) => ipcRenderer.invoke("internet:peer-close", input),
   },
   onEvent: (listener) => {
     const handler = (

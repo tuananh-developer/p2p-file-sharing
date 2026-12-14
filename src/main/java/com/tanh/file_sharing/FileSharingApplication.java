@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tanh.file_sharing.bridge.JsonLineBridge;
 import com.tanh.file_sharing.bridge.JsonLineWriter;
 import com.tanh.file_sharing.event.EventPublisher;
+import com.tanh.file_sharing.internet.InternetWebRtcService;
 import com.tanh.file_sharing.peer.PeerService;
 
 /** Entry point for the standalone Java P2P core process. */
@@ -19,8 +20,13 @@ public final class FileSharingApplication {
                 "event", eventName,
                 "data", data == null ? java.util.Map.of() : data));
         PeerService peerService = new PeerService(objectMapper, events);
+        InternetWebRtcService internetWebRtcService =
+                new InternetWebRtcService(objectMapper, events, peerService);
 
-        Runtime.getRuntime().addShutdownHook(new Thread(peerService::close, "p2p-shutdown"));
-        new JsonLineBridge(objectMapper, output, peerService).run();
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            internetWebRtcService.close();
+            peerService.close();
+        }, "p2p-shutdown"));
+        new JsonLineBridge(objectMapper, output, peerService, internetWebRtcService).run();
     }
 }
