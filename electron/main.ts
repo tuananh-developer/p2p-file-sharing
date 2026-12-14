@@ -562,8 +562,8 @@ function requireFileName(value: unknown): string {
 
 function requireInternetTransferId(value: unknown): string {
   const transferId = requireText(value, "transferId", 64);
-  if (!/^[0-9a-f]{32}$/i.test(transferId)) {
-    throw new Error("transferId must be a 32-character hexadecimal identifier.");
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(transferId)) {
+    throw new Error("transferId must be a version-4 UUID.");
   }
   return transferId;
 }

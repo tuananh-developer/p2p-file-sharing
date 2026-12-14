@@ -415,8 +415,10 @@ export class InternetPeerSession {
         sha256: typeof data.sha256 === "string" ? data.sha256 : "",
         resumeOffset: Number(data.resumeOffset ?? 0)
       };
-      if (!offer.transferId || !offer.fileName || !Number.isSafeInteger(offer.size) ||
-          offer.size < 0 || offer.size > MAX_FILE_BYTES) {
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(offer.transferId) ||
+          !offer.fileName || !Number.isSafeInteger(offer.size) ||
+          offer.size < 0 || offer.size > MAX_FILE_BYTES || !/^[0-9a-f]{64}$/i.test(offer.sha256) ||
+          !Number.isSafeInteger(offer.resumeOffset) || offer.resumeOffset < 0 || offer.resumeOffset > offer.size) {
         this.callbacks.onError("Java WebRTC reported an invalid incoming file offer.");
         return;
       }
