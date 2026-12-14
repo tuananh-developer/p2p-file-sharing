@@ -560,6 +560,76 @@ function requireFileName(value: unknown): string {
   return fileName;
 }
 
+function requireInternetTransferId(value: unknown): string {
+  const transferId = requireText(value, "transferId", 64);
+  if (!/^[0-9a-f]{32}$/i.test(transferId)) {
+    throw new Error("transferId must be a 32-character hexadecimal identifier.");
+  }
+  return transferId;
+}
+
+function validateInternetIceServers(value: unknown): Array<{
+  urls: string | string[];
+  username?: string;
+  credential?: string;
+}> {
+  if (value === undefined || value === null) return [{ urls: "stun:stun.l.google.com:19302" }];
+  if (!Array.isArray(value) || value.length > 16) {
+    throw new Error("iceServers must be an array containing at most 16 entries.");
+  }
+  return value.map((item, index) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error("Each ICE server entry must be an object.");
+    }
+    const candidate = item as Record<string, unknown>;
+    const urls = candidate.urls;
+    const validUrl = (url: unknown): url is string =>
+      typeof url === "string" && url.length <= 2048 &&
+      /^(stun:|stuns:|turn:|turns:)/i.test(url.trim());
+    if (!(validUrl(urls) || (Array.isArray(urls) && urls.length > 0 &&
+        urls.length <= 8 && urls.every(validUrl)))) {
+      throw new Error("ICE server entry " + index + " has invalid URLs.");
+    }
+    const username = candidate.username;
+    const credential = candidate.credential;
+    if (username !== undefined && (typeof username !== "string" || username.length > 512)) {
+      throw new Error("ICE server username is invalid.");
+    }
+    if (credential !== undefined && (typeof credential !== "string" || credential.length > 2048)) {
+      throw new Error("ICE server credential is invalid.");
+    }
+    const result: {
+      urls: string | string[];
+      username?: string;
+      credential?: string;
+    } = { urls };
+    if (typeof username === "string") result.username = username;
+    if (typeof credential === "string") result.credential = credential;
+    return result;
+  });
+}
+
+async function resolveInternetSharedFilePath(fileNameValue: unknown): Promise<string> {
+  const fileName = requireFileName(fileNameValue);
+  const directory = await getCanonicalSharedDirectory();
+  const filePath = join(directory, fileName);
+  if (dirname(filePath) !== directory) {
+    throw new Error("The requested shared file is outside the configured directory.");
+  }
+  const entry = await lstat(filePath);
+  if (!entry.isFile() || entry.isSymbolicLink()) {
+    throw new Error("Only regular files directly inside the shared directory can be sent.");
+  }
+  const canonicalFilePath = await realpath(filePath);
+  if (dirname(canonicalFilePath) !== directory || basename(canonicalFilePath) !== fileName) {
+    throw new Error("The requested shared file resolves outside the configured directory.");
+  }
+  if (entry.size < 0 || entry.size > MAX_INTERNET_FILE_BYTES) {
+    throw new Error("The selected file exceeds the 50 GiB transfer limit.");
+  }
+  return canonicalFilePath;
+}
+
 function registerIpcHandlers(): void {
   ipcMain.handle("backend:status", () => backendStatus);
   ipcMain.handle("backend:restart", () => startBackend());
@@ -815,6 +885,96 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle("internet:suspend-receive", (_event, handleId: unknown) =>
     suspendInternetReceive(handleId));
+
+
+  ipcMain.handle("internet:peer-create", (_event, input: {
+    sessionId?: unknown;
+    polite?: unknown;
+    iceTransportPolicy?: unknown;
+    iceServers?: unknown;
+  }) => {
+    const sessionId = requireUuid(input?.sessionId, "sessionId");
+    if (typeof input?.polite !== "boolean") throw new Error("polite must be a boolean.");
+    const policy = input?.iceTransportPolicy;
+    if (policy !== "all" && policy !== "relay") throw new Error("iceTransportPolicy must be 'all' or 'relay'.");
+    const iceServers = validateInternetIceServers(input?.iceServers);
+    return command("internet.peer.create", {
+      sessionId, polite: input.polite, iceTransportPolicy: policy, iceServers
+    });
+  });
+
+  ipcMain.handle("internet:peer-signal", (_event, input: { sessionId?: unknown; message?: unknown }) => {
+    const sessionId = requireUuid(input?.sessionId, "sessionId");
+    if (typeof input?.message !== "string" || input.message.length < 2 || input.message.length > 512 * 1024) {
+      throw new Error("A valid WebRTC signaling message is required.");
+    }
+    return command("internet.peer.signal", { sessionId, message: input.message });
+  });
+
+  ipcMain.handle("internet:peer-set-safety-code", (_event, input: { sessionId?: unknown; code?: unknown }) => {
+    const sessionId = requireUuid(input?.sessionId, "sessionId");
+    const code = requireText(input?.code, "code", 9);
+    if (!/^[0-9]{4}-[0-9]{4}$/.test(code)) throw new Error("The safety code format is invalid.");
+    return command("internet.peer.setSafetyCode", { sessionId, code });
+  });
+
+  ipcMain.handle("internet:peer-confirm-safety-code", (_event, input: { sessionId?: unknown; code?: unknown }) => {
+    const sessionId = requireUuid(input?.sessionId, "sessionId");
+    const code = requireText(input?.code, "code", 9);
+    if (!/^[0-9]{4}-[0-9]{4}$/.test(code)) throw new Error("The safety code format is invalid.");
+    return command("internet.peer.confirmSafetyCode", { sessionId, code });
+  });
+
+  ipcMain.handle("internet:peer-send-file", async (_event, input: {
+    sessionId?: unknown; fileName?: unknown;
+  }) => {
+    const sessionId = requireUuid(input?.sessionId, "sessionId");
+    const filePath = await resolveInternetSharedFilePath(input?.fileName);
+    return command("internet.peer.sendFile", { sessionId, filePath });
+  });
+
+  ipcMain.handle("internet:peer-accept-file", async (_event, input: {
+    sessionId?: unknown; transferId?: unknown; fileName?: unknown;
+  }) => {
+    const sessionId = requireUuid(input?.sessionId, "sessionId");
+    const transferId = requireInternetTransferId(input?.transferId);
+    const fileName = requireFileName(input?.fileName);
+    const options: OpenDialogOptions = {
+      title: "Save incoming peer file",
+      defaultPath: fileName,
+      buttonLabel: "Save file"
+    };
+    const result = mainWindow
+      ? await dialog.showSaveDialog(mainWindow, options)
+      : await dialog.showSaveDialog(options);
+    if (result.canceled || !result.filePath) return null;
+    const targetPath = resolve(result.filePath);
+    try {
+      await lstat(targetPath);
+      throw new Error("The destination already exists. Choose a different file name; overwriting is disabled.");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    return command("internet.peer.acceptFile", { sessionId, transferId, targetPath });
+  });
+
+  ipcMain.handle("internet:peer-reject-file", (_event, input: {
+    sessionId?: unknown; transferId?: unknown;
+  }) => {
+    const sessionId = requireUuid(input?.sessionId, "sessionId");
+    const transferId = requireInternetTransferId(input?.transferId);
+    return command("internet.peer.rejectFile", { sessionId, transferId });
+  });
+
+  ipcMain.handle("internet:peer-cancel-transfer", (_event, input: { sessionId?: unknown }) => {
+    const sessionId = requireUuid(input?.sessionId, "sessionId");
+    return command("internet.peer.cancelTransfer", { sessionId });
+  });
+
+  ipcMain.handle("internet:peer-close", (_event, input: { sessionId?: unknown }) => {
+    const sessionId = requireUuid(input?.sessionId, "sessionId");
+    return command("internet.peer.close", { sessionId });
+  });
 
   ipcMain.handle("transfer:resume", async (_event, input: { taskId?: unknown; peerIds?: unknown }) => {
     requireBackendReady();
