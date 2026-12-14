@@ -186,7 +186,7 @@ public final class InternetWebRtcService implements AutoCloseable {
                         || (before.fileKey() != null && !before.fileKey().equals(after.fileKey()))) {
                     throw new IOException("The shared file changed while it was being prepared for transfer.");
                 }
-                String transferId = stableTransferId(sourcePath.getFileName().toString(), size, sha256);
+                String transferId = StableInternetTransferId.create(sourcePath.getFileName().toString(), size, sha256);
                 outgoing = new Outgoing(transferId, sourcePath.getFileName().toString(), size, sha256, source);
                 handedOff = true;
             } finally {
@@ -839,25 +839,6 @@ public final class InternetWebRtcService implements AutoCloseable {
                         .build();
             }
             return runtime;
-        }
-    }
-
-    private static String stableTransferId(String fileName, long size, String sha256) {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            String identity = "p2p-file-sharing-internet-resume-v1\0"
-                    + fileName + "\0" + size + "\0" + sha256.toLowerCase();
-            byte[] hash = digest.digest(identity.getBytes(StandardCharsets.UTF_8));
-            char[] hex = HexFormat.of().formatHex(hash).substring(0, 32).toCharArray();
-            hex[12] = '4';
-            int variant = Character.digit(hex[16], 16);
-            hex[16] = Character.forDigit((variant & 0x3) | 0x8, 16);
-            String compact = new String(hex);
-            return compact.substring(0, 8) + "-" + compact.substring(8, 12) + "-"
-                    + compact.substring(12, 16) + "-" + compact.substring(16, 20) + "-"
-                    + compact.substring(20);
-        } catch (NoSuchAlgorithmException error) {
-            throw new IllegalStateException("SHA-256 is required by this Java runtime.", error);
         }
     }
 
