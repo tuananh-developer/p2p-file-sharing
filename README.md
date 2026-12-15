@@ -144,10 +144,10 @@ Cấu hình hiện tại dùng electron-builder target `dir`, tạo thư mục �
 2. Trao đổi SHA-256 certificate fingerprint qua một kênh riêng đáng tin cậy.
 3. Mỗi thiết bị thêm fingerprint của thiết bị còn lại vào trusted peers. Cả hai chiều đều phải được xác nhận.
 4. Chọn thư mục chia sẻ trên máy gửi.
-5. Trên máy nhận, nhập địa chỉ IP của peer và kết nối. Không có automatic peer discovery; cần biết địa chỉ mạng có thể truy cập của thiết bị kia.
-6. Mở danh sách file, tìm kiếm và tải file cần thiết.
+5. Mở mục **Nearby devices** để chọn thiết bị được tự động phát hiện. Nếu UDP broadcast bị chặn, có thể nhập IP thủ công ở mục kết nối bên dưới.
+6. Khi kết nối, Java thực hiện TLS 1.3 mutual authentication và kiểm tra fingerprint; sau đó mở danh sách file, tìm kiếm và tải file cần thiết.
 
-Desktop peer mặc định lắng nghe trên **TCP port `37611`**, bind vào `0.0.0.0` (mọi interface IPv4). Discovery sử dụng **UDP port `37612`** để quảng bá endpoint trong cùng broadcast domain. Cần cho phép hai cổng này qua firewall để kết nối và khám phá trên LAN. Có thể giới hạn bind address trong cấu hình nâng cao. Nếu firewall đang chặn kết nối đến, chỉ mở TCP port này trên interface/zone cần thiết.
+Desktop peer mặc định lắng nghe trên **TCP port `37611`**, bind vào `0.0.0.0` (mọi interface IPv4). Discovery sử dụng **UDP port `37612`** để quảng bá endpoint trong cùng IPv4 broadcast domain. Cần cho phép UDP 37612 và TCP 37611 qua firewall để khám phá và kết nối trên LAN. UDP discovery không vượt VLAN/router, Wi-Fi client isolation hoặc các mạng chỉ cho phép unicast. Có thể giới hạn bind address trong cấu hình nâng cao. Nếu firewall đang chặn kết nối đến, chỉ mở TCP port này trên interface/zone cần thiết.
 
 Ví dụ với Fedora host và VM dùng libvirt default network, khi VM cần truy cập peer trên host:
 
