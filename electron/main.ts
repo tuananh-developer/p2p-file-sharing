@@ -380,6 +380,10 @@ bridge.on("event", (event: BackendEvent) => {
       .catch((error: unknown) => console.error("[Electron] Could not save LAN upload progress:", error));
   }
 
+  if (event.event === "peerStatusChanged" && event.data.status !== "RUNNING") {
+    void peerDiscoveryService?.stop();
+  }
+
   if (event.event === "backendStatusChanged") {
     const state = event.data.status;
     if (state === "STOPPED" && !isQuitting) {
