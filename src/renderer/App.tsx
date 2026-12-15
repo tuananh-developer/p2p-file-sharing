@@ -11,6 +11,7 @@ import {
 import type {
   BackendEvent,
   BackendStatusSnapshot,
+  DiscoveredPeerSnapshot,
   FileSearchResponse,
   PeerSnapshot,
   RemoteFileSearchResult,
@@ -161,6 +162,7 @@ function App() {
   const [fileLayout, setFileLayout] = useState<"list" | "grid">("list");
   const [peer, setPeer] = useState<PeerSnapshot | null>(null);
   const [peers, setPeers] = useState<RemotePeerSnapshot[]>([]);
+  const [discoveredPeers, setDiscoveredPeers] = useState<DiscoveredPeerSnapshot[]>([]);
   const [directory, setDirectory] = useState<SharedDirectorySnapshot | null>(
     null,
   );
@@ -295,6 +297,7 @@ function App() {
     if (status.status !== "READY") {
       setPeer(null);
       setPeers([]);
+      setDiscoveredPeers([]);
       setDirectory(null);
       setLocalFiles([]);
       setTransfers([]);
@@ -303,10 +306,11 @@ function App() {
       return;
     }
 
-    const [peerState, knownPeers, shareState, transferList, securityState, resumableList] =
+    const [peerState, knownPeers, nearbyPeers, shareState, transferList, securityState, resumableList] =
       await Promise.all([
         window.p2p.peer.getStatus().catch(() => null),
         window.p2p.peer.list().catch(() => []),
+        window.p2p.peer.discoveredList().catch(() => []),
         window.p2p.share.getDirectory().catch(() => null),
         window.p2p.transfer.list().catch(() => []),
         window.p2p.security.getStatus().catch(() => null),
@@ -315,6 +319,7 @@ function App() {
 
     setPeer(peerState);
     setPeers(knownPeers);
+    setDiscoveredPeers(nearbyPeers);
     setDirectory(shareState);
     setTransfers(transferList);
     setSecurity(securityState);
@@ -353,6 +358,7 @@ function App() {
             } else {
               setPeer(null);
               setPeers([]);
+              setDiscoveredPeers([]);
               setDirectory(null);
               setLocalFiles([]);
               setTransfers([]);
@@ -370,6 +376,7 @@ function App() {
           });
           setPeer(null);
           setPeers([]);
+          setDiscoveredPeers([]);
           setDirectory(null);
           setLocalFiles([]);
           setTransfers([]);
@@ -393,6 +400,21 @@ function App() {
             .list()
             .then(setPeers)
             .catch(() => setPeers([]));
+          break;
+        case "peerDiscoveryChanged":
+          setDiscoveredPeers(
+            Array.isArray(data.peers)
+              ? data.peers as unknown as DiscoveredPeerSnapshot[]
+              : [],
+          );
+          break;
+        case "peerDiscoveryError":
+          addActivity(
+            typeof data.message === "string"
+              ? "LAN peer discovery: " + data.message
+              : "LAN peer discovery encountered an error.",
+            "WARNING",
+          );
           break;
         case "sharedDirectoryChanged": {
           const next = data as unknown as SharedDirectorySnapshot;
@@ -438,6 +460,7 @@ function App() {
             });
             setPeer(null);
             setPeers([]);
+            setDiscoveredPeers([]);
             setDirectory(null);
             setLocalFiles([]);
             setTransfers([]);
@@ -510,6 +533,7 @@ function App() {
         port: DEFAULT_P2P_LISTENING_PORT,
       });
       setPeer(snapshot);
+      setDiscoveredPeers(await window.p2p.peer.discoveredList().catch(() => []));
       const addressCount =
         snapshot.networkAddresses?.length ?? snapshot.addresses.length;
       setNotice({
@@ -558,6 +582,7 @@ function App() {
       const snapshot = await window.p2p.peer.stop();
       setPeer(snapshot);
       setPeers([]);
+      setDiscoveredPeers([]);
       setNotice({ kind: "success", message: "Local peer stopped." });
     });
   };
@@ -627,6 +652,39 @@ function App() {
       setNotice({
         kind: "success",
         message: "Connected to " + formatPeerEndpoint(connected.host, connected.port) + ".",
+      });
+    });
+  };
+
+  const handleConnectDiscovered = (candidate: DiscoveredPeerSnapshot) => {
+    const actionKey = "peer-discover-connect-" + candidate.peerId;
+    void runAction(actionKey, async () => {
+      const connected = await window.p2p.peer.connect({
+        host: candidate.host,
+        port: candidate.port,
+      });
+
+      // Discovery packets are unauthenticated hints. Confirm that the TLS
+      // handshake identifies the same peer that advertised this endpoint.
+      if (connected.peerId.toLowerCase() !== candidate.peerId.toLowerCase()) {
+        await window.p2p.peer.disconnect(connected.peerId).catch(() => undefined);
+        throw new Error(
+          "The discovered endpoint announced a different peer identity. The connection was closed.",
+        );
+      }
+
+      setPeers(await window.p2p.peer.list());
+      const nextRecent = rememberPeerEndpoint(
+        recentEndpoints,
+        candidate.host,
+        candidate.port,
+      );
+      setRecentEndpoints(nextRecent);
+      saveRecentPeerEndpoints(nextRecent);
+      setNotice({
+        kind: "success",
+        message: "Connected to " + candidate.deviceName + " at " +
+          formatPeerEndpoint(candidate.host, candidate.port) + ".",
       });
     });
   };
@@ -1903,6 +1961,77 @@ function App() {
                     </div>
                   </form>
                 </article>
+              </section>
+              <section className="surface">
+                <div className="surface-heading">
+                  <div>
+                    <h2>Nearby devices</h2>
+                    <p>Devices advertising P2P File Sharing on this LAN.</p>
+                  </div>
+                  <button
+                    className="button secondary small"
+                    type="button"
+                    onClick={() =>
+                      void runAction("peer-discovery-refresh", async () =>
+                        setDiscoveredPeers(await window.p2p.peer.discoveredList()),
+                      )
+                    }
+                    disabled={backend.status !== "READY" || peer?.status !== "RUNNING"}
+                  >
+                    <Icon name="refresh" />
+                    Refresh
+                  </button>
+                </div>
+                {discoveredPeers.filter((candidate) =>
+                  !connectedPeers.some((connected) => connected.peerId === candidate.peerId),
+                ).length === 0 ? (
+                  <Empty
+                    icon="monitor"
+                    title="No nearby devices found"
+                    detail="Start the peer listener on another device connected to the same LAN. Discovery uses UDP broadcast on port 37612."
+                  />
+                ) : (
+                  <div className="peer-list">
+                    {discoveredPeers
+                      .filter((candidate) =>
+                        !connectedPeers.some((connected) => connected.peerId === candidate.peerId),
+                      )
+                      .map((candidate) => (
+                        <div className="peer-row" key={candidate.peerId}>
+                          <span className="peer-icon">
+                            <Icon name="monitor" />
+                          </span>
+                          <div>
+                            <b>{candidate.deviceName}</b>
+                            <small>
+                              {formatPeerEndpoint(candidate.host, candidate.port)} ·
+                              Seen {new Date(candidate.lastSeenAt).toLocaleTimeString()}
+                            </small>
+                          </div>
+                          <span className="state-chip">Discovered</span>
+                          <button
+                            className="button primary small"
+                            type="button"
+                            onClick={() => handleConnectDiscovered(candidate)}
+                            disabled={
+                              backend.status !== "READY" ||
+                              peer?.status !== "RUNNING" ||
+                              !!busy["peer-discover-connect-" + candidate.peerId]
+                            }
+                          >
+                            {busy["peer-discover-connect-" + candidate.peerId]
+                              ? "Connecting…"
+                              : "Connect"}
+                          </button>
+                        </div>
+                      ))}
+                  </div>
+                )}
+                <small className="hint">
+                  Discovery only finds a device endpoint; it does not authenticate the peer.
+                  TLS certificate fingerprint verification is still required before a trusted connection.
+                  Manual IP connection remains available below.
+                </small>
               </section>
               <section className="surface">
                 <div className="surface-heading">

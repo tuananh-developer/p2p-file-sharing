@@ -13,16 +13,18 @@ import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { hostname } from "node:os";
 import { JsonLineClient } from "./backend/JsonLineClient";
-import type { BackendEvent, BackendStatusSnapshot, InternetReceiveHandle, ResumableDownloadSnapshot, SharedDirectorySnapshot, TransferSnapshot, UploadTransferSnapshot } from "./shared/contracts";
+import type { BackendEvent, BackendStatusSnapshot, InternetReceiveHandle, PeerSnapshot, ResumableDownloadSnapshot, SharedDirectorySnapshot, TransferSnapshot, UploadTransferSnapshot } from "./shared/contracts";
 import { DeviceNameStore } from "./DeviceNameStore";
 import { DownloadDirectoryStore } from "./DownloadDirectoryStore";
 import { InternetReceiveStore } from "./InternetReceiveStore";
 import { SharedDirectoryStore } from "./SharedDirectoryStore";
 import { TransferHistoryStore } from "./TransferHistoryStore";
 import { UploadHistoryStore } from "./UploadHistoryStore";
+import { PeerDiscoveryService } from "./PeerDiscoveryService";
 
 const JAVA_MAIN_CLASS = "com.tanh.file_sharing.FileSharingApplication";
 const bridge = new JsonLineClient();
+let peerDiscoveryService: PeerDiscoveryService | null = null;
 
 let mainWindow: BrowserWindow | null = null;
 let backendStatus: BackendStatusSnapshot = { status: "STARTING" };
@@ -346,6 +348,15 @@ function publishEvent(event: BackendEvent): void {
   }
 }
 
+function getPeerDiscoveryService(): PeerDiscoveryService {
+  if (!peerDiscoveryService) {
+    peerDiscoveryService = new PeerDiscoveryService((event, data) => {
+      publishEvent({ event, data });
+    });
+  }
+  return peerDiscoveryService;
+}
+
 function setBackendStatus(status: BackendStatusSnapshot): void {
   backendStatus = status;
   publishEvent({
@@ -367,6 +378,10 @@ bridge.on("event", (event: BackendEvent) => {
   } else if (event.event === "uploadTransferProgress") {
     void getUploadHistoryStore().recordProgress(event.data)
       .catch((error: unknown) => console.error("[Electron] Could not save LAN upload progress:", error));
+  }
+
+  if (event.event === "peerStatusChanged" && event.data.status !== "RUNNING") {
+    void peerDiscoveryService?.stop();
   }
 
   if (event.event === "backendStatusChanged") {
@@ -393,6 +408,7 @@ bridge.on("transportError", (message: string) => {
 });
 
 bridge.on("exit", (result: { code: number | null; signal: NodeJS.Signals | null; expected: boolean }) => {
+  void peerDiscoveryService?.stop();
   if (result.expected || isQuitting) {
     setBackendStatus({ status: "STOPPED" });
   } else {
@@ -569,12 +585,30 @@ function registerIpcHandlers(): void {
       ? "0.0.0.0"
       : requireText(input.bindAddress, "bindAddress", 253);
     const port = requirePort(input?.port, "port", true);
-    const data = await command<{ peer: unknown }>("peer.start", { bindAddress, port });
-    return data.peer;
+    const data = await command<{ peer: PeerSnapshot }>("peer.start", { bindAddress, port });
+    const snapshot = data.peer;
+    if (snapshot.status === "RUNNING" && snapshot.peerId && snapshot.port > 0) {
+      try {
+        await getPeerDiscoveryService().start({
+          peerId: snapshot.peerId,
+          deviceName: await getConfiguredDeviceName(),
+          port: snapshot.port,
+        });
+      } catch (error) {
+        // Discovery is an optional convenience. A UDP bind/firewall issue must
+        // not prevent the existing manual TCP connection workflow from working.
+        publishEvent({
+          event: "peerDiscoveryError",
+          data: { message: error instanceof Error ? error.message : String(error) },
+        });
+      }
+    }
+    return snapshot;
   });
 
   ipcMain.handle("peer:stop", async () => {
-    const data = await command<{ peer: unknown }>("peer.stop");
+    const data = await command<{ peer: PeerSnapshot }>("peer.stop");
+    await getPeerDiscoveryService().stop();
     return data.peer;
   });
 
@@ -588,6 +622,8 @@ function registerIpcHandlers(): void {
     return data.peers;
   });
 
+  ipcMain.handle("peer:discovered-list", () => getPeerDiscoveryService().list());
+
   ipcMain.handle("peer:get-device-name", () => getConfiguredDeviceName());
 
   ipcMain.handle("peer:set-device-name", async (_event, value: unknown) => {
@@ -599,7 +635,9 @@ function registerIpcHandlers(): void {
       throw new Error("Device name cannot contain control characters.");
     }
     await command("peer.setDeviceName", { deviceName });
-    return getDeviceNameStore().setName(deviceName);
+    const savedName = await getDeviceNameStore().setName(deviceName);
+    peerDiscoveryService?.updateDeviceName(savedName);
+    return savedName;
   });
 
   ipcMain.handle("peer:connect", async (_event, input: { host?: unknown; port?: unknown }) => {
@@ -989,6 +1027,8 @@ app.on("before-quit", (event) => {
   void cleanupInternetFileHandles()
     .catch((error: unknown) => console.error("[Electron] Could not clean up Internet transfers:", error))
     .finally(async () => {
+      await peerDiscoveryService?.stop().catch((error: unknown) =>
+        console.error("[Electron] Could not stop LAN discovery:", error));
       await bridge.shutdown(25_000).catch((error: unknown) =>
         console.error("[Electron] Could not stop the Java backend cleanly:", error));
       await Promise.all([

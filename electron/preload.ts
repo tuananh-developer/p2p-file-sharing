@@ -11,6 +11,7 @@ const api: P2PBridgeApi = {
     stop: () => ipcRenderer.invoke("peer:stop"),
     getStatus: () => ipcRenderer.invoke("peer:status"),
     list: () => ipcRenderer.invoke("peer:list"),
+    discoveredList: () => ipcRenderer.invoke("peer:discovered-list"),
     connect: (input) => ipcRenderer.invoke("peer:connect", input),
     disconnect: (peerId) => ipcRenderer.invoke("peer:disconnect", peerId),
     getDeviceName: () => ipcRenderer.invoke("peer:get-device-name"),
