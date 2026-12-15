@@ -38,6 +38,14 @@ export interface RemotePeerSnapshot {
   deviceName: string;
 }
 
+export interface DiscoveredPeerSnapshot {
+  peerId: string;
+  deviceName: string;
+  host: string;
+  port: number;
+  lastSeenAt: string;
+}
+
 export interface SharedDirectorySnapshot {
   configured: boolean;
   path: string | null;
@@ -157,6 +165,7 @@ export interface P2PBridgeApi {
     stop(): Promise<PeerSnapshot>;
     getStatus(): Promise<PeerSnapshot>;
     list(): Promise<RemotePeerSnapshot[]>;
+    discoveredList(): Promise<DiscoveredPeerSnapshot[]>;
     connect(input: { host: string; port: number }): Promise<RemotePeerSnapshot>;
     disconnect(peerId: string): Promise<RemotePeerSnapshot>;
     getDeviceName(): Promise<string>;
