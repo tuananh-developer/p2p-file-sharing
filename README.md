@@ -12,7 +12,9 @@ Electron Main quản lý tiến trình Java, IPC và quyền truy cập hệ th�
 
 ### Truyền file qua LAN
 
-- Kết nối peer bằng địa chỉ IP và cổng TCP; hỗ trợ xem các địa chỉ mạng có thể dùng để kết nối.
+- Tự động phát hiện các thiết bị P2P đang hoạt động trong cùng LAN bằng UDP broadcast; người dùng có thể chọn thiết bị tìm thấy để kết nối mà không cần nhập IP thủ công.
+- Vẫn hỗ trợ kết nối thủ công bằng địa chỉ IP và cổng TCP khi discovery bị firewall hoặc router chặn; hỗ trợ xem các địa chỉ mạng có thể dùng để kết nối.
+- Discovery chỉ cung cấp endpoint gợi ý, không xác thực danh tính. TLS 1.3 và fingerprint trust hai chiều vẫn bắt buộc khi kết nối.
 - Liệt kê và tìm kiếm file trong thư mục chia sẻ của peer.
 - Truyền một nguồn hoặc nhiều nguồn; chỉ ghép dữ liệu từ những peer có cùng kích thước và SHA-256.
 - Chia file thành các range 4 MiB, tối đa 8 range đồng thời; có thử lại từ peer tương thích khi một nguồn gặp lỗi.
@@ -62,7 +64,7 @@ Electron Main quản lý tiến trình Java, IPC và quyền truy cập hệ th�
 ```
 
 - **Java Core:** peer lifecycle, TCP/TLS, file catalog, ranged transfer, per-range checkpoint và final SHA-256.
-- **Electron Main/Preload:** quản lý Java child process, native dialogs, lưu trữ cục bộ và security boundary.
+- **Electron Main/Preload:** quản lý Java child process, native dialogs, lưu trữ cục bộ, security boundary và UDP LAN peer discovery (port 37612).
 - **React Renderer:** giao diện, trạng thái truyền file và WebRTC DataChannel.
 - **Signaling/TURN:** hạ tầng tùy chọn cho Internet connectivity; signaling không lưu hay relay file bytes.
 
@@ -74,6 +76,7 @@ Electron Main quản lý tiến trình Java, IPC và quyền truy cập hệ th�
 | Build backend | Gradle Wrapper 9.8.2 |
 | Desktop | Electron 45 |
 | UI | React 19, TypeScript 6, Vite 8 |
+| LAN peer discovery | Node.js dgram, UDP broadcast (port 37612) |
 | Internet transport | WebRTC DataChannel, ICE/STUN/TURN |
 | Bridge | JSON Lines, Jackson |
 | Tests | JUnit Jupiter, Node.js test runner |
@@ -144,7 +147,7 @@ Cấu hình hiện tại dùng electron-builder target `dir`, tạo thư mục �
 5. Trên máy nhận, nhập địa chỉ IP của peer và kết nối. Không có automatic peer discovery; cần biết địa chỉ mạng có thể truy cập của thiết bị kia.
 6. Mở danh sách file, tìm kiếm và tải file cần thiết.
 
-Desktop peer mặc định lắng nghe trên **TCP port `37611`**, bind vào `0.0.0.0` (mọi interface IPv4). Có thể giới hạn bind address trong cấu hình nâng cao. Nếu firewall đang chặn kết nối đến, chỉ mở TCP port này trên interface/zone cần thiết.
+Desktop peer mặc định lắng nghe trên **TCP port `37611`**, bind vào `0.0.0.0` (mọi interface IPv4). Discovery sử dụng **UDP port `37612`** để quảng bá endpoint trong cùng broadcast domain. Cần cho phép hai cổng này qua firewall để kết nối và khám phá trên LAN. Có thể giới hạn bind address trong cấu hình nâng cao. Nếu firewall đang chặn kết nối đến, chỉ mở TCP port này trên interface/zone cần thiết.
 
 Ví dụ với Fedora host và VM dùng libvirt default network, khi VM cần truy cập peer trên host:
 
