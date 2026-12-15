@@ -457,7 +457,7 @@ async function startBackend(): Promise<BackendStatusSnapshot> {
 
       const javaExecutable = resolveJavaExecutable();
       const classpath = join(libDirectory, "*");
-      await bridge.start(javaExecutable, ["-cp", classpath, JAVA_MAIN_CLASS], {
+      await bridge.start(javaExecutable, ["--enable-native-access=ALL-UNNAMED", "-cp", classpath, JAVA_MAIN_CLASS], {
         cwd: app.getPath("userData"),
         env: process.env,
         startupTimeoutMs: 15_000
