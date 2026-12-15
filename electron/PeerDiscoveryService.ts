@@ -68,9 +68,10 @@ function getBroadcastAddresses(): string[] {
     }
   }
 
-  // The limited broadcast is useful on adapters where the OS does not expose
-  // a usable netmask. It is still scoped by the local network hardware.
-  addresses.add("255.255.255.255");
+  // Fall back to the limited broadcast only when no interface supplied a
+  // usable directed-broadcast address. Prefer per-interface broadcasts so a
+  // multihomed host does not send duplicate announcements to every network.
+  if (addresses.size === 0) addresses.add("255.255.255.255");
   return [...addresses];
 }
 
