@@ -35,7 +35,7 @@ dependencies {
     implementation("com.fasterxml.jackson.core:jackson-databind:2.22.4")
     implementation("org.bouncycastle:bcpkix-jdk18on:1.86")
     implementation("dev.onvoid.webrtc:webrtc-java:1.0.2")
-    runtimeOnly(
+    implementation(
         group = "dev.onvoid.webrtc",
         name = "webrtc-java",
         version = "1.0.2",
