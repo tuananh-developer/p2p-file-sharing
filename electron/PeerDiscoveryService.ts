@@ -87,6 +87,7 @@ export class PeerDiscoveryService {
   private announceTimer: NodeJS.Timeout | null = null;
   private expiryTimer: NodeJS.Timeout | null = null;
   private identity: DiscoveryIdentity | null = null;
+  private lastErrorAtMs = 0;
   private readonly discovered = new Map<string, {
     snapshot: DiscoveredPeerSnapshot;
     lastSeenMs: number;
@@ -119,7 +120,7 @@ export class PeerDiscoveryService {
     this.socket = socket;
     socket.on("message", (message, remote) => this.handleMessage(message, remote));
     socket.on("error", (error) => {
-      this.publish("peerDiscoveryError", { message: error.message });
+      this.reportError(error);
       void this.stop();
     });
 
@@ -214,9 +215,7 @@ export class PeerDiscoveryService {
 
     for (const address of getBroadcastAddresses()) {
       socket.send(packet, DISCOVERY_PORT, address, (error) => {
-        if (error) {
-          this.publish("peerDiscoveryError", { message: error.message });
-        }
+        if (error) this.reportError(error);
       });
     }
   }
@@ -293,6 +292,13 @@ export class PeerDiscoveryService {
       }
     }
     if (changed && emit) this.publishSnapshot();
+  }
+
+  private reportError(error: Error): void {
+    const now = Date.now();
+    if (now - this.lastErrorAtMs < 10_000) return;
+    this.lastErrorAtMs = now;
+    this.publish("peerDiscoveryError", { message: error.message });
   }
 
   private publishSnapshot(): void {
