@@ -133,7 +133,8 @@ public final class PeerConnection {
             for (Map.Entry<String, UUID> entry : outboundTransferIds.entrySet()) {
                 if (transferId.equals(entry.getValue())) {
                     AtomicBoolean cancellation = outboundTransfers.get(entry.getKey());
-                    if (cancellation != null) cancellation.set(true);
+                    if (cancellation != null)
+                        cancellation.set(true);
                 }
             }
         }
@@ -226,7 +227,8 @@ public final class PeerConnection {
         }
         Map<String, Object> payload = new java.util.LinkedHashMap<>();
         payload.put("fileName", fileName);
-        if (transferId != null) payload.put("transferId", transferId.toString());
+        if (transferId != null)
+            payload.put("transferId", transferId.toString());
         JsonNode data = sendRequest(PeerProtocol.REQUEST_FILE_INFO, payload, 60_000);
         JsonNode nameNode = data.get("fileName");
         JsonNode sizeNode = data.get("size");
@@ -287,7 +289,8 @@ public final class PeerConnection {
             rangePayload.put("sha256", expectedMetadata.sha256());
             rangePayload.put("offset", offset);
             rangePayload.put("length", length);
-            if (transferId != null) rangePayload.put("transferId", transferId.toString());
+            if (transferId != null)
+                rangePayload.put("transferId", transferId.toString());
             channel.writeJson(PeerProtocol.request(requestId, PeerProtocol.REQUEST_FILE_RANGE, rangePayload));
 
             JsonNode response;
@@ -914,7 +917,8 @@ public final class PeerConnection {
             writeErrorResponse(requestId, "DUPLICATE_REQUEST", "This transfer request is already active.");
             return;
         }
-        if (upload != null) outboundTransferIds.put(requestId, upload.transferId);
+        if (upload != null)
+            outboundTransferIds.put(requestId, upload.transferId);
 
         boolean metadataSent = false;
         long sentBytes = 0;
@@ -937,7 +941,8 @@ public final class PeerConnection {
 
             while (sentBytes < requestedLength) {
                 if (closed.get() || cancellation.get() || (upload != null && upload.cancelled.get())) {
-                    throw new PeerException("TRANSFER_CANCELLED", "The upload was cancelled by a peer or stopped locally.");
+                    throw new PeerException("TRANSFER_CANCELLED",
+                            "The upload was cancelled by a peer or stopped locally.");
                 }
                 int chunkLimit = (int) Math.min(MAX_FILE_CHUNK_BYTES, requestedLength - sentBytes);
                 ByteBuffer buffer = ByteBuffer.allocate(chunkLimit);
@@ -1010,13 +1015,15 @@ public final class PeerConnection {
     }
 
     private void recordUploadProgress(UploadTransferSession session, long bytes) {
-        if (session == null || bytes <= 0 || !"TRANSFERRING".equals(session.status)) return;
+        if (session == null || bytes <= 0 || !"TRANSFERRING".equals(session.status))
+            return;
         session.sentBytes.addAndGet(bytes);
         publishUploadProgress(session, false);
     }
 
     private void publishUploadProgress(UploadTransferSession session, boolean force) {
-        if (session == null || !"TRANSFERRING".equals(session.status)) return;
+        if (session == null || !"TRANSFERRING".equals(session.status))
+            return;
         long now = System.nanoTime();
         long sent = session.sentBytes.get();
         synchronized (session) {
@@ -1033,7 +1040,8 @@ public final class PeerConnection {
 
     private void publishUploadStatus(UploadTransferSession session, String status, String detail) {
         synchronized (session) {
-            if (isTerminalUploadStatus(session.status)) return;
+            if (isTerminalUploadStatus(session.status))
+                return;
             session.status = status;
             session.detail = detail;
         }
@@ -1069,7 +1077,8 @@ public final class PeerConnection {
     }
 
     private static boolean isValidUuid(JsonNode node) {
-        if (node == null || !node.isTextual()) return false;
+        if (node == null || !node.isTextual())
+            return false;
         try {
             UUID.fromString(node.asText());
             return true;
@@ -1164,8 +1173,7 @@ public final class PeerConnection {
         private final long totalBytes;
         private final String startedAt = java.time.Instant.now().toString();
         private final AtomicBoolean cancelled = new AtomicBoolean(false);
-        private final java.util.concurrent.atomic.AtomicLong sentBytes =
-                new java.util.concurrent.atomic.AtomicLong();
+        private final java.util.concurrent.atomic.AtomicLong sentBytes = new java.util.concurrent.atomic.AtomicLong();
         private volatile String status = "TRANSFERRING";
         private volatile String detail = "Preparing upload.";
         private long lastPublishedBytes;

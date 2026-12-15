@@ -1,4 +1,7 @@
-import type { InternetReceiveHandle, InternetSharedFileHandle } from "../../electron/shared/contracts";
+import type {
+  InternetReceiveHandle,
+  InternetSharedFileHandle,
+} from "../../electron/shared/contracts";
 
 const PREFIX = "p2pfs1.";
 const CHUNK_BYTES = 48 * 1024;
@@ -9,7 +12,14 @@ export type IceTransportPolicyMode = "all" | "relay";
 export type IceSelectedRoute = "DIRECT" | "RELAY" | "UNKNOWN";
 
 export interface InternetSessionSnapshot {
-  status: "IDLE" | "SIGNALING" | "CONNECTING" | "VERIFYING" | "CONNECTED" | "CLOSED" | "FAILED";
+  status:
+    | "IDLE"
+    | "SIGNALING"
+    | "CONNECTING"
+    | "VERIFYING"
+    | "CONNECTED"
+    | "CLOSED"
+    | "FAILED";
   invite: string | null;
   authenticationCode: string | null;
   localConfirmed: boolean;
@@ -36,7 +46,13 @@ export interface InternetTransferProgress {
   direction: "SENDING" | "RECEIVING";
   transferredBytes: number;
   totalBytes: number;
-  status: "OFFERED" | "TRANSFERRING" | "COMPLETED" | "FAILED" | "CANCELLED" | "INTERRUPTED";
+  status:
+    | "OFFERED"
+    | "TRANSFERRING"
+    | "COMPLETED"
+    | "FAILED"
+    | "CANCELLED"
+    | "INTERRUPTED";
   detail: string;
 }
 
@@ -60,15 +76,36 @@ interface SignalMessage {
 
 interface FileAdapter {
   openSharedFile(fileName: string): Promise<InternetSharedFileHandle>;
-  readSharedFileChunk(input: { handleId: string; offset: number; length: number }): Promise<Uint8Array>;
+  readSharedFileChunk(input: {
+    handleId: string;
+    offset: number;
+    length: number;
+  }): Promise<Uint8Array>;
   closeSharedFile(handleId: string): Promise<void>;
-  getResumeOffset(input: { transferId: string; fileName: string; size: number; sha256: string }): Promise<number>;
-  beginReceive(input: { transferId: string; fileName: string; size: number; sha256: string }): Promise<InternetReceiveHandle | null>;
-  writeReceivedChunk(input: { handleId: string; offset: number; chunk: Uint8Array }): Promise<{
+  getResumeOffset(input: {
+    transferId: string;
+    fileName: string;
+    size: number;
+    sha256: string;
+  }): Promise<number>;
+  beginReceive(input: {
+    transferId: string;
+    fileName: string;
+    size: number;
+    sha256: string;
+  }): Promise<InternetReceiveHandle | null>;
+  writeReceivedChunk(input: {
+    handleId: string;
+    offset: number;
+    chunk: Uint8Array;
+  }): Promise<{
     nextOffset: number;
     committedOffset: number;
   }>;
-  completeReceive(input: { handleId: string; sha256: string }): Promise<{ fileName: string; size: number; sha256: string }>;
+  completeReceive(input: {
+    handleId: string;
+    sha256: string;
+  }): Promise<{ fileName: string; size: number; sha256: string }>;
   abortReceive(handleId: string): Promise<void>;
   suspendReceive(handleId: string): Promise<void>;
 }
@@ -110,13 +147,18 @@ function normalizeUrl(value: string): string {
   } catch {
     throw new Error("Signaling URL must be a valid HTTPS URL.");
   }
-  const localHttp = url.protocol === "http:" &&
+  const localHttp =
+    url.protocol === "http:" &&
     (url.hostname === "localhost" || url.hostname === "127.0.0.1");
   if (url.protocol !== "https:" && !localHttp) {
-    throw new Error("Signaling URL must use HTTPS (HTTP is allowed only for localhost testing).");
+    throw new Error(
+      "Signaling URL must use HTTPS (HTTP is allowed only for localhost testing).",
+    );
   }
   if (url.username || url.password || url.search || url.hash) {
-    throw new Error("Signaling URL must not contain credentials, query parameters or a fragment.");
+    throw new Error(
+      "Signaling URL must not contain credentials, query parameters or a fragment.",
+    );
   }
   return url.origin + url.pathname.replace(/\/+$/, "");
 }
@@ -125,7 +167,10 @@ function encodeInvite(invite: Invite): string {
   const bytes = new TextEncoder().encode(JSON.stringify(invite));
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
-  return PREFIX + btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  return (
+    PREFIX +
+    btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "")
+  );
 }
 
 function decodeInvite(value: string): Invite {
@@ -133,27 +178,37 @@ function decodeInvite(value: string): Invite {
   if (!text.startsWith(PREFIX) || text.length > 4096) {
     throw new Error("Invite code is invalid or too long.");
   }
-  const encoded = text.slice(PREFIX.length).replace(/-/g, "+").replace(/_/g, "/");
+  const encoded = text
+    .slice(PREFIX.length)
+    .replace(/-/g, "+")
+    .replace(/_/g, "/");
   let valueObject: unknown;
   try {
-    const binary = atob(encoded + "=".repeat((4 - encoded.length % 4) % 4));
+    const binary = atob(encoded + "=".repeat((4 - (encoded.length % 4)) % 4));
     const bytes = Uint8Array.from(binary, (item) => item.charCodeAt(0));
     valueObject = JSON.parse(new TextDecoder().decode(bytes));
   } catch {
     throw new Error("Invite code could not be decoded.");
   }
-  if (!valueObject || typeof valueObject !== "object") throw new Error("Invite payload is invalid.");
+  if (!valueObject || typeof valueObject !== "object")
+    throw new Error("Invite payload is invalid.");
   const invite = valueObject as Partial<Invite>;
-  if (invite.version !== 1 ||
-      typeof invite.signalingUrl !== "string" ||
-      typeof invite.roomId !== "string" || !/^[A-Za-z0-9_-]{20,40}$/.test(invite.roomId) ||
-      typeof invite.roomSecret !== "string" || !/^[A-Za-z0-9_-]{40,64}$/.test(invite.roomSecret) ||
-      typeof invite.hostPeerId !== "string" || !/^[0-9a-f-]{36}$/i.test(invite.hostPeerId) ||
-      (invite.iceTransportPolicy !== undefined &&
-        invite.iceTransportPolicy !== "all" &&
-        invite.iceTransportPolicy !== "relay") ||
-      typeof invite.expiresAt !== "number" || !Number.isSafeInteger(invite.expiresAt) ||
-      invite.expiresAt <= Date.now()) {
+  if (
+    invite.version !== 1 ||
+    typeof invite.signalingUrl !== "string" ||
+    typeof invite.roomId !== "string" ||
+    !/^[A-Za-z0-9_-]{20,40}$/.test(invite.roomId) ||
+    typeof invite.roomSecret !== "string" ||
+    !/^[A-Za-z0-9_-]{40,64}$/.test(invite.roomSecret) ||
+    typeof invite.hostPeerId !== "string" ||
+    !/^[0-9a-f-]{36}$/i.test(invite.hostPeerId) ||
+    (invite.iceTransportPolicy !== undefined &&
+      invite.iceTransportPolicy !== "all" &&
+      invite.iceTransportPolicy !== "relay") ||
+    typeof invite.expiresAt !== "number" ||
+    !Number.isSafeInteger(invite.expiresAt) ||
+    invite.expiresAt <= Date.now()
+  ) {
     throw new Error("Invite code is malformed or expired.");
   }
   return {
@@ -164,7 +219,7 @@ function decodeInvite(value: string): Invite {
     hostPeerId: invite.hostPeerId.toLowerCase(),
     expiresAt: invite.expiresAt,
     // Older invite codes do not contain a policy; keep them compatible with Auto.
-    iceTransportPolicy: invite.iceTransportPolicy ?? "all"
+    iceTransportPolicy: invite.iceTransportPolicy ?? "all",
   };
 }
 
@@ -174,28 +229,56 @@ function errorText(error: unknown): string {
 
 function isTurnServer(server: RTCIceServer): boolean {
   const urls = Array.isArray(server.urls) ? server.urls : [server.urls];
-  return urls.some((url) => typeof url === "string" && /^turns?:/i.test(url.trim()));
+  return urls.some(
+    (url) => typeof url === "string" && /^turns?:/i.test(url.trim()),
+  );
 }
 
-async function stableTransferId(fileName: string, size: number, sha256: string): Promise<string> {
+async function stableTransferId(
+  fileName: string,
+  size: number,
+  sha256: string,
+): Promise<string> {
   const identity = new TextEncoder().encode(
-    "p2p-file-sharing-internet-resume-v1\\0" + fileName + "\\0" + size + "\\0" + sha256.toLowerCase()
+    "p2p-file-sharing-internet-resume-v1\\0" +
+      fileName +
+      "\\0" +
+      size +
+      "\\0" +
+      sha256.toLowerCase(),
   );
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", identity));
-  const hex = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", identity),
+  );
+  const hex = Array.from(digest, (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
   const value = hex.slice(0, 32).split("");
   value[12] = "4";
-  value[16] = ((Number.parseInt(value[16] ?? "0", 16) & 0x3) | 0x8).toString(16);
+  value[16] = ((Number.parseInt(value[16] ?? "0", 16) & 0x3) | 0x8).toString(
+    16,
+  );
   const compact = value.join("");
-  return compact.slice(0, 8) + "-" + compact.slice(8, 12) + "-" +
-    compact.slice(12, 16) + "-" + compact.slice(16, 20) + "-" + compact.slice(20);
+  return (
+    compact.slice(0, 8) +
+    "-" +
+    compact.slice(8, 12) +
+    "-" +
+    compact.slice(12, 16) +
+    "-" +
+    compact.slice(16, 20) +
+    "-" +
+    compact.slice(20)
+  );
 }
 
 function parseFingerprint(sdp: string): string {
   const match = /^a=fingerprint:sha-256\s+([0-9a-f:]+)\s*$/im.exec(sdp);
-  if (!match?.[1]) throw new Error("Could not read the DTLS SHA-256 fingerprint.");
+  if (!match?.[1])
+    throw new Error("Could not read the DTLS SHA-256 fingerprint.");
   const value = match[1].replace(/:/g, "").toUpperCase();
-  if (!/^[0-9A-F]{64}$/.test(value)) throw new Error("The DTLS fingerprint is invalid.");
+  if (!/^[0-9A-F]{64}$/.test(value))
+    throw new Error("The DTLS fingerprint is invalid.");
   return value;
 }
 
@@ -203,7 +286,8 @@ async function safetyCode(first: string, second: string): Promise<string> {
   const data = new TextEncoder().encode([first, second].sort().join(":"));
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
   const digits = (new DataView(digest.buffer).getUint32(0, false) % 100_000_000)
-    .toString().padStart(8, "0");
+    .toString()
+    .padStart(8, "0");
   return digits.slice(0, 4) + "-" + digits.slice(4);
 }
 
@@ -268,8 +352,15 @@ function parseIceCandidate(candidate: string): IceCandidateLogRow | null {
   const port = fields[5];
   const candidateType = fields[7];
 
-  if (!foundation?.startsWith("candidate:") || !component || !protocol ||
-      !address || !port || fields[6] !== "typ" || !candidateType) {
+  if (
+    !foundation?.startsWith("candidate:") ||
+    !component ||
+    !protocol ||
+    !address ||
+    !port ||
+    fields[6] !== "typ" ||
+    !candidateType
+  ) {
     return null;
   }
 
@@ -293,8 +384,11 @@ function parseIceCandidate(candidate: string): IceCandidateLogRow | null {
     port: Number.isFinite(portNumber) ? portNumber : undefined,
     candidateType,
     relatedAddress: extensions.raddr,
-    relatedPort: relatedPort !== undefined && Number.isFinite(relatedPort) ? relatedPort : undefined,
-    tcpType: extensions.tcptype
+    relatedPort:
+      relatedPort !== undefined && Number.isFinite(relatedPort)
+        ? relatedPort
+        : undefined,
+    tcpType: extensions.tcptype,
   };
 }
 
@@ -310,11 +404,16 @@ function readSdpCandidates(sdp: string | undefined): IceCandidateLogRow[] {
 function stripSdpCandidates(sdp: string): string {
   return sdp
     .split(/\r?\n/)
-    .filter((line) => !/^a=candidate:/i.test(line) && !/^a=end-of-candidates\s*$/i.test(line))
+    .filter(
+      (line) =>
+        !/^a=candidate:/i.test(line) && !/^a=end-of-candidates\s*$/i.test(line),
+    )
     .join("\r\n");
 }
 
-function summarizeCandidateTypes(candidates: IceCandidateLogRow[]): Record<string, number> {
+function summarizeCandidateTypes(
+  candidates: IceCandidateLogRow[],
+): Record<string, number> {
   return candidates.reduce<Record<string, number>>((counts, candidate) => {
     const type = candidate.candidateType ?? "unknown";
     counts[type] = (counts[type] ?? 0) + 1;
@@ -322,7 +421,10 @@ function summarizeCandidateTypes(candidates: IceCandidateLogRow[]): Record<strin
   }, {});
 }
 
-function logSdpIceCandidates(connection: RTCPeerConnection, reason: string): void {
+function logSdpIceCandidates(
+  connection: RTCPeerConnection,
+  reason: string,
+): void {
   const localRows = readSdpCandidates(connection.localDescription?.sdp);
   const remoteRows = readSdpCandidates(connection.remoteDescription?.sdp);
 
@@ -333,8 +435,12 @@ function logSdpIceCandidates(connection: RTCPeerConnection, reason: string): voi
     localCandidateTypes: summarizeCandidateTypes(localRows),
     remoteCandidateCount: remoteRows.length,
     remoteCandidateTypes: summarizeCandidateTypes(remoteRows),
-    localEndOfCandidates: connection.localDescription?.sdp?.includes("a=end-of-candidates") ?? false,
-    remoteEndOfCandidates: connection.remoteDescription?.sdp?.includes("a=end-of-candidates") ?? false
+    localEndOfCandidates:
+      connection.localDescription?.sdp?.includes("a=end-of-candidates") ??
+      false,
+    remoteEndOfCandidates:
+      connection.remoteDescription?.sdp?.includes("a=end-of-candidates") ??
+      false,
   });
 
   if (localRows.length > 0) {
@@ -347,130 +453,165 @@ function logSdpIceCandidates(connection: RTCPeerConnection, reason: string): voi
   }
 }
 
-function logIceDiagnostics(connection: RTCPeerConnection, reason: string): void {
-  void connection.getStats().then((report) => {
-    const records = Array.from(report.values()) as unknown as IceDiagnosticStats[];
-    const recordsById = new Map(records.map((record) => [record.id, record]));
-    const selectedPairIds = new Set(
-      records
-        .filter((record) => record.type === "transport")
-        .map((record) => record.selectedCandidatePairId)
-        .filter((id): id is string => typeof id === "string")
-    );
+function logIceDiagnostics(
+  connection: RTCPeerConnection,
+  reason: string,
+): void {
+  void connection
+    .getStats()
+    .then((report) => {
+      const records = Array.from(
+        report.values(),
+      ) as unknown as IceDiagnosticStats[];
+      const recordsById = new Map(records.map((record) => [record.id, record]));
+      const selectedPairIds = new Set(
+        records
+          .filter((record) => record.type === "transport")
+          .map((record) => record.selectedCandidatePairId)
+          .filter((id): id is string => typeof id === "string"),
+      );
 
-    const pairs = records.filter((record) => record.type === "candidate-pair");
-    const pairRows = pairs.map((pair) => {
-      const local = pair.localCandidateId ? recordsById.get(pair.localCandidateId) : undefined;
-      const remote = pair.remoteCandidateId ? recordsById.get(pair.remoteCandidateId) : undefined;
-      const selected = selectedPairIds.has(pair.id) ||
-        (selectedPairIds.size === 0 && pair.nominated === true && pair.state === "succeeded");
+      const pairs = records.filter(
+        (record) => record.type === "candidate-pair",
+      );
+      const pairRows = pairs.map((pair) => {
+        const local = pair.localCandidateId
+          ? recordsById.get(pair.localCandidateId)
+          : undefined;
+        const remote = pair.remoteCandidateId
+          ? recordsById.get(pair.remoteCandidateId)
+          : undefined;
+        const selected =
+          selectedPairIds.has(pair.id) ||
+          (selectedPairIds.size === 0 &&
+            pair.nominated === true &&
+            pair.state === "succeeded");
 
-      return {
-        id: pair.id,
-        selected,
-        state: pair.state ?? "unknown",
-        nominated: pair.nominated ?? false,
-        writable: pair.writable,
-        readable: pair.readable,
-        localType: local?.candidateType ?? "unknown",
-        localAddress: local?.address ?? local?.ip ?? "unavailable",
-        localPort: local?.port,
-        localProtocol: local?.protocol,
-        localRelayProtocol: local?.relayProtocol,
-        remoteType: remote?.candidateType ?? "unknown",
-        remoteAddress: remote?.address ?? remote?.ip ?? "unavailable",
-        remotePort: remote?.port,
-        remoteProtocol: remote?.protocol,
-        requestsSent: pair.requestsSent,
-        requestsReceived: pair.requestsReceived,
-        responsesSent: pair.responsesSent,
-        responsesReceived: pair.responsesReceived,
-        consentRequestsSent: pair.consentRequestsSent,
-        packetsSent: pair.packetsSent,
-        packetsReceived: pair.packetsReceived,
-        bytesSent: pair.bytesSent,
-        bytesReceived: pair.bytesReceived,
-        totalRoundTripTime: pair.totalRoundTripTime,
-        currentRoundTripTime: pair.currentRoundTripTime,
-        availableOutgoingBitrate: pair.availableOutgoingBitrate,
-        priority: pair.priority
-      };
-    });
-
-    const candidateRows = records
-      .filter((record) => record.type === "local-candidate" || record.type === "remote-candidate")
-      .map((candidate) => ({
-        side: candidate.type === "local-candidate" ? "local" : "remote",
-        id: candidate.id,
-        type: candidate.candidateType,
-        address: candidate.address ?? candidate.ip ?? "unavailable",
-        port: candidate.port,
-        protocol: candidate.protocol,
-        relayProtocol: candidate.relayProtocol,
-        relatedAddress: candidate.relatedAddress,
-        relatedPort: candidate.relatedPort,
-        tcpType: candidate.tcpType,
-        foundation: candidate.foundation,
-        priority: candidate.priority,
-        url: candidate.url
-      }));
-
-    const transportRows = records
-      .filter((record) => record.type === "transport")
-      .map((transport) => ({
-        id: transport.id,
-        selectedCandidatePairId: transport.selectedCandidatePairId,
-        iceRole: transport.iceRole,
-        dtlsState: transport.dtlsState,
-        bytesSent: transport.bytesSent,
-        bytesReceived: transport.bytesReceived,
-        packetsSent: transport.packetsSent,
-        packetsReceived: transport.packetsReceived
-      }));
-
-    const pairStateCounts = pairs.reduce<Record<string, number>>((counts, pair) => {
-      const state = pair.state ?? "unknown";
-      counts[state] = (counts[state] ?? 0) + 1;
-      return counts;
-    }, {});
-
-    console.info("[ICE diagnostics]", {
-      reason,
-      timestamp: new Date().toISOString(),
-      signalingState: connection.signalingState,
-      iceGatheringState: connection.iceGatheringState,
-      iceConnectionState: connection.iceConnectionState,
-      connectionState: connection.connectionState,
-      candidatePairCount: pairs.length,
-      candidatePairStates: pairStateCounts,
-      succeededPairCount: pairs.filter((pair) => pair.state === "succeeded").length,
-      nominatedPairCount: pairs.filter((pair) => pair.nominated === true).length,
-      selectedPairCount: pairRows.filter((pair) => pair.selected).length
-    });
-
-    console.info("[ICE candidate stats]");
-    console.table(candidateRows);
-    console.info("[ICE candidate-pair stats]");
-    console.table(pairRows);
-    console.info("[ICE transport stats]");
-    console.table(transportRows);
-
-    const selectedRows = pairRows.filter((pair) => pair.selected);
-    if (selectedRows.length > 0) {
-      console.info("[ICE selected candidate pair]", selectedRows);
-    } else {
-      console.warn("[ICE selected candidate pair] No selected pair is available yet.", {
-        candidatePairCount: pairs.length,
-        succeededPairCount: pairs.filter((pair) => pair.state === "succeeded").length,
-        nominatedPairCount: pairs.filter((pair) => pair.nominated === true).length
+        return {
+          id: pair.id,
+          selected,
+          state: pair.state ?? "unknown",
+          nominated: pair.nominated ?? false,
+          writable: pair.writable,
+          readable: pair.readable,
+          localType: local?.candidateType ?? "unknown",
+          localAddress: local?.address ?? local?.ip ?? "unavailable",
+          localPort: local?.port,
+          localProtocol: local?.protocol,
+          localRelayProtocol: local?.relayProtocol,
+          remoteType: remote?.candidateType ?? "unknown",
+          remoteAddress: remote?.address ?? remote?.ip ?? "unavailable",
+          remotePort: remote?.port,
+          remoteProtocol: remote?.protocol,
+          requestsSent: pair.requestsSent,
+          requestsReceived: pair.requestsReceived,
+          responsesSent: pair.responsesSent,
+          responsesReceived: pair.responsesReceived,
+          consentRequestsSent: pair.consentRequestsSent,
+          packetsSent: pair.packetsSent,
+          packetsReceived: pair.packetsReceived,
+          bytesSent: pair.bytesSent,
+          bytesReceived: pair.bytesReceived,
+          totalRoundTripTime: pair.totalRoundTripTime,
+          currentRoundTripTime: pair.currentRoundTripTime,
+          availableOutgoingBitrate: pair.availableOutgoingBitrate,
+          priority: pair.priority,
+        };
       });
-    }
-  }).catch((error: unknown) => {
-    console.warn("[ICE diagnostics] getStats() failed:", error);
-  });
+
+      const candidateRows = records
+        .filter(
+          (record) =>
+            record.type === "local-candidate" ||
+            record.type === "remote-candidate",
+        )
+        .map((candidate) => ({
+          side: candidate.type === "local-candidate" ? "local" : "remote",
+          id: candidate.id,
+          type: candidate.candidateType,
+          address: candidate.address ?? candidate.ip ?? "unavailable",
+          port: candidate.port,
+          protocol: candidate.protocol,
+          relayProtocol: candidate.relayProtocol,
+          relatedAddress: candidate.relatedAddress,
+          relatedPort: candidate.relatedPort,
+          tcpType: candidate.tcpType,
+          foundation: candidate.foundation,
+          priority: candidate.priority,
+          url: candidate.url,
+        }));
+
+      const transportRows = records
+        .filter((record) => record.type === "transport")
+        .map((transport) => ({
+          id: transport.id,
+          selectedCandidatePairId: transport.selectedCandidatePairId,
+          iceRole: transport.iceRole,
+          dtlsState: transport.dtlsState,
+          bytesSent: transport.bytesSent,
+          bytesReceived: transport.bytesReceived,
+          packetsSent: transport.packetsSent,
+          packetsReceived: transport.packetsReceived,
+        }));
+
+      const pairStateCounts = pairs.reduce<Record<string, number>>(
+        (counts, pair) => {
+          const state = pair.state ?? "unknown";
+          counts[state] = (counts[state] ?? 0) + 1;
+          return counts;
+        },
+        {},
+      );
+
+      console.info("[ICE diagnostics]", {
+        reason,
+        timestamp: new Date().toISOString(),
+        signalingState: connection.signalingState,
+        iceGatheringState: connection.iceGatheringState,
+        iceConnectionState: connection.iceConnectionState,
+        connectionState: connection.connectionState,
+        candidatePairCount: pairs.length,
+        candidatePairStates: pairStateCounts,
+        succeededPairCount: pairs.filter((pair) => pair.state === "succeeded")
+          .length,
+        nominatedPairCount: pairs.filter((pair) => pair.nominated === true)
+          .length,
+        selectedPairCount: pairRows.filter((pair) => pair.selected).length,
+      });
+
+      console.info("[ICE candidate stats]");
+      console.table(candidateRows);
+      console.info("[ICE candidate-pair stats]");
+      console.table(pairRows);
+      console.info("[ICE transport stats]");
+      console.table(transportRows);
+
+      const selectedRows = pairRows.filter((pair) => pair.selected);
+      if (selectedRows.length > 0) {
+        console.info("[ICE selected candidate pair]", selectedRows);
+      } else {
+        console.warn(
+          "[ICE selected candidate pair] No selected pair is available yet.",
+          {
+            candidatePairCount: pairs.length,
+            succeededPairCount: pairs.filter(
+              (pair) => pair.state === "succeeded",
+            ).length,
+            nominatedPairCount: pairs.filter((pair) => pair.nominated === true)
+              .length,
+          },
+        );
+      }
+    })
+    .catch((error: unknown) => {
+      console.warn("[ICE diagnostics] getStats() failed:", error);
+    });
 }
 
-function scheduleIceDiagnostics(connection: RTCPeerConnection, reason: string): void {
+function scheduleIceDiagnostics(
+  connection: RTCPeerConnection,
+  reason: string,
+): void {
   for (const delay of [0, 1_000, 3_000]) {
     window.setTimeout(() => {
       const label = delay === 0 ? reason : reason + " (+" + delay + "ms)";
@@ -506,14 +647,16 @@ export class InternetPeerSession {
   private incomingOffer: InternetIncomingFileOffer | null = null;
   private incoming: Incoming | null = null;
   private outgoing: Outgoing | null = null;
-  private pendingChunk: { id: string; offset: number; length: number } | null = null;
+  private pendingChunk: { id: string; offset: number; length: number } | null =
+    null;
   private localDescriptionSignaled = false;
   private pendingLocalCandidates: Array<RTCIceCandidateInit | null> = [];
   private localCandidateSendQueue: Promise<void> = Promise.resolve();
   private signalSendQueue: Promise<void> = Promise.resolve();
 
   constructor(peerId: string, files: FileAdapter, callbacks: Callbacks) {
-    if (!/^[0-9a-f-]{36}$/i.test(peerId)) throw new Error("Local peer ID is invalid.");
+    if (!/^[0-9a-f-]{36}$/i.test(peerId))
+      throw new Error("Local peer ID is invalid.");
     this.peerId = peerId.toLowerCase();
     this.files = files;
     this.callbacks = callbacks;
@@ -523,8 +666,17 @@ export class InternetPeerSession {
     const secure = this.localConfirmed && this.remoteConfirmed;
     const connected = this.channel?.readyState === "open";
     return {
-      status: this.closed ? "CLOSED" : secure ? "CONNECTED" : this.authCode ? "VERIFYING" :
-        connected ? "CONNECTING" : this.roomId ? "SIGNALING" : "IDLE",
+      status: this.closed
+        ? "CLOSED"
+        : secure
+          ? "CONNECTED"
+          : this.authCode
+            ? "VERIFYING"
+            : connected
+              ? "CONNECTING"
+              : this.roomId
+                ? "SIGNALING"
+                : "IDLE",
       invite: this.inviteCode,
       authenticationCode: this.authCode,
       localConfirmed: this.localConfirmed,
@@ -534,11 +686,17 @@ export class InternetPeerSession {
       selectedRoute: this.selectedRoute,
       localCandidateType: this.localCandidateType,
       remoteCandidateType: this.remoteCandidateType,
-      detail: this.closed ? "Internet peer session closed." :
-        secure ? "DTLS-encrypted DataChannel verified by matching safety codes." :
-        this.authCode ? "Compare the safety code with the other person before confirming." :
-        connected ? "Data channel open; waiting for peer identity verification." :
-        this.roomId ? "Waiting for peer and ICE connectivity." : "No Internet peer session."
+      detail: this.closed
+        ? "Internet peer session closed."
+        : secure
+          ? "DTLS-encrypted DataChannel verified by matching safety codes."
+          : this.authCode
+            ? "Compare the safety code with the other person before confirming."
+            : connected
+              ? "Data channel open; waiting for peer identity verification."
+              : this.roomId
+                ? "Waiting for peer and ICE connectivity."
+                : "No Internet peer session.",
     };
   }
 
@@ -549,12 +707,16 @@ export class InternetPeerSession {
   private fail(error: unknown): void {
     const message = errorText(error);
     this.callbacks.onError(message);
-    this.callbacks.onState({ ...this.snapshot(), status: "FAILED", detail: message });
+    this.callbacks.onState({
+      ...this.snapshot(),
+      status: "FAILED",
+      detail: message,
+    });
   }
 
   async createInvite(
     signalingUrl: string,
-    iceTransportPolicy: IceTransportPolicyMode = "all"
+    iceTransportPolicy: IceTransportPolicyMode = "all",
   ): Promise<string> {
     this.assertFresh();
     this.iceTransportPolicy = iceTransportPolicy;
@@ -564,14 +726,19 @@ export class InternetPeerSession {
     this.serverUrl = normalizeUrl(signalingUrl);
     this.publish();
     try {
-      const room = await this.request<{ roomId: string; roomSecret: string; peerId: string; expiresAt: number }>(
+      const room = await this.request<{
+        roomId: string;
+        roomSecret: string;
+        peerId: string;
+        expiresAt: number;
+      }>(
         "/v1/rooms",
         {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ peerId: this.peerId })
+          body: JSON.stringify({ peerId: this.peerId }),
         },
-        false
+        false,
       );
       this.roomId = room.roomId;
       this.roomSecret = room.roomSecret;
@@ -582,7 +749,7 @@ export class InternetPeerSession {
         roomSecret: room.roomSecret,
         hostPeerId: this.peerId,
         expiresAt: room.expiresAt,
-        iceTransportPolicy: this.iceTransportPolicy
+        iceTransportPolicy: this.iceTransportPolicy,
       });
       await this.createConnection(true);
       this.startPolling();
@@ -600,7 +767,8 @@ export class InternetPeerSession {
     this.assertFresh();
     try {
       const invite = decodeInvite(code);
-      if (invite.hostPeerId === this.peerId) throw new Error("You cannot join an invite created by this device.");
+      if (invite.hostPeerId === this.peerId)
+        throw new Error("You cannot join an invite created by this device.");
       this.serverUrl = invite.signalingUrl;
       this.roomId = invite.roomId;
       this.roomSecret = invite.roomSecret;
@@ -613,7 +781,7 @@ export class InternetPeerSession {
       await this.request("/v1/rooms/" + this.roomId + "/join", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ peerId: this.peerId })
+        body: JSON.stringify({ peerId: this.peerId }),
       });
       await this.createConnection(false);
       this.startPolling();
@@ -625,10 +793,15 @@ export class InternetPeerSession {
   }
 
   private assertFresh(): void {
-    if (this.closed || this.roomId) throw new Error("An Internet peer session is already active.");
+    if (this.closed || this.roomId)
+      throw new Error("An Internet peer session is already active.");
   }
 
-  private async request<T>(path: string, init: RequestInit = {}, authorized = true): Promise<T> {
+  private async request<T>(
+    path: string,
+    init: RequestInit = {},
+    authorized = true,
+  ): Promise<T> {
     const headers = new Headers(init.headers);
     if (authorized) {
       headers.set("authorization", "Bearer " + this.roomSecret);
@@ -639,40 +812,51 @@ export class InternetPeerSession {
       headers,
       cache: "no-store",
       credentials: "omit",
-      redirect: "error"
+      redirect: "error",
     });
-    const body = await response.json().catch(() => null) as
+    const body = (await response.json().catch(() => null)) as
       | { error?: { message?: string } }
-      | T | null;
+      | T
+      | null;
     if (!response.ok) {
       const errorBody = body as { error?: { message?: string } } | null;
-      throw new Error(errorBody?.error?.message ?? "Signaling server returned HTTP " + response.status + ".");
+      throw new Error(
+        errorBody?.error?.message ??
+          "Signaling server returned HTTP " + response.status + ".",
+      );
     }
-    if (!body || typeof body !== "object") throw new Error("Signaling server returned an invalid response.");
+    if (!body || typeof body !== "object")
+      throw new Error("Signaling server returned an invalid response.");
     return body as T;
   }
 
-  private async refreshSelectedIceRoute(connection: RTCPeerConnection): Promise<void> {
+  private async refreshSelectedIceRoute(
+    connection: RTCPeerConnection,
+  ): Promise<void> {
     try {
       const report = await connection.getStats();
       if (this.closed || this.pc !== connection) return;
 
-      const records = Array.from(report.values()) as unknown as IceDiagnosticStats[];
+      const records = Array.from(
+        report.values(),
+      ) as unknown as IceDiagnosticStats[];
       const recordsById = new Map(records.map((record) => [record.id, record]));
       const selectedPairIds = new Set(
         records
           .filter((record) => record.type === "transport")
           .map((record) => record.selectedCandidatePairId)
-          .filter((id): id is string => typeof id === "string")
+          .filter((id): id is string => typeof id === "string"),
       );
       const selectedPair =
-        records.find((record) =>
-          record.type === "candidate-pair" && selectedPairIds.has(record.id)
+        records.find(
+          (record) =>
+            record.type === "candidate-pair" && selectedPairIds.has(record.id),
         ) ??
-        records.find((record) =>
-          record.type === "candidate-pair" &&
-          record.state === "succeeded" &&
-          record.nominated === true
+        records.find(
+          (record) =>
+            record.type === "candidate-pair" &&
+            record.state === "succeeded" &&
+            record.nominated === true,
         );
 
       if (!selectedPair) return;
@@ -703,12 +887,15 @@ export class InternetPeerSession {
           policy: this.iceTransportPolicy,
           selectedRoute,
           localCandidateType: localType,
-          remoteCandidateType: remoteType
+          remoteCandidateType: remoteType,
         });
         this.publish();
       }
     } catch (error) {
-      console.warn("[ICE route] Could not read selected ICE candidate pair:", error);
+      console.warn(
+        "[ICE route] Could not read selected ICE candidate pair:",
+        error,
+      );
     }
   }
 
@@ -718,7 +905,7 @@ export class InternetPeerSession {
     try {
       const config = await this.request<{ iceServers?: RTCIceServer[] }>(
         "/v1/rooms/" + this.roomId + "/turn-credentials",
-        { method: "POST" }
+        { method: "POST" },
       );
       if (Array.isArray(config.iceServers) && config.iceServers.length) {
         iceServers = config.iceServers;
@@ -735,18 +922,19 @@ export class InternetPeerSession {
       if (this.iceTransportPolicy === "relay") {
         throw new Error(
           "Force TURN Relay was selected, but TURN is unavailable. Configure a reachable TURN server and valid credentials. " +
-          detail
+            detail,
         );
       }
       this.callbacks.onError(
-        "TURN relay is unavailable; continuing with direct ICE candidates only. " + detail
+        "TURN relay is unavailable; continuing with direct ICE candidates only. " +
+          detail,
       );
     }
 
     const connection = new RTCPeerConnection({
       iceServers,
       iceCandidatePoolSize: 2,
-      iceTransportPolicy: this.iceTransportPolicy
+      iceTransportPolicy: this.iceTransportPolicy,
     });
     this.pc = connection;
 
@@ -756,8 +944,8 @@ export class InternetPeerSession {
       iceServers: iceServers.map((server) => ({
         urls: server.urls,
         usernameConfigured: Boolean(server.username),
-        credentialConfigured: Boolean(server.credential)
-      }))
+        credentialConfigured: Boolean(server.credential),
+      })),
     });
 
     connection.onicecandidate = (event) => {
@@ -770,7 +958,7 @@ export class InternetPeerSession {
         sdpMid: event.candidate.sdpMid,
         sdpMLineIndex: event.candidate.sdpMLineIndex,
         usernameFragment: event.candidate.usernameFragment,
-        ...parseIceCandidate(event.candidate.candidate)
+        ...parseIceCandidate(event.candidate.candidate),
       });
       this.queueLocalIceCandidate(event.candidate.toJSON());
     };
@@ -799,7 +987,11 @@ export class InternetPeerSession {
     connection.onconnectionstatechange = () => {
       console.info("[ICE connection state]", connection.connectionState);
       if (connection.connectionState === "failed") {
-        this.fail(new Error("ICE connection failed. Inspect candidate-pair diagnostics for the failed path."));
+        this.fail(
+          new Error(
+            "ICE connection failed. Inspect candidate-pair diagnostics for the failed path.",
+          ),
+        );
       } else {
         this.publish();
         void this.refreshSelectedIceRoute(connection);
@@ -813,13 +1005,19 @@ export class InternetPeerSession {
       void this.refreshSelectedIceRoute(connection);
 
       if (state === "failed") {
-        this.fail(new Error("ICE connectivity checks failed. Inspect requestsSent/responsesReceived and candidate addresses in the ICE diagnostics."));
+        this.fail(
+          new Error(
+            "ICE connectivity checks failed. Inspect requestsSent/responsesReceived and candidate addresses in the ICE diagnostics.",
+          ),
+        );
       }
     };
 
     connection.ondatachannel = (event) => this.attachChannel(event.channel);
     if (initiator) {
-      this.attachChannel(connection.createDataChannel("p2p-file-transfer", { ordered: true }));
+      this.attachChannel(
+        connection.createDataChannel("p2p-file-transfer", { ordered: true }),
+      );
     }
   }
 
@@ -836,7 +1034,8 @@ export class InternetPeerSession {
       void this.updateSafetyCode().catch((error) => this.fail(error));
     };
     channel.onclose = () => this.publish();
-    channel.onerror = () => this.fail(new Error("WebRTC DataChannel reported an error."));
+    channel.onerror = () =>
+      this.fail(new Error("WebRTC DataChannel reported an error."));
     channel.onmessage = (event) => {
       this.messageQueue = this.messageQueue
         .then(() => this.handleData(event.data))
@@ -863,8 +1062,12 @@ export class InternetPeerSession {
     }
   }
 
-  private async sendSignal(type: string, payload: Record<string, unknown>): Promise<void> {
-    if (!this.remotePeerId) throw new Error("The other peer has not joined the room.");
+  private async sendSignal(
+    type: string,
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    if (!this.remotePeerId)
+      throw new Error("The other peer has not joined the room.");
 
     const send = async () => {
       const sdp = typeof payload.sdp === "string" ? payload.sdp : undefined;
@@ -872,14 +1075,16 @@ export class InternetPeerSession {
       await this.request("/v1/rooms/" + this.roomId + "/messages", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ toPeerId: this.remotePeerId, type, payload })
+        body: JSON.stringify({ toPeerId: this.remotePeerId, type, payload }),
       });
       console.info("[Signaling] Sent WebRTC message", {
         type,
         toPeerId: this.remotePeerId,
         sdpCandidateCount: sdp ? candidateRows.length : undefined,
-        sdpCandidateTypes: sdp ? summarizeCandidateTypes(candidateRows) : undefined,
-        candidate: type === "ice-candidate" ? payload.candidate : undefined
+        sdpCandidateTypes: sdp
+          ? summarizeCandidateTypes(candidateRows)
+          : undefined,
+        candidate: type === "ice-candidate" ? payload.candidate : undefined,
       });
     };
 
@@ -889,9 +1094,11 @@ export class InternetPeerSession {
     await pending;
   }
 
-  private enqueueLocalIceCandidate(candidate: RTCIceCandidateInit | null): Promise<void> {
+  private enqueueLocalIceCandidate(
+    candidate: RTCIceCandidateInit | null,
+  ): Promise<void> {
     const pending = this.localCandidateSendQueue.then(() =>
-      this.sendSignal("ice-candidate", { candidate })
+      this.sendSignal("ice-candidate", { candidate }),
     );
     this.localCandidateSendQueue = pending.catch(() => undefined);
     return pending;
@@ -902,20 +1109,27 @@ export class InternetPeerSession {
       this.pendingLocalCandidates.push(candidate);
       return;
     }
-    void this.enqueueLocalIceCandidate(candidate).catch((error: unknown) => this.fail(error));
+    void this.enqueueLocalIceCandidate(candidate).catch((error: unknown) =>
+      this.fail(error),
+    );
   }
 
   private async flushPendingLocalCandidates(): Promise<void> {
     this.localDescriptionSignaled = true;
     const candidates = this.pendingLocalCandidates.splice(0);
     // Enqueue the complete pre-SDP batch synchronously to preserve ICE event order.
-    const sends = candidates.map((candidate) => this.enqueueLocalIceCandidate(candidate));
+    const sends = candidates.map((candidate) =>
+      this.enqueueLocalIceCandidate(candidate),
+    );
     await Promise.all(sends);
   }
 
   private async addRemoteIceCandidate(value: unknown): Promise<void> {
     const connection = this.pc;
-    if (!connection) throw new Error("Received an ICE candidate before the WebRTC connection was created.");
+    if (!connection)
+      throw new Error(
+        "Received an ICE candidate before the WebRTC connection was created.",
+      );
 
     if (value === null) {
       await connection.addIceCandidate(null);
@@ -929,15 +1143,24 @@ export class InternetPeerSession {
     const candidate = value as Partial<RTCIceCandidateInit>;
     const candidateString = candidate.candidate;
     if (typeof candidateString !== "string") {
-      throw new Error("Received a remote ICE candidate without a candidate string.");
+      throw new Error(
+        "Received a remote ICE candidate without a candidate string.",
+      );
     }
 
     const init: RTCIceCandidateInit = { candidate: candidateString };
-    if (typeof candidate.sdpMid === "string" || candidate.sdpMid === null) init.sdpMid = candidate.sdpMid;
-    if (typeof candidate.sdpMLineIndex === "number" || candidate.sdpMLineIndex === null) {
+    if (typeof candidate.sdpMid === "string" || candidate.sdpMid === null)
+      init.sdpMid = candidate.sdpMid;
+    if (
+      typeof candidate.sdpMLineIndex === "number" ||
+      candidate.sdpMLineIndex === null
+    ) {
       init.sdpMLineIndex = candidate.sdpMLineIndex;
     }
-    if (typeof candidate.usernameFragment === "string" || candidate.usernameFragment === null) {
+    if (
+      typeof candidate.usernameFragment === "string" ||
+      candidate.usernameFragment === null
+    ) {
       init.usernameFragment = candidate.usernameFragment;
     }
 
@@ -946,7 +1169,7 @@ export class InternetPeerSession {
       ...parseIceCandidate(candidateString),
       sdpMid: init.sdpMid,
       sdpMLineIndex: init.sdpMLineIndex,
-      usernameFragment: init.usernameFragment
+      usernameFragment: init.usernameFragment,
     });
   }
 
@@ -958,30 +1181,43 @@ export class InternetPeerSession {
       while (!this.closed && !controller.signal.aborted) {
         try {
           const response = await fetch(
-            this.serverUrl + "/v1/rooms/" + this.roomId + "/messages?after=" + this.cursor + "&wait=20000",
+            this.serverUrl +
+              "/v1/rooms/" +
+              this.roomId +
+              "/messages?after=" +
+              this.cursor +
+              "&wait=20000",
             {
               headers: {
                 authorization: "Bearer " + this.roomSecret,
-                "x-peer-id": this.peerId
+                "x-peer-id": this.peerId,
               },
               cache: "no-store",
               credentials: "omit",
               redirect: "error",
-              signal: controller.signal
-            }
+              signal: controller.signal,
+            },
           );
-          const body = await response.json().catch(() => null) as
-            | { messages?: SignalMessage[]; error?: { message?: string } }
-            | null;
-          if (!response.ok) throw new Error(body?.error?.message ?? "Signaling poll failed (" + response.status + ").");
-          if (!body || !Array.isArray(body.messages)) throw new Error("Signaling poll response was invalid.");
+          const body = (await response.json().catch(() => null)) as {
+            messages?: SignalMessage[];
+            error?: { message?: string };
+          } | null;
+          if (!response.ok)
+            throw new Error(
+              body?.error?.message ??
+                "Signaling poll failed (" + response.status + ").",
+            );
+          if (!body || !Array.isArray(body.messages))
+            throw new Error("Signaling poll response was invalid.");
           for (const message of body.messages) {
             if (message.sequence > this.cursor) this.cursor = message.sequence;
             await this.handleSignal(message);
           }
         } catch (error) {
           if (controller.signal.aborted || this.closed) break;
-          this.callbacks.onError("Signaling connection interrupted: " + errorText(error));
+          this.callbacks.onError(
+            "Signaling connection interrupted: " + errorText(error),
+          );
           await new Promise((resolve) => window.setTimeout(resolve, 1_000));
         }
       }
@@ -989,25 +1225,33 @@ export class InternetPeerSession {
   }
 
   private async handleSignal(message: SignalMessage): Promise<void> {
-    if (message.toPeerId !== this.peerId || message.fromPeerId === this.peerId) return;
+    if (message.toPeerId !== this.peerId || message.fromPeerId === this.peerId)
+      return;
     if (!this.remotePeerId) this.remotePeerId = message.fromPeerId;
     if (message.fromPeerId !== this.remotePeerId) return;
 
-    const incomingSdp = typeof message.payload.sdp === "string" ? message.payload.sdp : undefined;
+    const incomingSdp =
+      typeof message.payload.sdp === "string" ? message.payload.sdp : undefined;
     const incomingCandidates = readSdpCandidates(incomingSdp);
     console.info("[Signaling] Received WebRTC message", {
       type: message.type,
       sequence: message.sequence,
       fromPeerId: message.fromPeerId,
       sdpCandidateCount: incomingSdp ? incomingCandidates.length : undefined,
-      sdpCandidateTypes: incomingSdp ? summarizeCandidateTypes(incomingCandidates) : undefined
+      sdpCandidateTypes: incomingSdp
+        ? summarizeCandidateTypes(incomingCandidates)
+        : undefined,
     });
 
     if (message.type === "peer-joined") {
       await this.makeOffer();
     } else if (message.type === "offer") {
-      if (!this.pc || typeof message.payload.sdp !== "string") throw new Error("Received an invalid WebRTC offer.");
-      await this.pc.setRemoteDescription({ type: "offer", sdp: message.payload.sdp });
+      if (!this.pc || typeof message.payload.sdp !== "string")
+        throw new Error("Received an invalid WebRTC offer.");
+      await this.pc.setRemoteDescription({
+        type: "offer",
+        sdp: message.payload.sdp,
+      });
       logSdpIceCandidates(this.pc, "remote offer applied");
       await this.pc.setLocalDescription(await this.pc.createAnswer());
       const localSdp = this.pc.localDescription?.sdp;
@@ -1018,8 +1262,12 @@ export class InternetPeerSession {
       await this.flushPendingLocalCandidates();
       await this.updateSafetyCode();
     } else if (message.type === "answer") {
-      if (!this.pc || typeof message.payload.sdp !== "string") throw new Error("Received an invalid WebRTC answer.");
-      await this.pc.setRemoteDescription({ type: "answer", sdp: message.payload.sdp });
+      if (!this.pc || typeof message.payload.sdp !== "string")
+        throw new Error("Received an invalid WebRTC answer.");
+      await this.pc.setRemoteDescription({
+        type: "answer",
+        sdp: message.payload.sdp,
+      });
       logSdpIceCandidates(this.pc, "remote answer applied");
       await this.updateSafetyCode();
     } else if (message.type === "ice-candidate") {
@@ -1035,16 +1283,24 @@ export class InternetPeerSession {
     const local = this.pc?.localDescription?.sdp;
     const remote = this.pc?.remoteDescription?.sdp;
     if (!local || !remote || this.authCode) return;
-    this.authCode = await safetyCode(parseFingerprint(local), parseFingerprint(remote));
+    this.authCode = await safetyCode(
+      parseFingerprint(local),
+      parseFingerprint(remote),
+    );
     this.publish();
   }
 
   confirmSafetyCode(): void {
     if (!this.authCode || this.channel?.readyState !== "open") {
-      throw new Error("The WebRTC connection is not ready for safety-code verification.");
+      throw new Error(
+        "The WebRTC connection is not ready for safety-code verification.",
+      );
     }
     if (this.localConfirmed) return;
-    this.sendControl({ type: "security-confirm", authenticationCode: this.authCode });
+    this.sendControl({
+      type: "security-confirm",
+      authenticationCode: this.authCode,
+    });
     this.localConfirmed = true;
     this.publish();
   }
@@ -1054,17 +1310,26 @@ export class InternetPeerSession {
   }
 
   private sendControl(value: Record<string, unknown>): void {
-    if (!this.channel || this.channel.readyState !== "open") throw new Error("WebRTC DataChannel is not open.");
+    if (!this.channel || this.channel.readyState !== "open")
+      throw new Error("WebRTC DataChannel is not open.");
     this.channel.send(JSON.stringify(value));
   }
 
   async sendFile(fileName: string): Promise<void> {
-    if (!this.secure()) throw new Error("Both devices must confirm the matching safety code first.");
-    if (this.outgoing || this.incoming || this.incomingOffer) throw new Error("Finish the current Internet transfer first.");
+    if (!this.secure())
+      throw new Error(
+        "Both devices must confirm the matching safety code first.",
+      );
+    if (this.outgoing || this.incoming || this.incomingOffer)
+      throw new Error("Finish the current Internet transfer first.");
     const source = await this.files.openSharedFile(fileName);
     let transferId: string;
     try {
-      transferId = await stableTransferId(source.fileName, source.size, source.sha256);
+      transferId = await stableTransferId(
+        source.fileName,
+        source.size,
+        source.sha256,
+      );
     } catch (error) {
       await this.files.closeSharedFile(source.handleId).catch(() => undefined);
       throw error;
@@ -1079,7 +1344,7 @@ export class InternetPeerSession {
       acked: 0,
       pumping: false,
       cancelled: false,
-      endSent: false
+      endSent: false,
     };
     this.callbacks.onProgress({
       transferId,
@@ -1088,7 +1353,7 @@ export class InternetPeerSession {
       transferredBytes: 0,
       totalBytes: source.size,
       status: "OFFERED",
-      detail: "Waiting for the recipient to accept."
+      detail: "Waiting for the recipient to accept.",
     });
     try {
       this.sendControl({
@@ -1096,7 +1361,7 @@ export class InternetPeerSession {
         transferId,
         fileName: source.fileName,
         size: source.size,
-        sha256: source.sha256
+        sha256: source.sha256,
       });
     } catch (error) {
       this.outgoing = null;
@@ -1107,12 +1372,13 @@ export class InternetPeerSession {
 
   async acceptIncomingFile(): Promise<void> {
     const offer = this.incomingOffer;
-    if (!offer || !this.secure()) throw new Error("There is no verified incoming file offer.");
+    if (!offer || !this.secure())
+      throw new Error("There is no verified incoming file offer.");
     const target = await this.files.beginReceive({
       transferId: offer.transferId,
       fileName: offer.fileName,
       size: offer.size,
-      sha256: offer.sha256
+      sha256: offer.sha256,
     });
     if (!target) return;
     this.incoming = {
@@ -1122,7 +1388,7 @@ export class InternetPeerSession {
       size: target.size,
       hash: offer.sha256,
       offset: target.offset,
-      acknowledgedOffset: target.offset
+      acknowledgedOffset: target.offset,
     };
     this.incomingOffer = null;
     this.callbacks.onIncomingFile(null);
@@ -1133,14 +1399,15 @@ export class InternetPeerSession {
       transferredBytes: target.offset,
       totalBytes: offer.size,
       status: "TRANSFERRING",
-      detail: target.offset > 0
-        ? "Resuming from a durable checkpoint saved by an earlier session."
-        : "Receiving file from the remote peer."
+      detail:
+        target.offset > 0
+          ? "Resuming from a durable checkpoint saved by an earlier session."
+          : "Receiving file from the remote peer.",
     });
     this.sendControl({
       type: "file-accept",
       transferId: offer.transferId,
-      nextOffset: target.offset
+      nextOffset: target.offset,
     });
   }
 
@@ -1156,7 +1423,7 @@ export class InternetPeerSession {
       transferredBytes: offer.resumeOffset,
       totalBytes: offer.size,
       status: "CANCELLED",
-      detail: "Incoming file offer declined."
+      detail: "Incoming file offer declined.",
     });
     this.sendControl({ type: "file-reject", transferId: offer.transferId });
   }
@@ -1167,7 +1434,9 @@ export class InternetPeerSession {
       const transfer = this.outgoing;
       transfer.cancelled = true;
       this.outgoing = null;
-      await this.files.closeSharedFile(transfer.handleId).catch(() => undefined);
+      await this.files
+        .closeSharedFile(transfer.handleId)
+        .catch(() => undefined);
       this.sendControl({ type: "file-cancel", transferId: transfer.id });
       this.callbacks.onProgress({
         transferId: transfer.id,
@@ -1176,7 +1445,7 @@ export class InternetPeerSession {
         transferredBytes: transfer.acked,
         totalBytes: transfer.size,
         status: "CANCELLED",
-        detail: "Outgoing transfer cancelled."
+        detail: "Outgoing transfer cancelled.",
       });
       return;
     }
@@ -1192,7 +1461,7 @@ export class InternetPeerSession {
         transferredBytes: transfer.offset,
         totalBytes: transfer.size,
         status: "CANCELLED",
-        detail: "Incoming transfer cancelled."
+        detail: "Incoming transfer cancelled.",
       });
       return;
     }
@@ -1208,7 +1477,7 @@ export class InternetPeerSession {
         transferredBytes: offer.resumeOffset,
         totalBytes: offer.size,
         status: "CANCELLED",
-        detail: "Incoming file offer declined."
+        detail: "Incoming file offer declined.",
       });
     }
   }
@@ -1225,18 +1494,23 @@ export class InternetPeerSession {
       return;
     }
 
-    if (!(data instanceof ArrayBuffer)) throw new Error("Unsupported DataChannel message type.");
+    if (!(data instanceof ArrayBuffer))
+      throw new Error("Unsupported DataChannel message type.");
     const transfer = this.incoming;
     const header = this.pendingChunk;
-    if (!transfer || !header || header.id !== transfer.id) throw new Error("File bytes arrived without a chunk header.");
+    if (!transfer || !header || header.id !== transfer.id)
+      throw new Error("File bytes arrived without a chunk header.");
     const chunk = new Uint8Array(data);
-    if (chunk.byteLength !== header.length || header.offset !== transfer.offset) {
+    if (
+      chunk.byteLength !== header.length ||
+      header.offset !== transfer.offset
+    ) {
       throw new Error("File chunk is out of order or truncated.");
     }
     const writeResult = await this.files.writeReceivedChunk({
       handleId: transfer.handleId,
       offset: header.offset,
-      chunk
+      chunk,
     });
     transfer.offset = writeResult.nextOffset;
     this.pendingChunk = null;
@@ -1245,7 +1519,7 @@ export class InternetPeerSession {
       this.sendControl({
         type: "file-ack",
         transferId: transfer.id,
-        nextOffset: writeResult.committedOffset
+        nextOffset: writeResult.committedOffset,
       });
     }
     this.callbacks.onProgress({
@@ -1255,51 +1529,92 @@ export class InternetPeerSession {
       transferredBytes: transfer.offset,
       totalBytes: transfer.size,
       status: "TRANSFERRING",
-      detail: "Receiving file from the remote peer."
+      detail: "Receiving file from the remote peer.",
     });
   }
 
   private async handleControl(message: Record<string, unknown>): Promise<void> {
     if (message.type === "security-confirm") {
       if (!this.authCode || message.authenticationCode !== this.authCode) {
-        throw new Error("The remote peer confirmed a different or unverified DTLS safety code.");
+        throw new Error(
+          "The remote peer confirmed a different or unverified DTLS safety code.",
+        );
       }
       this.remoteConfirmed = true;
       this.publish();
       return;
     }
-    if (!this.secure()) throw new Error("Remote peer attempted file transfer before safety-code verification.");
+    if (!this.secure())
+      throw new Error(
+        "Remote peer attempted file transfer before safety-code verification.",
+      );
 
     switch (message.type) {
       case "file-offer": {
-        const transferId = typeof message.transferId === "string" ? message.transferId : "";
-        const fileName = typeof message.fileName === "string" ? message.fileName : "";
+        const transferId =
+          typeof message.transferId === "string" ? message.transferId : "";
+        const fileName =
+          typeof message.fileName === "string" ? message.fileName : "";
         const size = message.size;
-        const sha256 = typeof message.sha256 === "string" ? message.sha256.toLowerCase() : "";
-        if (this.incoming || this.incomingOffer || this.outgoing ||
-            !/^[0-9a-f-]{36}$/i.test(transferId) ||
-            !fileName || fileName.length > 255 || fileName === "." || fileName === ".." ||
-            fileName.includes("/") || fileName.includes("\\") ||
-            typeof size !== "number" || !Number.isSafeInteger(size) || size < 0 || size > MAX_FILE_BYTES ||
-            !/^[0-9a-f]{64}$/.test(sha256)) {
+        const sha256 =
+          typeof message.sha256 === "string"
+            ? message.sha256.toLowerCase()
+            : "";
+        if (
+          this.incoming ||
+          this.incomingOffer ||
+          this.outgoing ||
+          !/^[0-9a-f-]{36}$/i.test(transferId) ||
+          !fileName ||
+          fileName.length > 255 ||
+          fileName === "." ||
+          fileName === ".." ||
+          fileName.includes("/") ||
+          fileName.includes("\\") ||
+          typeof size !== "number" ||
+          !Number.isSafeInteger(size) ||
+          size < 0 ||
+          size > MAX_FILE_BYTES ||
+          !/^[0-9a-f]{64}$/.test(sha256)
+        ) {
           this.sendControl({ type: "file-reject", transferId });
           return;
         }
         let resumeOffset = 0;
         try {
-          resumeOffset = await this.files.getResumeOffset({ transferId, fileName, size, sha256 });
+          resumeOffset = await this.files.getResumeOffset({
+            transferId,
+            fileName,
+            size,
+            sha256,
+          });
         } catch (error) {
-          this.callbacks.onError("Could not validate the saved partial transfer: " + errorText(error));
+          this.callbacks.onError(
+            "Could not validate the saved partial transfer: " +
+              errorText(error),
+          );
           this.sendControl({ type: "file-reject", transferId });
           return;
         }
-        if (!Number.isSafeInteger(resumeOffset) || resumeOffset < 0 || resumeOffset > size ||
-            (resumeOffset !== size && resumeOffset % CHUNK_BYTES !== 0)) {
-          this.callbacks.onError("The saved partial transfer has an invalid checkpoint and was not resumed.");
+        if (
+          !Number.isSafeInteger(resumeOffset) ||
+          resumeOffset < 0 ||
+          resumeOffset > size ||
+          (resumeOffset !== size && resumeOffset % CHUNK_BYTES !== 0)
+        ) {
+          this.callbacks.onError(
+            "The saved partial transfer has an invalid checkpoint and was not resumed.",
+          );
           this.sendControl({ type: "file-reject", transferId });
           return;
         }
-        this.incomingOffer = { transferId, fileName, size, sha256, resumeOffset };
+        this.incomingOffer = {
+          transferId,
+          fileName,
+          size,
+          sha256,
+          resumeOffset,
+        };
         this.callbacks.onIncomingFile(this.incomingOffer);
         this.callbacks.onProgress({
           transferId,
@@ -1308,16 +1623,18 @@ export class InternetPeerSession {
           transferredBytes: resumeOffset,
           totalBytes: size,
           status: "OFFERED",
-          detail: resumeOffset > 0
-            ? "A saved partial transfer is available to resume."
-            : "Waiting for you to accept the incoming file."
+          detail:
+            resumeOffset > 0
+              ? "A saved partial transfer is available to resume."
+              : "Waiting for you to accept the incoming file.",
         });
         break;
       }
       case "file-accept": {
         const transfer = this.outgoing;
         if (!transfer || transfer.id !== message.transferId) break;
-        const nextOffset = message.nextOffset === undefined ? 0 : message.nextOffset;
+        const nextOffset =
+          message.nextOffset === undefined ? 0 : message.nextOffset;
         if (
           typeof nextOffset !== "number" ||
           !Number.isSafeInteger(nextOffset) ||
@@ -1328,7 +1645,9 @@ export class InternetPeerSession {
           throw new Error("The recipient requested an invalid resume offset.");
         }
         if (transfer.offset > 0 && nextOffset > transfer.offset) {
-          throw new Error("The recipient requested bytes that have not been sent in this session.");
+          throw new Error(
+            "The recipient requested bytes that have not been sent in this session.",
+          );
         }
         transfer.offset = Math.max(transfer.offset, nextOffset);
         transfer.acked = Math.max(transfer.acked, nextOffset);
@@ -1341,7 +1660,9 @@ export class InternetPeerSession {
           if (!transfer || transfer.id !== message.transferId) break;
           transfer.cancelled = true;
           this.outgoing = null;
-          await this.files.closeSharedFile(transfer.handleId).catch(() => undefined);
+          await this.files
+            .closeSharedFile(transfer.handleId)
+            .catch(() => undefined);
           this.callbacks.onProgress({
             transferId: transfer.id,
             fileName: transfer.name,
@@ -1349,7 +1670,7 @@ export class InternetPeerSession {
             transferredBytes: 0,
             totalBytes: transfer.size,
             status: "FAILED",
-            detail: "The recipient declined the file."
+            detail: "The recipient declined the file.",
           });
         }
         break;
@@ -1357,11 +1678,19 @@ export class InternetPeerSession {
         const transfer = this.incoming;
         const offset = message.offset;
         const length = message.length;
-        if (!transfer || transfer.id !== message.transferId || this.pendingChunk ||
-            typeof offset !== "number" || !Number.isSafeInteger(offset) ||
-            typeof length !== "number" || !Number.isInteger(length) ||
-            length < 1 || length > CHUNK_BYTES || offset !== transfer.offset ||
-            offset + length > transfer.size) {
+        if (
+          !transfer ||
+          transfer.id !== message.transferId ||
+          this.pendingChunk ||
+          typeof offset !== "number" ||
+          !Number.isSafeInteger(offset) ||
+          typeof length !== "number" ||
+          !Number.isInteger(length) ||
+          length < 1 ||
+          length > CHUNK_BYTES ||
+          offset !== transfer.offset ||
+          offset + length > transfer.size
+        ) {
           throw new Error("Remote peer sent an invalid file chunk header.");
         }
         this.pendingChunk = { id: transfer.id, offset, length };
@@ -1370,9 +1699,14 @@ export class InternetPeerSession {
       case "file-ack": {
         const transfer = this.outgoing;
         const nextOffset = message.nextOffset;
-        if (!transfer || transfer.id !== message.transferId ||
-            typeof nextOffset !== "number" || !Number.isSafeInteger(nextOffset) ||
-            nextOffset < transfer.acked || nextOffset > transfer.offset) {
+        if (
+          !transfer ||
+          transfer.id !== message.transferId ||
+          typeof nextOffset !== "number" ||
+          !Number.isSafeInteger(nextOffset) ||
+          nextOffset < transfer.acked ||
+          nextOffset > transfer.offset
+        ) {
           throw new Error("Remote peer sent an invalid file acknowledgement.");
         }
         transfer.acked = nextOffset;
@@ -1383,19 +1717,26 @@ export class InternetPeerSession {
           transferredBytes: nextOffset,
           totalBytes: transfer.size,
           status: "TRANSFERRING",
-          detail: "Sending file to the remote peer."
+          detail: "Sending file to the remote peer.",
         });
         await this.pump();
         break;
       }
       case "file-end": {
         const transfer = this.incoming;
-        if (!transfer || transfer.id !== message.transferId || this.pendingChunk || transfer.offset !== transfer.size) {
-          throw new Error("Remote peer ended transfer before all bytes arrived.");
+        if (
+          !transfer ||
+          transfer.id !== message.transferId ||
+          this.pendingChunk ||
+          transfer.offset !== transfer.size
+        ) {
+          throw new Error(
+            "Remote peer ended transfer before all bytes arrived.",
+          );
         }
         const completed = await this.files.completeReceive({
           handleId: transfer.handleId,
-          sha256: transfer.hash
+          sha256: transfer.hash,
         });
         this.incoming = null;
         this.sendControl({ type: "file-complete", transferId: transfer.id });
@@ -1406,14 +1747,20 @@ export class InternetPeerSession {
           transferredBytes: completed.size,
           totalBytes: completed.size,
           status: "COMPLETED",
-          detail: "File received and SHA-256 verified."
+          detail: "File received and SHA-256 verified.",
         });
         break;
       }
       case "file-complete": {
         const transfer = this.outgoing;
-        if (!transfer || transfer.id !== message.transferId || transfer.acked !== transfer.size) {
-          throw new Error("Remote peer reported completion before all bytes were acknowledged.");
+        if (
+          !transfer ||
+          transfer.id !== message.transferId ||
+          transfer.acked !== transfer.size
+        ) {
+          throw new Error(
+            "Remote peer reported completion before all bytes were acknowledged.",
+          );
         }
         await this.files.closeSharedFile(transfer.handleId);
         this.outgoing = null;
@@ -1424,7 +1771,7 @@ export class InternetPeerSession {
           transferredBytes: transfer.size,
           totalBytes: transfer.size,
           status: "COMPLETED",
-          detail: "Recipient verified the file SHA-256."
+          detail: "Recipient verified the file SHA-256.",
         });
         break;
       }
@@ -1432,7 +1779,9 @@ export class InternetPeerSession {
         const outgoing = this.outgoing;
         if (outgoing && outgoing.id === message.transferId) {
           outgoing.cancelled = true;
-          await this.files.closeSharedFile(outgoing.handleId).catch(() => undefined);
+          await this.files
+            .closeSharedFile(outgoing.handleId)
+            .catch(() => undefined);
           this.outgoing = null;
           this.callbacks.onProgress({
             transferId: outgoing.id,
@@ -1441,12 +1790,14 @@ export class InternetPeerSession {
             transferredBytes: outgoing.acked,
             totalBytes: outgoing.size,
             status: "CANCELLED",
-            detail: "The remote peer cancelled the transfer."
+            detail: "The remote peer cancelled the transfer.",
           });
         }
         const incoming = this.incoming;
         if (incoming && incoming.id === message.transferId) {
-          await this.files.abortReceive(incoming.handleId).catch(() => undefined);
+          await this.files
+            .abortReceive(incoming.handleId)
+            .catch(() => undefined);
           this.incoming = null;
           this.callbacks.onProgress({
             transferId: incoming.id,
@@ -1455,51 +1806,69 @@ export class InternetPeerSession {
             transferredBytes: incoming.offset,
             totalBytes: incoming.size,
             status: "CANCELLED",
-            detail: "The remote peer cancelled the transfer."
+            detail: "The remote peer cancelled the transfer.",
           });
         }
         break;
       }
       default:
-        throw new Error("Remote peer sent an unsupported file-transfer message.");
+        throw new Error(
+          "Remote peer sent an unsupported file-transfer message.",
+        );
     }
   }
 
   private async pump(): Promise<void> {
     const transfer = this.outgoing;
     const channel = this.channel;
-    if (!transfer || !channel || channel.readyState !== "open" || transfer.pumping) return;
+    if (
+      !transfer ||
+      !channel ||
+      channel.readyState !== "open" ||
+      transfer.pumping
+    )
+      return;
     transfer.pumping = true;
     try {
-      while (!transfer.cancelled && transfer.offset < transfer.size &&
-             transfer.offset - transfer.acked < WINDOW_BYTES) {
+      while (
+        !transfer.cancelled &&
+        transfer.offset < transfer.size &&
+        transfer.offset - transfer.acked < WINDOW_BYTES
+      ) {
         const length = Math.min(CHUNK_BYTES, transfer.size - transfer.offset);
         let chunk: Uint8Array;
         try {
           chunk = await this.files.readSharedFileChunk({
             handleId: transfer.handleId,
             offset: transfer.offset,
-            length
+            length,
           });
         } catch (error) {
           if (transfer.cancelled) return;
           throw error;
         }
         if (transfer.cancelled) return;
-        if (chunk.byteLength !== length) throw new Error("Could not read a complete shared-file chunk.");
-        channel.send(JSON.stringify({
-          type: "file-chunk",
-          transferId: transfer.id,
-          offset: transfer.offset,
-          length
-        }));
+        if (chunk.byteLength !== length)
+          throw new Error("Could not read a complete shared-file chunk.");
+        channel.send(
+          JSON.stringify({
+            type: "file-chunk",
+            transferId: transfer.id,
+            offset: transfer.offset,
+            length,
+          }),
+        );
         const payload = new ArrayBuffer(chunk.byteLength);
         new Uint8Array(payload).set(chunk);
         channel.send(payload);
         transfer.offset += length;
       }
-      if (!transfer.cancelled && transfer.offset === transfer.size &&
-          transfer.acked === transfer.size && !transfer.endSent) {
+      if (
+        !transfer.cancelled &&
+        transfer.offset === transfer.size &&
+        transfer.acked === transfer.size &&
+        !transfer.endSent
+      ) {
         transfer.endSent = true;
         this.sendControl({ type: "file-end", transferId: transfer.id });
       }
@@ -1519,11 +1888,17 @@ export class InternetPeerSession {
       await this.request("/v1/rooms/" + this.roomId + "/messages", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ toPeerId: this.remotePeerId, type: "hangup", payload: {} })
+        body: JSON.stringify({
+          toPeerId: this.remotePeerId,
+          type: "hangup",
+          payload: {},
+        }),
       }).catch(() => undefined);
     }
     if (this.roomId) {
-      await this.request("/v1/rooms/" + this.roomId + "/leave", { method: "POST" }).catch(() => undefined);
+      await this.request("/v1/rooms/" + this.roomId + "/leave", {
+        method: "POST",
+      }).catch(() => undefined);
     }
     let interrupted: InternetTransferProgress | null = null;
     if (this.outgoing) {
@@ -1536,9 +1911,11 @@ export class InternetPeerSession {
         transferredBytes: transfer.acked,
         totalBytes: transfer.size,
         status: "INTERRUPTED",
-        detail: "Session closed before the outgoing transfer completed."
+        detail: "Session closed before the outgoing transfer completed.",
       };
-      await this.files.closeSharedFile(transfer.handleId).catch(() => undefined);
+      await this.files
+        .closeSharedFile(transfer.handleId)
+        .catch(() => undefined);
       this.outgoing = null;
     }
     if (this.incoming) {
@@ -1550,7 +1927,8 @@ export class InternetPeerSession {
         transferredBytes: transfer.offset,
         totalBytes: transfer.size,
         status: "INTERRUPTED",
-        detail: "Session closed. The verified partial download was kept for a later resume."
+        detail:
+          "Session closed. The verified partial download was kept for a later resume.",
       };
       await this.files.suspendReceive(transfer.handleId).catch(() => undefined);
       this.incoming = null;
@@ -1564,7 +1942,7 @@ export class InternetPeerSession {
         transferredBytes: offer.resumeOffset,
         totalBytes: offer.size,
         status: "INTERRUPTED",
-        detail: "Session closed before the incoming file was accepted."
+        detail: "Session closed before the incoming file was accepted.",
       };
       this.incomingOffer = null;
     }
