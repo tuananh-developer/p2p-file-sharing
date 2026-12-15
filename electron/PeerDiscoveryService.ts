@@ -90,6 +90,7 @@ export class PeerDiscoveryService {
   private readonly discovered = new Map<string, {
     snapshot: DiscoveredPeerSnapshot;
     lastSeenMs: number;
+    lastPublishedMs: number;
   }>();
 
   constructor(
@@ -112,7 +113,9 @@ export class PeerDiscoveryService {
       port: identity.port,
     };
 
-    const socket = createSocket({ type: "udp4", reuseAddr: true });
+    // One application instance owns the discovery port. Do not share it with
+    // unrelated processes, which could otherwise consume discovery datagrams.
+    const socket = createSocket("udp4");
     this.socket = socket;
     socket.on("message", (message, remote) => this.handleMessage(message, remote));
     socket.on("error", (error) => {
@@ -254,11 +257,22 @@ export class PeerDiscoveryService {
     const existing = this.discovered.get(peerId);
     if (!existing && this.discovered.size >= MAX_DISCOVERED_PEERS) return;
 
+    const deviceName = announcement.deviceName.trim();
+    const changed = !existing ||
+      existing.snapshot.deviceName !== deviceName ||
+      existing.snapshot.host !== remote.address ||
+      existing.snapshot.port !== announcement.port;
+    if (existing) {
+      existing.lastSeenMs = now;
+      if (!changed && now - existing.lastPublishedMs < 1_000) return;
+    }
+
     this.discovered.set(peerId, {
       lastSeenMs: now,
+      lastPublishedMs: now,
       snapshot: {
         peerId,
-        deviceName: announcement.deviceName.trim(),
+        deviceName,
         // Use the actual UDP packet source address, not an address supplied
         // inside an unauthenticated discovery message.
         host: remote.address,
