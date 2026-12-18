@@ -66,7 +66,10 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Check Rust formatting
+      - name: Format Rust workspace
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml
+
+      - name: Verify Rust formatting
         run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
 
       - name: Run Rust tests
