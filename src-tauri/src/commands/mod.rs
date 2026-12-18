@@ -1,5 +1,5 @@
 use serde::Serialize;
-use tauri::{AppHandle, State};
+use tauri::State;
 
 use crate::{AppState, core::discovery::DiscoveredPeerSnapshot};
 
@@ -25,11 +25,11 @@ pub async fn start_lan_discovery(
     peer_id: String,
     device_name: String,
     port: u16,
-    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<DiscoveredPeerSnapshot>, String> {
+    let events = state.discovery_events.clone();
     let mut service = state.discovery.lock().await;
-    service.start(peer_id, device_name, port, app).await?;
+    service.start(peer_id, device_name, port, events).await?;
     Ok(service.list().await)
 }
 
