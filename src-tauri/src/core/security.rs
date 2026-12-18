@@ -13,8 +13,10 @@ use rcgen::{
 };
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, Error as TlsError,
-    HandshakeSignatureValid, ServerConfig, SignatureScheme,
-    client::danger::{ServerCertVerified, ServerCertVerifier},
+    ServerConfig, SignatureScheme,
+    client::danger::{
+        HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+    },
     crypto::CryptoProvider,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
     server::danger::{ClientCertVerified, ClientCertVerifier},
