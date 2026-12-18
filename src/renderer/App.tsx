@@ -187,7 +187,8 @@ function App() {
   const [searchResults, setSearchResults] = useState<RemoteFileSearchResult[]>(
     [],
   );
-  const autoConnectAttempts = useRef<Set<string>>(new Set());
+  const autoConnectAttempts = useRef<Map<string, number>>(new Map());
+  const autoConnectNotices = useRef<Set<string>>(new Set());
   const lastAutoSearchPeerKey = useRef("");
   const searchKeywordRef = useRef("");
   searchKeywordRef.current = keyword;
@@ -571,6 +572,7 @@ function App() {
       });
       setPeer(snapshot);
       autoConnectAttempts.current.clear();
+      autoConnectNotices.current.clear();
       lastAutoSearchPeerKey.current = "";
       setAutoNetworkMode(true);
       setKeyword("");
@@ -631,6 +633,7 @@ function App() {
       setPeer(snapshot);
       setAutoNetworkMode(false);
       autoConnectAttempts.current.clear();
+      autoConnectNotices.current.clear();
       lastAutoSearchPeerKey.current = "";
       setPeers([]);
       setDiscoveredPeers([]);
@@ -715,12 +718,14 @@ function App() {
     const connectedIds = new Set(connectedPeers.map((item) => item.peerId.toLowerCase()));
     for (const candidate of discoveredPeers) {
       const candidateId = candidate.peerId.toLowerCase();
-      if (connectedIds.has(candidateId) || autoConnectAttempts.current.has(candidateId)) {
+      const lastAttemptAt = autoConnectAttempts.current.get(candidateId) ?? 0;
+      if (connectedIds.has(candidateId) || Date.now() - lastAttemptAt < 30_000) {
         continue;
       }
 
-      // Do not retry the same discovery announcement every three seconds.
-      autoConnectAttempts.current.add(candidateId);
+      // Retry after a cooldown so peers can connect automatically once both
+      // sides have approved each other's fingerprints, without spamming TLS.
+      autoConnectAttempts.current.set(candidateId, Date.now());
       void (async () => {
         try {
           const connected = await window.p2p.peer.connect({
@@ -737,6 +742,8 @@ function App() {
 
           const latestPeers = await window.p2p.peer.list();
           setPeers(latestPeers);
+          autoConnectAttempts.current.delete(candidateId);
+          autoConnectNotices.current.delete(candidateId);
           const nextRecent = rememberPeerEndpoint(
             recentEndpoints,
             candidate.host,
@@ -751,12 +758,15 @@ function App() {
         } catch (error) {
           const message = errorMessage(error);
           const trustRequired = /authentication|fingerprint|trusted|trust|certificate/i.test(message);
-          addActivity(
-            trustRequired
-              ? `Found ${candidate.deviceName} on the LAN. Automatic connection is waiting for mutual fingerprint trust on both devices.`
-              : `Could not automatically connect to ${candidate.deviceName}: ${message}`,
-            "WARNING",
-          );
+          if (!autoConnectNotices.current.has(candidateId)) {
+            autoConnectNotices.current.add(candidateId);
+            addActivity(
+              trustRequired
+                ? `Found ${candidate.deviceName} on the LAN. Automatic connection is waiting for mutual fingerprint trust on both devices.`
+                : `Could not automatically connect to ${candidate.deviceName}: ${message}`,
+              "WARNING",
+            );
+          }
         }
       })();
     }
