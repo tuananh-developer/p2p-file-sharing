@@ -158,17 +158,6 @@ sudo firewall-cmd --reload
 
 Thư mục chia sẻ hiện publish các file trực tiếp ở cấp đầu của thư mục đã chọn; không duyệt đệ quy thư mục con. Symbolic link và file không hợp lệ không được publish.
 
-Desktop peer mặc định lắng nghe trên **TCP port `37611`**, bind vào `0.0.0.0` (mọi interface IPv4). Discovery sử dụng **UDP port `37612`** để quảng bá endpoint trong cùng IPv4 broadcast domain. Cần cho phép UDP 37612 và TCP 37611 qua firewall để khám phá và kết nối trên LAN. UDP discovery không vượt VLAN/router, Wi-Fi client isolation hoặc các mạng chỉ cho phép unicast. Có thể giới hạn bind address trong cấu hình nâng cao. Nếu firewall đang chặn kết nối đến, chỉ mở TCP port này trên interface/zone cần thiết.
-
-Ví dụ với Fedora host và VM dùng libvirt default network, khi VM cần truy cập peer trên host:
-
-```bash
-sudo firewall-cmd --permanent --zone=libvirt --add-port=37611/tcp
-sudo firewall-cmd --reload
-```
-
-Thư mục chia sẻ hiện publish các file trực tiếp ở cấp đầu của thư mục đã chọn; không duyệt đệ quy thư mục con. Symbolic link và file không hợp lệ không được publish.
-
 ### Resume và lịch sử truyền file
 
 Với LAN transfer, file đang tải được ghi vào `<filename>.part` và metadata resume vào `<filename>.part.resume` trong thư mục tải đích. Khi app khởi động, các thư mục tải gần đây đã ghi nhớ (tối đa 12) được scan để tìm partial download. Người dùng cũng có thể bấm **Scan for partials** trong Download queue.
