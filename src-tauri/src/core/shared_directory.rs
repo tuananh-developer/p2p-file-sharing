@@ -10,7 +10,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 use sha2::{Digest, Sha256};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -41,28 +41,54 @@ const HASH_BUFFER_BYTES: usize = 1024 * 1024;
 #[derive(Debug, Default)]
 pub struct SharedDirectoryService {
     root: Option<PathBuf>,
+    settings_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SharedDirectoryPreferences {
+    version: u8,
+    path: String,
 }
 
 impl SharedDirectoryService {
+    /// Opens the shared-directory store and restores the last valid directory.
+    /// Invalid, stale, or unreadable settings are treated as an unconfigured
+    /// share; they never prevent the desktop application from starting.
+    pub fn open(settings_file: impl Into<PathBuf>) -> Self {
+        let settings_file = settings_file.into();
+        let mut service = Self {
+            root: None,
+            settings_file: Some(settings_file.clone()),
+        };
+
+        let stored = fs::symlink_metadata(&settings_file)
+            .ok()
+            .filter(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+            .and_then(|_| fs::read(&settings_file).ok())
+            .and_then(|bytes| serde_json::from_slice::<SharedDirectoryPreferences>(&bytes).ok());
+
+        if let Some(preferences) = stored.filter(|value| value.version == 1) {
+            if let Ok(root) = canonical_directory(&preferences.path) {
+                service.root = Some(root);
+            }
+        }
+
+        service
+    }
+
     pub fn set_directory(&mut self, raw_path: String) -> Result<SharedDirectorySnapshot, String> {
         if raw_path.trim().is_empty() {
             return Err("A non-empty shared directory path is required.".to_owned());
         }
 
-        let requested = PathBuf::from(raw_path.trim());
-        let canonical = requested
-            .canonicalize()
-            .map_err(|_| "The selected shared directory cannot be accessed.".to_owned())?;
+        let canonical = canonical_directory(raw_path.trim())?;
 
-        let metadata = fs::metadata(&canonical)
-            .map_err(|_| "The selected shared directory cannot be inspected.".to_owned())?;
-        if !metadata.is_dir() {
-            return Err("The selected path is not a directory.".to_owned());
+        // Persist first so a failed settings write cannot make the UI believe
+        // the selected share is durable when only the in-memory state changed.
+        if let Some(settings_file) = &self.settings_file {
+            persist_directory_setting(settings_file, &canonical)?;
         }
-
-        // Validate read access before replacing the previous valid selection.
-        fs::read_dir(&canonical)
-            .map_err(|_| "The selected shared directory cannot be read.".to_owned())?;
 
         self.root = Some(canonical);
         Ok(self.snapshot())
@@ -257,6 +283,79 @@ impl SharedDirectoryService {
     pub fn canonical_root(&self) -> Option<&Path> {
         self.root.as_deref()
     }
+}
+
+fn canonical_directory(raw_path: &str) -> Result<PathBuf, String> {
+    if raw_path.trim().is_empty() || raw_path.contains('\0') {
+        return Err("A non-empty shared directory path is required.".to_owned());
+    }
+    let requested = PathBuf::from(raw_path.trim());
+    let canonical = requested
+        .canonicalize()
+        .map_err(|_| "The selected shared directory cannot be accessed.".to_owned())?;
+
+    let metadata = fs::metadata(&canonical)
+        .map_err(|_| "The selected shared directory cannot be inspected.".to_owned())?;
+    if !metadata.is_dir() {
+        return Err("The selected path is not a directory.".to_owned());
+    }
+
+    fs::read_dir(&canonical)
+        .map_err(|_| "The selected shared directory cannot be read.".to_owned())?;
+    Ok(canonical)
+}
+
+fn persist_directory_setting(settings_file: &Path, directory: &Path) -> Result<(), String> {
+    use std::io::Write;
+
+    let parent = settings_file.parent().ok_or_else(|| {
+        "The shared-directory settings file has no parent directory.".to_owned()
+    })?;
+    fs::create_dir_all(parent)
+        .map_err(|error| format!("Could not create the application settings directory: {error}"))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+            .map_err(|error| format!("Could not secure the application settings directory: {error}"))?;
+    }
+
+    if let Ok(metadata) = fs::symlink_metadata(settings_file) {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err("The shared-directory settings path is not a regular file.".to_owned());
+        }
+    }
+
+    let preferences = SharedDirectoryPreferences {
+        version: 1,
+        path: directory.to_string_lossy().into_owned(),
+    };
+    let bytes = serde_json::to_vec(&preferences)
+        .map_err(|error| format!("Could not encode shared-directory settings: {error}"))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|error| format!("Could not create temporary settings file: {error}"))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temporary
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("Could not secure temporary settings file: {error}"))?;
+    }
+
+    temporary
+        .write_all(&bytes)
+        .map_err(|error| format!("Could not write shared-directory settings: {error}"))?;
+    temporary
+        .as_file()
+        .sync_all()
+        .map_err(|error| format!("Could not flush shared-directory settings: {error}"))?;
+    temporary
+        .persist(settings_file)
+        .map_err(|error| format!("Could not commit shared-directory settings: {}", error.error))?;
+    Ok(())
 }
 
 fn validate_shared_file_size(size: u64) -> Result<(), String> {
