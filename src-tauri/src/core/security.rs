@@ -876,4 +876,72 @@ mod tests {
         assert!(remote.server_tls_config().is_ok());
     }
 
+    #[tokio::test]
+    async fn tls13_mutual_authentication_succeeds_with_bilateral_fingerprint_pins() {
+        use tokio::io::duplex;
+        use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+        let (_client_directory, mut client_identity) = temp_security_context();
+        let (_server_directory, mut server_identity) = temp_security_context();
+
+        client_identity
+            .trust_fingerprint(server_identity.local_fingerprint())
+            .expect("client trusts server identity");
+        server_identity
+            .trust_fingerprint(client_identity.local_fingerprint())
+            .expect("server trusts client identity");
+
+        let client_config = client_identity.client_tls_config().expect("client TLS config");
+        let server_config = server_identity.server_tls_config().expect("server TLS config");
+        let (client_io, server_io) = duplex(128 * 1024);
+
+        let server_task = tokio::spawn(async move {
+            TlsAcceptor::from(server_config).accept(server_io).await
+        });
+        let server_name = ServerName::try_from("p2p-peer".to_owned()).expect("valid server name");
+        let client_stream = TlsConnector::from(client_config)
+            .connect(server_name, client_io)
+            .await
+            .expect("TLS client handshake");
+
+        let server_stream = server_task
+            .await
+            .expect("server task")
+            .expect("TLS server handshake");
+        assert_eq!(client_stream.get_ref().1.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
+        assert_eq!(server_stream.get_ref().1.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
+    }
+
+    #[tokio::test]
+    async fn tls13_mutual_authentication_fails_without_remote_pin() {
+        use tokio::io::duplex;
+        use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+        let (_client_directory, mut client_identity) = temp_security_context();
+        let (_server_directory, server_identity) = temp_security_context();
+
+        // The client trusts the server, but the server has not trusted the client.
+        client_identity
+            .trust_fingerprint(server_identity.local_fingerprint())
+            .expect("client trusts server identity");
+
+        let client_config = client_identity.client_tls_config().expect("client TLS config");
+        let server_config = server_identity.server_tls_config().expect("server TLS config");
+        let (client_io, server_io) = duplex(128 * 1024);
+
+        let server_task = tokio::spawn(async move {
+            TlsAcceptor::from(server_config).accept(server_io).await
+        });
+        let server_name = ServerName::try_from("p2p-peer".to_owned()).expect("valid server name");
+        let client_result = TlsConnector::from(client_config)
+            .connect(server_name, client_io)
+            .await;
+        let server_result = server_task.await.expect("server task");
+
+        assert!(
+            client_result.is_err() || server_result.is_err(),
+            "mutual TLS must fail if the server does not trust the client's fingerprint"
+        );
+    }
+
 }
