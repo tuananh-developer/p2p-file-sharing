@@ -167,6 +167,51 @@ impl SecurityContext {
         &self.certificate_path
     }
 
+    /// Builds a TLS 1.3-only client config that presents this device's
+    /// certificate and accepts only explicitly trusted pinned peers.
+    pub fn client_tls_config(&self) -> Result<Arc<ClientConfig>, TlsError> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let verifier = Arc::new(PinnedPeerVerifier {
+            trusted_fingerprints: Arc::new(self.trusted_fingerprints.clone()),
+            provider: Arc::clone(&provider),
+        });
+        let builder = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])?;
+
+        let config = builder
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_auth_cert(
+                vec![CertificateDer::from(self.certificate_der.clone())],
+                self.tls_private_key(),
+            )?;
+        Ok(Arc::new(config))
+    }
+
+    /// Builds a TLS 1.3-only server config and requires a certificate from a
+    /// peer whose SHA-256 fingerprint is explicitly trusted on this device.
+    pub fn server_tls_config(&self) -> Result<Arc<ServerConfig>, TlsError> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let verifier = Arc::new(PinnedPeerVerifier {
+            trusted_fingerprints: Arc::new(self.trusted_fingerprints.clone()),
+            provider: Arc::clone(&provider),
+        });
+        let builder = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])?;
+
+        let config = builder
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                vec![CertificateDer::from(self.certificate_der.clone())],
+                self.tls_private_key(),
+            )?;
+        Ok(Arc::new(config))
+    }
+
+    fn tls_private_key(&self) -> PrivateKeyDer<'static> {
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.private_key_der.clone()))
+    }
+
     pub fn trusted_fingerprints(&self) -> Vec<String> {
         self.trusted_fingerprints.iter().cloned().collect()
     }
@@ -205,6 +250,191 @@ impl SecurityContext {
             self.trusted_fingerprints = updated;
         }
         Ok(self.snapshot())
+    }
+}
+
+#[derive(Debug)]
+struct PinnedPeerVerifier {
+    trusted_fingerprints: Arc<BTreeSet<String>>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl PinnedPeerVerifier {
+    fn verify_peer_chain(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+    ) -> Result<(), TlsError> {
+        // Java's PinnedPeerTrustManager requires exactly one certificate and
+        // does not build a public CA chain. Preserve that exact trust model.
+        if !intermediates.is_empty() {
+            return Err(TlsError::InvalidCertificate(CertificateError::BadEncoding));
+        }
+
+        let presented = fingerprint(end_entity.as_ref());
+        if !self.trusted_fingerprints.contains(&presented) {
+            return Err(TlsError::InvalidCertificate(
+                CertificateError::UnknownIssuer,
+            ));
+        }
+
+        validate_peer_certificate(end_entity.as_ref())
+            .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadEncoding))
+    }
+
+    fn verify_tls12(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            certificate,
+            signature,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            certificate,
+            signature,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+impl ServerCertVerifier for PinnedPeerVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        self.verify_peer_chain(end_entity, intermediates)?;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        self.verify_tls12(message, certificate, signature)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        self.verify_tls13(message, certificate, signature)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.supported_schemes()
+    }
+}
+
+impl ClientCertVerifier for PinnedPeerVerifier {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        // An empty hint list tells the remote peer to send its configured
+        // certificate; the pin check is performed after it is received.
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, TlsError> {
+        self.verify_peer_chain(end_entity, intermediates)?;
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        self.verify_tls12(message, certificate, signature)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        self.verify_tls13(message, certificate, signature)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.supported_schemes()
+    }
+}
+
+fn validate_peer_certificate(certificate_der: &[u8]) -> io::Result<()> {
+    let (remaining, certificate) = X509Certificate::from_der(certificate_der).map_err(|error| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            format!("The peer certificate is invalid: {error}"),
+        )
+    })?;
+    if !remaining.is_empty() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "The peer certificate contains trailing data.",
+        ));
+    }
+    if certificate.subject() != certificate.issuer() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "The peer certificate is not self-issued.",
+        ));
+    }
+    if !certificate.validity().is_valid() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "The peer certificate is not currently valid.",
+        ));
+    }
+    if certificate.verify_signature(None).is_err() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "The peer certificate has an invalid self-signature.",
+        ));
+    }
+    match certificate.public_key().parsed().map_err(|error| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            format!("The peer public key is invalid: {error}"),
+        )
+    })? {
+        x509_parser::public_key::PublicKey::RSA(rsa) if rsa.key_size() == 3072 => Ok(()),
+        _ => Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "The peer certificate must contain an RSA-3072 public key.",
+        )),
     }
 }
 
