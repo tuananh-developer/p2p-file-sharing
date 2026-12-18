@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     fs,
     io::Write,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     sync::Arc,
     time::Duration,
@@ -10,6 +10,7 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use chrono::{SecondsFormat, Utc};
+use if_addrs::{IfAddr, get_if_addrs};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -301,7 +302,7 @@ impl PeerService {
             status: "RUNNING".to_owned(),
             bind_address: bind_address.clone(),
             port: actual_port,
-            addresses: vec![bind_address],
+            addresses: local_peer_addresses(ip),
         };
         self.shutdown = Some(shutdown);
         self.accept_task = Some(task);
@@ -824,6 +825,33 @@ impl PeerService {
     }
 }
 
+fn local_peer_addresses(bind_ip: IpAddr) -> Vec<String> {
+    if !bind_ip.is_unspecified() {
+        return vec![bind_ip.to_string()];
+    }
+
+    let mut addresses = get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|interface| !interface.is_loopback())
+        .filter_map(|interface| match (bind_ip, interface.addr) {
+            (IpAddr::V4(_), IfAddr::V4(address)) => Some(address.ip.to_string()),
+            (IpAddr::V6(_), IfAddr::V6(address)) => Some(address.ip.to_string()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    addresses.sort();
+    addresses.dedup();
+
+    if addresses.is_empty() {
+        addresses.push(match bind_ip {
+            IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.to_string(),
+            IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.to_string(),
+        });
+    }
+    addresses
+}
+
 #[derive(Clone)]
 struct IncomingPeerContext {
     acceptor: TlsAcceptor,
@@ -1323,6 +1351,25 @@ mod tests {
 
     fn shared_service(_directory: &std::path::Path) -> Arc<RwLock<SharedDirectoryService>> {
         Arc::new(RwLock::new(SharedDirectoryService::default()))
+    }
+
+    #[test]
+    fn local_address_listing_respects_specific_bind_and_filters_unspecified_interfaces() {
+        assert_eq!(
+            local_peer_addresses(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            vec!["127.0.0.1".to_owned()]
+        );
+        assert_eq!(
+            local_peer_addresses(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            vec!["::1".to_owned()]
+        );
+
+        let ipv4 = local_peer_addresses(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let mut sorted = ipv4.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(ipv4, sorted);
+        assert!(!ipv4.iter().any(|address| address == "127.0.0.1"));
     }
 
     #[tokio::test]
