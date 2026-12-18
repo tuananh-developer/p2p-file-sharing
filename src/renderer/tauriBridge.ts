@@ -55,6 +55,18 @@ function ensureNativeEvents(): void {
         "peerDiscoveryError",
         ({ payload }) => publish("peerDiscoveryError", { message: payload.message }),
       ),
+      window.__TAURI__.event.listen<Record<string, unknown>>(
+        "transferProgress",
+        ({ payload }) => publish("transferProgress", payload),
+      ),
+      window.__TAURI__.event.listen<Record<string, unknown>>(
+        "transferStatusChanged",
+        ({ payload }) => {
+          const snapshot = payload as unknown as TransferSnapshot;
+          transfers.set(snapshot.taskId, snapshot);
+          publish("transferStatusChanged", payload);
+        },
+      ),
     ]);
 
     // The root React application lives for the lifetime of this WebView.
@@ -146,7 +158,7 @@ async function startDownload(
       try {
         const downloaded = await window.__TAURI__.core.invoke<DownloadedFileSnapshot>(
           "download_peer_file",
-          { peerId, fileName, destinationDirectory },
+          { taskId, peerId, fileName, destinationDirectory },
         );
         updateTransfer({
           ...initial,
