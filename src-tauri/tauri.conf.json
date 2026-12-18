@@ -20,7 +20,8 @@
         "minHeight": 720,
         "resizable": true
       }
-    ]
+    ],
+    "withGlobalTauri": true
   },
   "bundle": {
     "active": false,
