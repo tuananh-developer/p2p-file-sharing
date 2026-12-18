@@ -8,7 +8,7 @@ use std::{
 use std::sync::Arc;
 
 use rcgen::{
-    CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    CertificateParams, DistinguishedName as RcgenDistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
     KeyUsagePurpose, PKCS_RSA_SHA256, PublicKeyData, RsaKeySize,
 };
 use rustls::{
@@ -449,7 +449,7 @@ fn generate_certificate(key_pair: &KeyPair) -> io::Result<Vec<u8>> {
     let mut params = CertificateParams::default();
     params.not_before = now - Duration::minutes(5);
     params.not_after = now + Duration::days(3650);
-    params.distinguished_name = DistinguishedName::new();
+    params.distinguished_name = RcgenDistinguishedName::new();
     params
         .distinguished_name
         .push(DnType::CommonName, "P2P File Sharing Peer");
