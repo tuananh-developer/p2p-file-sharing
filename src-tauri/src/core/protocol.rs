@@ -139,11 +139,7 @@ pub fn success_response(request_id: Uuid, data: Value) -> Result<Value, Protocol
     }))
 }
 
-pub fn error_response(
-    request_id: Uuid,
-    code: &str,
-    message: &str,
-) -> Result<Value, ProtocolError> {
+pub fn error_response(request_id: Uuid, code: &str, message: &str) -> Result<Value, ProtocolError> {
     if code.trim().is_empty()
         || code.chars().count() > 64
         || message.trim().is_empty()
@@ -176,8 +172,8 @@ pub fn parse_handshake(frame: &Value) -> Result<HandshakeInfo, ProtocolError> {
     }
     check_version(frame)?;
 
-    let peer_id = Uuid::parse_str(text_field(frame, "peerId")?)
-        .map_err(|_| ProtocolError::InvalidPeerId)?;
+    let peer_id =
+        Uuid::parse_str(text_field(frame, "peerId")?).map_err(|_| ProtocolError::InvalidPeerId)?;
     let listening_port = port_field(frame)?;
     let device_name = optional_device_name(frame, peer_id)?;
 
@@ -201,8 +197,8 @@ pub fn parse_handshake_accepted(frame: &Value) -> Result<HandshakeInfo, Protocol
     }
     check_version(frame)?;
 
-    let peer_id = Uuid::parse_str(text_field(frame, "peerId")?)
-        .map_err(|_| ProtocolError::InvalidPeerId)?;
+    let peer_id =
+        Uuid::parse_str(text_field(frame, "peerId")?).map_err(|_| ProtocolError::InvalidPeerId)?;
     let listening_port = port_field(frame)?;
     let device_name = optional_device_name(frame, peer_id)?;
 
@@ -256,10 +252,7 @@ fn optional_device_name(frame: &Value, peer_id: Uuid) -> Result<String, Protocol
 
 fn require_device_name(value: &str) -> Result<String, ProtocolError> {
     let name = value.trim();
-    if name.is_empty()
-        || name.encode_utf16().count() > 64
-        || name.chars().any(char::is_control)
-    {
+    if name.is_empty() || name.encode_utf16().count() > 64 || name.chars().any(char::is_control) {
         return Err(ProtocolError::InvalidDeviceName);
     }
     Ok(name.to_owned())
@@ -294,8 +287,12 @@ where
             if bytes.last() == Some(&b'\r') {
                 bytes.pop();
             }
-            let frame: Value = serde_json::from_slice(&bytes)
-                .map_err(|error| io::Error::new(ErrorKind::InvalidData, format!("Invalid JSON frame: {error}")))?;
+            let frame: Value = serde_json::from_slice(&bytes).map_err(|error| {
+                io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("Invalid JSON frame: {error}"),
+                )
+            })?;
             if !frame.is_object() {
                 return Err(io::Error::new(
                     ErrorKind::InvalidData,
@@ -326,8 +323,8 @@ where
             "A protocol frame must be a JSON object.",
         ));
     }
-    let bytes = serde_json::to_vec(frame)
-        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+    let bytes =
+        serde_json::to_vec(frame).map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
     if bytes.len() > MAX_FRAME_BYTES {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
@@ -420,12 +417,17 @@ mod tests {
     fn accepts_and_rejects_handshake_responses() {
         let peer_id = Uuid::new_v4();
         let accepted = handshake_accepted(peer_id, 37_611, "Ubuntu VM").unwrap();
-        assert_eq!(parse_handshake_accepted(&accepted).unwrap().peer_id, peer_id);
+        assert_eq!(
+            parse_handshake_accepted(&accepted).unwrap().peer_id,
+            peer_id
+        );
 
         let rejected = handshake_rejected("fingerprint not trusted");
         assert_eq!(
             parse_handshake_accepted(&rejected),
-            Err(ProtocolError::Rejected("fingerprint not trusted".to_owned()))
+            Err(ProtocolError::Rejected(
+                "fingerprint not trusted".to_owned()
+            ))
         );
     }
 
