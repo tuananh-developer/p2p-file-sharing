@@ -1,7 +1,7 @@
 use std::{
     fs,
     io::Write,
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 use serde::{Deserialize, Serialize};
@@ -102,9 +102,6 @@ impl PreferencesStore {
         Ok(name)
     }
 
-    pub fn path(&self) -> &Path {
-        &self.file_path
-    }
 }
 
 pub fn normalize_device_name(value: &str) -> Result<String, String> {
