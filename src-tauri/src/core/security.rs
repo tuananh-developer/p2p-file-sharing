@@ -845,19 +845,20 @@ mod tests {
             provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
         };
 
-        let trusted_certificate =
-            CertificateDer::from(trusted_peer.certificate_der().to_vec());
-        let untrusted_certificate =
-            CertificateDer::from(untrusted_peer.certificate_der().to_vec());
+        let trusted_certificate = CertificateDer::from(trusted_peer.certificate_der().to_vec());
+        let untrusted_certificate = CertificateDer::from(untrusted_peer.certificate_der().to_vec());
 
         assert!(verifier.verify_peer_chain(&trusted_certificate, &[]).is_ok());
         assert!(verifier.verify_peer_chain(&untrusted_certificate, &[]).is_err());
-        assert!(verifier.verify_peer_chain(&trusted_certificate, &[trusted_certificate.clone()]).is_err());
+        assert!(
+            verifier
+                .verify_peer_chain(&trusted_certificate, &[trusted_certificate.clone()])
+                .is_err()
+        );
 
         // The local identity is never implicitly added to its own peer pin set.
         assert!(!local.is_trusted_fingerprint(local.local_fingerprint()));
     }
-
     #[test]
     fn builds_tls13_client_and_server_configs_after_bilateral_trust() {
         let (_local_directory, mut local) = temp_security_context();
