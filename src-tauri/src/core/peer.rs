@@ -1009,6 +1009,7 @@ async fn stream_shared_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::security::SecurityContext;
     use std::fs;
     use tempfile::tempdir;
 
