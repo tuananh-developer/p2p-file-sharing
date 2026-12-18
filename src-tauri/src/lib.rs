@@ -20,9 +20,7 @@ impl Default for AppState {
         let (discovery_events, _) = broadcast::channel(128);
         Self {
             discovery: Mutex::new(core::discovery::PeerDiscoveryService::default()),
-            shared_directory: RwLock::new(
-                core::shared_directory::SharedDirectoryService::default(),
-            ),
+            shared_directory: RwLock::new(core::shared_directory::SharedDirectoryService::default()),
             security: StdMutex::new(None),
             discovery_events,
         }
