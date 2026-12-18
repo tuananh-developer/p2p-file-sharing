@@ -1,7 +1,14 @@
 use std::{
-    fs,
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+use sha2::{Digest, Sha256};
 
 use serde::Serialize;
 
@@ -18,6 +25,18 @@ pub struct SharedFileSnapshot {
     pub file_name: String,
     pub size: u64,
 }
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedFileMetadata {
+    pub file_name: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+const MAX_SHARED_FILE_BYTES: u64 = 50 * 1024 * 1024 * 1024;
+const MAX_FILE_CHUNK_BYTES: usize = 24 * 1024;
+const HASH_BUFFER_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Default)]
 pub struct SharedDirectoryService {
@@ -105,9 +124,153 @@ impl SharedDirectoryService {
         Ok(files)
     }
 
+    pub fn file_metadata(&self, file_name: &str) -> Result<SharedFileMetadata, String> {
+        let mut file = self.open_regular_file(file_name)?;
+        let before = file
+            .metadata()
+            .map_err(|_| "The selected shared file cannot be inspected.".to_owned())?;
+        validate_shared_file_size(before.len())?;
+
+        let mut hash = Sha256::new();
+        let mut buffer = vec![0_u8; HASH_BUFFER_BYTES];
+        loop {
+            let read = file
+                .read(&mut buffer)
+                .map_err(|_| "The shared file became unreadable while hashing.".to_owned())?;
+            if read == 0 {
+                break;
+            }
+            hash.update(&buffer[..read]);
+        }
+
+        let after = file
+            .metadata()
+            .map_err(|_| "The selected shared file cannot be inspected.".to_owned())?;
+        ensure_file_unchanged(&before, &after)?;
+
+        Ok(SharedFileMetadata {
+            file_name: file_name.to_owned(),
+            size: after.len(),
+            sha256: format!("{:x}", hash.finalize()),
+        })
+    }
+
+    pub fn read_file_range(
+        &self,
+        file_name: &str,
+        offset: u64,
+        length: usize,
+    ) -> Result<Vec<u8>, String> {
+        if length == 0 || length > MAX_FILE_CHUNK_BYTES {
+            return Err(format!(
+                "File range length must be between 1 and {MAX_FILE_CHUNK_BYTES} bytes."
+            ));
+        }
+
+        let mut file = self.open_regular_file(file_name)?;
+        let before = file
+            .metadata()
+            .map_err(|_| "The selected shared file cannot be inspected.".to_owned())?;
+        validate_shared_file_size(before.len())?;
+
+        let end = offset
+            .checked_add(length as u64)
+            .ok_or_else(|| "File range offset overflowed.".to_owned())?;
+        if end > before.len() {
+            return Err("The requested file range extends beyond the shared file.".to_owned());
+        }
+
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|_| "Could not seek to the requested file range.".to_owned())?;
+        let mut bytes = vec![0_u8; length];
+        file.read_exact(&mut bytes)
+            .map_err(|_| "The shared file changed or became unreadable during transfer.".to_owned())?;
+
+        let after = file
+            .metadata()
+            .map_err(|_| "The selected shared file cannot be inspected.".to_owned())?;
+        ensure_file_unchanged(&before, &after)?;
+        Ok(bytes)
+    }
+
+    fn open_regular_file(&self, file_name: &str) -> Result<File, String> {
+        if !is_safe_file_name(file_name) {
+            return Err("The requested file name is invalid.".to_owned());
+        }
+        let root = self
+            .root
+            .as_ref()
+            .ok_or_else(|| "No shared directory has been configured.".to_owned())?;
+        let path = root.join(file_name);
+        let entry_metadata = fs::symlink_metadata(&path)
+            .map_err(|_| "The requested file is not available in the shared directory.".to_owned())?;
+        if !entry_metadata.file_type().is_file() {
+            return Err("Only regular files directly inside the shared directory can be shared.".to_owned());
+        }
+
+        let canonical = path
+            .canonicalize()
+            .map_err(|_| "The requested shared file cannot be resolved.".to_owned())?;
+        if canonical.parent() != Some(root.as_path())
+            || canonical.file_name().and_then(|name| name.to_str()) != Some(file_name)
+        {
+            return Err("The requested file resolves outside the shared directory.".to_owned());
+        }
+
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NOFOLLOW);
+
+        let file = options
+            .open(&canonical)
+            .map_err(|_| "The requested shared file cannot be opened safely.".to_owned())?;
+        let opened_metadata = file
+            .metadata()
+            .map_err(|_| "The requested shared file cannot be inspected.".to_owned())?;
+        if !opened_metadata.is_file() {
+            return Err("The requested shared path is not a regular file.".to_owned());
+        }
+
+        #[cfg(unix)]
+        if entry_metadata.dev() != opened_metadata.dev()
+            || entry_metadata.ino() != opened_metadata.ino()
+        {
+            return Err("The shared file changed while it was being opened.".to_owned());
+        }
+
+        validate_shared_file_size(opened_metadata.len())?;
+        Ok(file)
+    }
+
     pub fn canonical_root(&self) -> Option<&Path> {
         self.root.as_deref()
     }
+}
+
+fn validate_shared_file_size(size: u64) -> Result<(), String> {
+    if size > MAX_SHARED_FILE_BYTES {
+        return Err("The shared file exceeds the 50 GiB transfer limit.".to_owned());
+    }
+    Ok(())
+}
+
+fn ensure_file_unchanged(
+    before: &std::fs::Metadata,
+    after: &std::fs::Metadata,
+) -> Result<(), String> {
+    let before_modified = before.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    let after_modified = after.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    if before.len() != after.len() || before_modified != after_modified {
+        return Err("The shared file changed while it was being read.".to_owned());
+    }
+
+    #[cfg(unix)]
+    if before.dev() != after.dev() || before.ino() != after.ino() {
+        return Err("The shared file identity changed while it was being read.".to_owned());
+    }
+
+    Ok(())
 }
 
 pub fn is_safe_file_name(file_name: &str) -> bool {
