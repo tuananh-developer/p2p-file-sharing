@@ -1004,3 +1004,142 @@ async fn stream_shared_file(
     }
 }
 
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    fn shared_service(directory: &std::path::Path) -> Arc<RwLock<SharedDirectoryService>> {
+        Arc::new(RwLock::new(SharedDirectoryService::default()))
+    }
+
+    #[tokio::test]
+    async fn two_rust_peers_connect_with_mtls_and_search_each_others_files() {
+        let directory_a = tempdir().expect("peer A temp directory");
+        let directory_b = tempdir().expect("peer B temp directory");
+        let shared_a = directory_a.path().join("shared");
+        let shared_b = directory_b.path().join("shared");
+        fs::create_dir(&shared_a).expect("create peer A share");
+        fs::create_dir(&shared_b).expect("create peer B share");
+        fs::write(shared_a.join("a-report.txt"), b"from peer A").expect("write A file");
+        fs::write(shared_b.join("b-image.png"), b"from peer B").expect("write B file");
+
+        let service_a = shared_service(&shared_a);
+        service_a
+            .write()
+            .await
+            .set_directory(shared_a.to_string_lossy().into_owned())
+            .expect("select peer A share");
+        let service_b = shared_service(&shared_b);
+        service_b
+            .write()
+            .await
+            .set_directory(shared_b.to_string_lossy().into_owned())
+            .expect("select peer B share");
+
+        let mut security_a =
+            SecurityContext::open(directory_a.path().join("security")).expect("create A identity");
+        let mut security_b =
+            SecurityContext::open(directory_b.path().join("security")).expect("create B identity");
+        security_a
+            .trust_fingerprint(security_b.local_fingerprint())
+            .expect("A trusts B");
+        security_b
+            .trust_fingerprint(security_a.local_fingerprint())
+            .expect("B trusts A");
+
+        let server_a = security_a.server_tls_config().expect("A TLS server config");
+        let server_b = security_b.server_tls_config().expect("B TLS server config");
+        let client_a = security_a.client_tls_config().expect("A TLS client config");
+        let client_b = security_b.client_tls_config().expect("B TLS client config");
+
+        let mut peer_a = PeerService::new(service_a);
+        let mut peer_b = PeerService::new(service_b);
+        let snapshot_a = peer_a
+            .start(Some("127.0.0.1".to_owned()), 0, "Rust peer A".to_owned(), server_a)
+            .await
+            .expect("start peer A");
+        let snapshot_b = peer_b
+            .start(Some("127.0.0.1".to_owned()), 0, "Rust peer B".to_owned(), server_b)
+            .await
+            .expect("start peer B");
+
+        peer_a
+            .connect(
+                "127.0.0.1".to_owned(),
+                snapshot_b.port,
+                Some(snapshot_b.peer_id.clone()),
+                client_a,
+            )
+            .await
+            .expect("A connects to B with mutual TLS");
+        let files_on_b = peer_a
+            .list_remote_files(&snapshot_b.peer_id)
+            .await
+            .expect("A lists B's shared files");
+        assert_eq!(files_on_b.len(), 1);
+        assert_eq!(files_on_b[0].file_name, "b-image.png");
+        assert_eq!(files_on_b[0].size, 11);
+
+        // The accepted TCP session is bidirectional; B can issue requests on
+        // the incoming connection without opening a second TCP connection.
+        let files_on_a = peer_b
+            .list_remote_files(&snapshot_a.peer_id)
+            .await
+            .expect("B lists A's shared files");
+        assert_eq!(files_on_a.len(), 1);
+        assert_eq!(files_on_a[0].file_name, "a-report.txt");
+        assert_eq!(files_on_a[0].size, 11);
+
+        peer_a.stop().await.expect("stop peer A");
+        peer_b.stop().await.expect("stop peer B");
+    }
+
+    #[tokio::test]
+    async fn a_peer_with_an_untrusted_fingerprint_cannot_connect() {
+        let directory_a = tempdir().expect("peer A temp directory");
+        let directory_b = tempdir().expect("peer B temp directory");
+
+        let mut security_a =
+            SecurityContext::open(directory_a.path().join("security")).expect("create A identity");
+        let security_b =
+            SecurityContext::open(directory_b.path().join("security")).expect("create B identity");
+
+        // A trusts B, while B intentionally does not trust A.
+        security_a
+            .trust_fingerprint(security_b.local_fingerprint())
+            .expect("A trusts B");
+        let server_b = security_b.server_tls_config().expect("B TLS server config");
+        let client_a = security_a.client_tls_config().expect("A TLS client config");
+
+        let share_a = Arc::new(RwLock::new(SharedDirectoryService::default()));
+        let share_b = Arc::new(RwLock::new(SharedDirectoryService::default()));
+        let mut peer_a = PeerService::new(share_a);
+        let mut peer_b = PeerService::new(share_b);
+        peer_a
+            .start(Some("127.0.0.1".to_owned()), 0, "Untrusted A".to_owned(),
+                security_a.server_tls_config().expect("A TLS server config"))
+            .await
+            .expect("start A");
+        let snapshot_b = peer_b
+            .start(Some("127.0.0.1".to_owned()), 0, "Untrusted B".to_owned(), server_b)
+            .await
+            .expect("start B");
+
+        let result = peer_a
+            .connect(
+                "127.0.0.1".to_owned(),
+                snapshot_b.port,
+                Some(snapshot_b.peer_id.clone()),
+                client_a,
+            )
+            .await;
+        assert!(result.is_err(), "B must reject A until its fingerprint is trusted");
+
+        peer_a.stop().await.expect("stop A");
+        peer_b.stop().await.expect("stop B");
+    }
+}
