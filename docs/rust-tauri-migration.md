@@ -66,7 +66,10 @@ security properties:
 - Rust PeerDiscoveryService with directed IPv4 broadcast, bounded/validated
   announcements, self-peer rejection, source-IP selection, peer expiry and
   Tauri events.
-- Unit tests for announcement identity, payload validation and port validation.
+- Rust shared-directory catalog with canonical paths, top-level regular-file
+  listing, symlink exclusion, safe-name validation and preservation of the last
+  valid directory after a failed selection.
+- Unit tests for discovery announcement validation and shared-directory safety.
 
 This is migration scaffolding, not feature parity yet. The existing Electron +
 Java implementation remains intact in this branch as the reference until each
