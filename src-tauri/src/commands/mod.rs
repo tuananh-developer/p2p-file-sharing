@@ -172,6 +172,7 @@ pub async fn list_remote_files(
 
 #[tauri::command]
 pub async fn download_peer_file(
+    task_id: String,
     peer_id: String,
     file_name: String,
     destination_directory: String,
@@ -181,7 +182,13 @@ pub async fn download_peer_file(
         .peer
         .read()
         .await
-        .download_file(&peer_id, &file_name, &destination_directory)
+        .download_file_with_progress(
+            task_id,
+            &peer_id,
+            &file_name,
+            &destination_directory,
+            Some(state.transfer_events.clone()),
+        )
         .await
 }
 
