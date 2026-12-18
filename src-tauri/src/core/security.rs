@@ -394,7 +394,9 @@ impl ClientCertVerifier for PinnedPeerVerifier {
     }
 }
 
-fn validate_peer_certificate(certificate_der: &[u8]) -> io::Result<()> {
+fn parse_and_validate_peer_certificate(
+    certificate_der: &[u8],
+) -> io::Result<X509Certificate<'_>> {
     let (remaining, certificate) = X509Certificate::from_der(certificate_der).map_err(|error| {
         io::Error::new(
             ErrorKind::InvalidData,
@@ -425,18 +427,71 @@ fn validate_peer_certificate(certificate_der: &[u8]) -> io::Result<()> {
             "The peer certificate has an invalid self-signature.",
         ));
     }
+
+    let basic_constraints = certificate.tbs_certificate.basic_constraints().map_err(|error| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            format!("The peer certificate basic constraints are invalid: {error}"),
+        )
+    })?;
+    if basic_constraints.is_some_and(|extension| extension.value.ca) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "A peer identity certificate must not be a certificate authority.",
+        ));
+    }
+
+    let key_usage = certificate.tbs_certificate.key_usage().map_err(|error| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            format!("The peer certificate key usage is invalid: {error}"),
+        )
+    })?;
+    if !key_usage.is_some_and(|extension| extension.value.digital_signature()) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "The peer identity certificate must allow digital signatures.",
+        ));
+    }
+
+    let extended_key_usage = certificate
+        .tbs_certificate
+        .extended_key_usage()
+        .map_err(|error| {
+            io::Error::new(
+                ErrorKind::InvalidData,
+                format!("The peer certificate extended key usage is invalid: {error}"),
+            )
+        })?;
+    if !extended_key_usage.is_some_and(|extension| {
+        extension.value.client_auth && extension.value.server_auth
+    }) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "The peer identity certificate must support both TLS client and server authentication.",
+        ));
+    }
+
     match certificate.public_key().parsed().map_err(|error| {
         io::Error::new(
             ErrorKind::InvalidData,
             format!("The peer public key is invalid: {error}"),
         )
     })? {
-        x509_parser::public_key::PublicKey::RSA(rsa) if rsa.key_size() == 3072 => Ok(()),
-        _ => Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "The peer certificate must contain an RSA-3072 public key.",
-        )),
+        x509_parser::public_key::PublicKey::RSA(rsa) if rsa.key_size() == 3072 => {}
+        _ => {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "The peer certificate must contain an RSA-3072 public key.",
+            ));
+        }
     }
+
+    Ok(certificate)
+}
+
+fn validate_peer_certificate(certificate_der: &[u8]) -> io::Result<()> {
+    parse_and_validate_peer_certificate(certificate_der).map(|_| ())
 }
 
 impl Drop for SecurityContext {
@@ -470,60 +525,7 @@ fn generate_certificate(key_pair: &KeyPair) -> io::Result<Vec<u8>> {
 fn validate_identity(private_key_der: &[u8], certificate_der: &[u8]) -> io::Result<()> {
     let key_pair = KeyPair::try_from(private_key_der)
         .map_err(|error| io_error("The saved peer private key is invalid", error))?;
-
-    let (remaining, certificate) = X509Certificate::from_der(certificate_der).map_err(|error| {
-        io::Error::new(
-            ErrorKind::InvalidData,
-            format!("The saved peer certificate is invalid: {error}"),
-        )
-    })?;
-    if !remaining.is_empty() {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "The saved peer certificate contains trailing data.",
-        ));
-    }
-
-    if certificate.subject() != certificate.issuer() {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "The saved peer certificate is not self-issued.",
-        ));
-    }
-    if !certificate.validity().is_valid() {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "The saved peer certificate is not currently valid.",
-        ));
-    }
-    if certificate.verify_signature(None).is_err() {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "The saved peer certificate has an invalid self-signature.",
-        ));
-    }
-
-    let public_key = certificate.public_key().parsed().map_err(|error| {
-        io::Error::new(
-            ErrorKind::InvalidData,
-            format!("The saved peer public key is invalid: {error}"),
-        )
-    })?;
-    match public_key {
-        x509_parser::public_key::PublicKey::RSA(rsa) if rsa.key_size() == 3072 => {}
-        x509_parser::public_key::PublicKey::RSA(_) => {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                "The saved peer identity must use an RSA-3072 public key.",
-            ));
-        }
-        _ => {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                "The saved peer identity must use an RSA public key.",
-            ));
-        }
-    }
+    let certificate = parse_and_validate_peer_certificate(certificate_der)?;
 
     let private_public_key = key_pair.subject_public_key_info();
     if private_public_key.as_slice() != certificate.tbs_certificate.subject_pki.raw {
