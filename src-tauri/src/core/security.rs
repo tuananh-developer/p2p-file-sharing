@@ -221,8 +221,12 @@ impl SecurityContext {
     }
 
     pub fn is_trusted_fingerprint(&self, value: &str) -> bool {
-        normalize_fingerprint(value)
-            .map(|fingerprint| self.trusted_fingerprints.contains(&fingerprint))
+        let Ok(fingerprint) = normalize_fingerprint(value) else {
+            return false;
+        };
+        self.trusted_fingerprints
+            .read()
+            .map(|trusted| trusted.contains(&fingerprint))
             .unwrap_or(false)
     }
 
@@ -245,6 +249,7 @@ impl SecurityContext {
             persist_trusted_fingerprints(&self.trusted_peers_path, &updated)?;
             *current = updated;
         }
+        drop(current);
         Ok(self.snapshot())
     }
 
@@ -261,6 +266,7 @@ impl SecurityContext {
             persist_trusted_fingerprints(&self.trusted_peers_path, &updated)?;
             *current = updated;
         }
+        drop(current);
         Ok(self.snapshot())
     }
 }
