@@ -183,8 +183,9 @@ impl SharedDirectoryService {
         file.seek(SeekFrom::Start(offset))
             .map_err(|_| "Could not seek to the requested file range.".to_owned())?;
         let mut bytes = vec![0_u8; length];
-        file.read_exact(&mut bytes)
-            .map_err(|_| "The shared file changed or became unreadable during transfer.".to_owned())?;
+        file.read_exact(&mut bytes).map_err(|_| {
+            "The shared file changed or became unreadable during transfer.".to_owned()
+        })?;
 
         let after = file
             .metadata()
@@ -202,8 +203,9 @@ impl SharedDirectoryService {
             .as_ref()
             .ok_or_else(|| "No shared directory has been configured.".to_owned())?;
         let path = root.join(file_name);
-        let entry_metadata = fs::symlink_metadata(&path)
-            .map_err(|_| "The requested file is not available in the shared directory.".to_owned())?;
+        let entry_metadata = fs::symlink_metadata(&path).map_err(|_| {
+            "The requested file is not available in the shared directory.".to_owned()
+        })?;
         if !entry_metadata.file_type().is_file() {
             return Err("Only regular files directly inside the shared directory can be shared.".to_owned());
         }
@@ -378,7 +380,10 @@ mod tests {
             .expect("read file metadata");
         assert_eq!(metadata.file_name, "hello.txt");
         assert_eq!(metadata.size, 11);
-        assert_eq!(metadata.sha256, "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9");
+        assert_eq!(
+            metadata.sha256,
+            "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+        );
 
         assert_eq!(service.read_file_range("hello.txt", 6, 5).unwrap(), b"world");
         assert!(service.read_file_range("hello.txt", 10, 2).is_err());
@@ -395,8 +400,7 @@ mod tests {
         fs::write(&outside, b"outside").expect("write outside file");
 
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, root.join("linked.txt"))
-            .expect("create symlink");
+        std::os::unix::fs::symlink(&outside, root.join("linked.txt")).expect("create symlink");
 
         let mut service = SharedDirectoryService::default();
         service
@@ -406,5 +410,4 @@ mod tests {
         #[cfg(unix)]
         assert!(service.read_file_range("linked.txt", 0, 1).is_err());
     }
-
 }
