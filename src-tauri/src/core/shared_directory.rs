@@ -472,6 +472,43 @@ mod tests {
         assert!(!is_safe_file_name(""));
     }
     #[test]
+    fn persists_and_restores_the_last_valid_shared_directory() {
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let shared = temporary.path().join("shared");
+        fs::create_dir(&shared).expect("create shared directory");
+        let settings = temporary.path().join("settings").join("shared-directory.json");
+
+        let mut service = SharedDirectoryService::open(&settings);
+        assert!(!service.snapshot().configured);
+        let selected = service
+            .set_directory(shared.to_string_lossy().into_owned())
+            .expect("persist selected directory");
+        assert!(selected.configured);
+        assert!(settings.is_file());
+
+        let restored = SharedDirectoryService::open(&settings);
+        assert_eq!(
+            restored.snapshot().path,
+            Some(shared.canonicalize().unwrap().to_string_lossy().into_owned())
+        );
+    }
+
+    #[test]
+    fn ignores_stale_or_invalid_persisted_shared_directory_settings() {
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let settings = temporary.path().join("shared-directory.json");
+        fs::write(
+            &settings,
+            br#"{"version":1,"path":"/path/that/does/not/exist"}"#,
+        )
+        .expect("write stale settings");
+
+        let restored = SharedDirectoryService::open(&settings);
+        assert!(!restored.snapshot().configured);
+        assert!(restored.list_files().is_err());
+    }
+
+    #[test]
     fn computes_file_metadata_and_reads_only_bounded_ranges() {
         let temporary = tempfile::tempdir().expect("temporary directory");
         let root = temporary.path().join("shared");
