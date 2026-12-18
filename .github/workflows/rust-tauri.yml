@@ -19,6 +19,10 @@ on:
       - "pnpm-lock.yaml"
       - ".github/workflows/rust-tauri.yml"
 
+concurrency:
+  group: rust-tauri-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
