@@ -24,7 +24,6 @@ interface DownloadedFileSnapshot {
   sha256: string;
 }
 
-const DEVICE_NAME_KEY = "p2p-file-sharing.device-name";
 const transfers = new Map<string, TransferSnapshot>();
 const eventSubscribers = new Set<(event: BackendEvent) => void>();
 let nativeEventSetup: Promise<void> | null = null;
@@ -93,36 +92,13 @@ async function pickDirectory(title: string): Promise<string | null> {
 }
 
 async function getDeviceName(): Promise<string> {
-  let saved: string | null = null;
-  try {
-    saved = window.localStorage.getItem(DEVICE_NAME_KEY);
-  } catch {
-    // Storage may be disabled by the WebView profile. The native default
-    // remains usable and no secrets are stored in localStorage.
-  }
-
-  if (saved?.trim()) {
-    const normalized = await window.__TAURI__.core.invoke<string>(
-      "set_device_name",
-      { deviceName: saved },
-    );
-    return normalized;
-  }
-
   return window.__TAURI__.core.invoke<string>("get_device_name");
 }
 
 async function setDeviceName(value: string): Promise<string> {
-  const normalized = await window.__TAURI__.core.invoke<string>(
-    "set_device_name",
-    { deviceName: value },
-  );
-  try {
-    window.localStorage.setItem(DEVICE_NAME_KEY, normalized);
-  } catch {
-    // The native state is already updated for this application session.
-  }
-  return normalized;
+  return window.__TAURI__.core.invoke<string>("set_device_name", {
+    deviceName: value,
+  });
 }
 
 async function startDownload(
@@ -298,7 +274,8 @@ export function installTauriBridge(): void {
       downloadMulti: (peerIds, fileName) => startDownload(peerIds, fileName),
       cancel: async (_taskId): Promise<TransferSnapshot> => unsupported("Transfer cancellation"),
       list: async () => [...transfers.values()].sort((a, b) => b.taskId.localeCompare(a.taskId)),
-      listResumable: async (_promptForDirectory?: boolean): Promise<ResumableDownloadSnapshot[]> => [],
+      listResumable: async (_promptForDirectory?: boolean): Promise<ResumableDownloadSnapshot[]> =>
+        unsupported("Resumable LAN downloads"),
       resume: async (_taskId, _peerIds) => unsupported<DownloadAccepted>("Resumable LAN downloads"),
     },
     uploadTransfers: {
@@ -306,7 +283,7 @@ export function installTauriBridge(): void {
       cancel: async (_transferId, _peerId) => unsupported<UploadTransferSnapshot>("Outgoing upload cancellation"),
     },
     internet: {
-      openSharedFile: async (_fileName) => unsupported("Internet file sending") as Promise<never>,
+      openSharedFile: async (_fileName) => unsupported<never>("Internet file sending"),
       getResumeOffset: async (_input) => unsupported("Internet transfer resume"),
       readSharedFileChunk: async (_input) => unsupported("Internet file sending"),
       closeSharedFile: async (_handleId) => unsupported("Internet file sending cleanup"),
