@@ -1,6 +1,9 @@
 use std::{
     collections::HashMap,
+    fs,
+    io::Write,
     net::{IpAddr, SocketAddr},
+    path::Path,
     sync::Arc,
     time::Duration,
 };
@@ -9,10 +12,11 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use chrono::{SecondsFormat, Utc};
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf, split},
     net::{TcpListener, TcpStream},
-    sync::{Mutex, RwLock, Semaphore, oneshot, watch},
+    sync::{Mutex, RwLock, Semaphore, mpsc, oneshot, watch},
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
@@ -90,11 +94,22 @@ pub struct PeerFileSearchError {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadedFileSnapshot {
+    pub peer_id: String,
+    pub file_name: String,
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
 struct ActivePeer {
     snapshot: RwLock<RemotePeerSnapshot>,
     writer: Mutex<PeerWriter>,
     pending: Mutex<HashMap<String, oneshot::Sender<Value>>>,
     cancelled_transfers: Mutex<HashMap<String, watch::Sender<bool>>>,
+    incoming_transfers: Mutex<HashMap<String, mpsc::Sender<Value>>>,
     request_slots: Arc<Semaphore>,
 }
 
@@ -105,6 +120,7 @@ impl ActivePeer {
             writer: Mutex::new(writer),
             pending: Mutex::new(HashMap::new()),
             cancelled_transfers: Mutex::new(HashMap::new()),
+            incoming_transfers: Mutex::new(HashMap::new()),
             request_slots: Arc::new(Semaphore::new(MAX_ACTIVE_REQUESTS)),
         }
     }
@@ -506,6 +522,254 @@ impl PeerService {
         Ok(results)
     }
 
+    pub async fn download_file(
+        &self,
+        peer_id: &str,
+        file_name: &str,
+        destination_directory: &str,
+    ) -> Result<DownloadedFileSnapshot, String> {
+        let remote_peer_id = Uuid::parse_str(peer_id)
+            .map_err(|_| "A valid peer ID is required.".to_owned())?;
+        if !crate::core::shared_directory::is_safe_file_name(file_name) {
+            return Err("The requested file name is invalid.".to_owned());
+        }
+
+        let destination = Path::new(destination_directory.trim())
+            .canonicalize()
+            .map_err(|_| "The download directory cannot be accessed.".to_owned())?;
+        if !fs::metadata(&destination)
+            .map(|metadata| metadata.is_dir())
+            .unwrap_or(false)
+        {
+            return Err("The download destination must be an existing directory.".to_owned());
+        }
+
+        let final_path = destination.join(file_name);
+        match fs::symlink_metadata(&final_path) {
+            Ok(_) => return Err("The destination file already exists; it will not be overwritten.".to_owned()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("The destination path cannot be inspected safely.".to_owned()),
+        }
+
+        let peer = self
+            .connections
+            .read()
+            .await
+            .get(&remote_peer_id)
+            .cloned()
+            .ok_or_else(|| "The requested peer is not connected.".to_owned())?;
+        let remote = peer.snapshot().await;
+
+        let request_id = Uuid::new_v4().to_string();
+        let frame = protocol::request(
+            &request_id,
+            REQUEST_FILE,
+            json!({ "fileName": file_name }),
+        )
+        .map_err(|error| error.to_string())?;
+        let (response_sender, response_receiver) = oneshot::channel();
+        let (chunk_sender, mut chunk_receiver) = mpsc::channel::<Value>(8);
+        peer.pending
+            .lock()
+            .await
+            .insert(request_id.clone(), response_sender);
+        peer.incoming_transfers
+            .lock()
+            .await
+            .insert(request_id.clone(), chunk_sender);
+
+        let write_result = peer.write_value(&frame).await;
+        if let Err(error) = write_result {
+            peer.pending.lock().await.remove(&request_id);
+            peer.incoming_transfers.lock().await.remove(&request_id);
+            return Err(error);
+        }
+
+        let response = match timeout(REQUEST_TIMEOUT, response_receiver).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(_)) => {
+                peer.pending.lock().await.remove(&request_id);
+                peer.incoming_transfers.lock().await.remove(&request_id);
+                return Err("The peer disconnected before sending file metadata.".to_owned());
+            }
+            Err(_) => {
+                peer.pending.lock().await.remove(&request_id);
+                peer.incoming_transfers.lock().await.remove(&request_id);
+                let _ = peer.write_value(&protocol::cancel_transfer(&request_id)).await;
+                return Err("The peer did not provide file metadata in time.".to_owned());
+            }
+        };
+
+        let metadata_result = (|| {
+            if response.get("protocolVersion").and_then(Value::as_u64)
+                != Some(PROTOCOL_VERSION)
+            {
+                return Err("Peer returned an unsupported protocol response version.".to_owned());
+            }
+            if response.get("success").and_then(Value::as_bool) != Some(true) {
+                let error = response.get("error").and_then(Value::as_object);
+                let code = error
+                    .and_then(|value| value.get("code"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("PEER_REQUEST_FAILED");
+                let message = error
+                    .and_then(|value| value.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Peer request failed.");
+                return Err(format!("{code}: {message}"));
+            }
+            let data = response
+                .get("data")
+                .filter(|value| value.is_object())
+                .ok_or_else(|| "Peer returned malformed file metadata.".to_owned())?;
+            let returned_name = data
+                .get("fileName")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Peer returned an invalid file name.".to_owned())?;
+            let size = data
+                .get("size")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "Peer returned an invalid file size.".to_owned())?;
+            let sha256 = data
+                .get("sha256")
+                .and_then(Value::as_str)
+                .filter(|value| {
+                    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+                .ok_or_else(|| "Peer returned an invalid SHA-256 digest.".to_owned())?
+                .to_ascii_lowercase();
+
+            if returned_name != file_name
+                || size > 50 * 1024 * 1024 * 1024
+            {
+                return Err("Peer returned file metadata that does not match the requested file.".to_owned());
+            }
+            Ok((size, sha256))
+        })();
+
+        let (expected_size, expected_hash) = match metadata_result {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                peer.pending.lock().await.remove(&request_id);
+                peer.incoming_transfers.lock().await.remove(&request_id);
+                let _ = peer.write_value(&protocol::cancel_transfer(&request_id)).await;
+                return Err(error);
+            }
+        };
+
+        let mut temporary = tempfile::NamedTempFile::new_in(&destination)
+            .map_err(|error| format!("Could not create a temporary download file: {error}"))?;
+        let mut hash = Sha256::new();
+        let mut received_bytes = 0_u64;
+        let mut expected_sequence = 0_u64;
+
+        let transfer_result = async {
+            loop {
+                let frame = timeout(Duration::from_secs(30), chunk_receiver.recv())
+                    .await
+                    .map_err(|_| "No file data arrived for 30 seconds.".to_owned())?
+                    .ok_or_else(|| "The peer disconnected during the file transfer.".to_owned())?;
+
+                if frame.get("protocolVersion").and_then(Value::as_u64)
+                    != Some(PROTOCOL_VERSION)
+                {
+                    return Err("Peer sent an unsupported file-transfer frame version.".to_owned());
+                }
+
+                match frame.get("type").and_then(Value::as_str) {
+                    Some(FILE_CHUNK) => {
+                        let sequence = frame
+                            .get("sequence")
+                            .and_then(Value::as_u64)
+                            .ok_or_else(|| "Peer sent a file chunk without a valid sequence.".to_owned())?;
+                        if sequence != expected_sequence {
+                            return Err("Peer sent file chunks out of order.".to_owned());
+                        }
+                        let encoded = frame
+                            .get("data")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "Peer sent a file chunk without data.".to_owned())?;
+                        let bytes = BASE64
+                            .decode(encoded)
+                            .map_err(|_| "Peer sent invalid base64 file data.".to_owned())?;
+                        if bytes.is_empty()
+                            || bytes.len() > MAX_FILE_CHUNK_BYTES
+                            || received_bytes.saturating_add(bytes.len() as u64) > expected_size
+                        {
+                            return Err("Peer sent an empty, oversized or out-of-range file chunk.".to_owned());
+                        }
+                        temporary
+                            .write_all(&bytes)
+                            .map_err(|error| format!("Could not write downloaded file data: {error}"))?;
+                        hash.update(&bytes);
+                        received_bytes += bytes.len() as u64;
+                        expected_sequence += 1;
+                    }
+                    Some(FILE_END) => {
+                        let succeeded = frame
+                            .get("success")
+                            .and_then(Value::as_bool)
+                            .ok_or_else(|| "Peer sent an invalid file-end status.".to_owned())?;
+                        let total_bytes = frame
+                            .get("totalBytes")
+                            .and_then(Value::as_u64)
+                            .ok_or_else(|| "Peer sent an invalid file-end byte count.".to_owned())?;
+                        if !succeeded {
+                            let error = frame.get("error").and_then(Value::as_object);
+                            let code = error
+                                .and_then(|value| value.get("code"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("TRANSFER_FAILED");
+                            let message = error
+                                .and_then(|value| value.get("message"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("The peer could not finish the transfer.");
+                            return Err(format!("{code}: {message}"));
+                        }
+                        if total_bytes != received_bytes || received_bytes != expected_size {
+                            return Err("Downloaded file size does not match the peer metadata.".to_owned());
+                        }
+                        let actual_hash = format!("{:x}", hash.finalize());
+                        if actual_hash != expected_hash {
+                            return Err("Downloaded file SHA-256 does not match the peer metadata.".to_owned());
+                        }
+
+                        temporary
+                            .as_file()
+                            .sync_all()
+                            .map_err(|error| format!("Could not flush downloaded file data: {error}"))?;
+                        temporary
+                            .persist_noclobber(&final_path)
+                            .map_err(|error| {
+                                if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                                    "The destination file appeared during download; it was not overwritten.".to_owned()
+                                } else {
+                                    format!("Could not commit downloaded file: {}", error.error)
+                                }
+                            })?;
+
+                        return Ok(DownloadedFileSnapshot {
+                            peer_id: remote_peer_id.to_string(),
+                            file_name: file_name.to_owned(),
+                            path: final_path.to_string_lossy().into_owned(),
+                            size: received_bytes,
+                            sha256: actual_hash,
+                        });
+                    }
+                    _ => return Err("Peer sent an unexpected file-transfer frame.".to_owned()),
+                }
+            }
+        }
+        .await;
+
+        peer.pending.lock().await.remove(&request_id);
+        peer.incoming_transfers.lock().await.remove(&request_id);
+        if transfer_result.is_err() {
+            let _ = peer.write_value(&protocol::cancel_transfer(&request_id)).await;
+        }
+        transfer_result
+    }
+
     pub async fn search_files(&self, keyword: &str) -> PeerFileSearchResponse {
         let normalized = keyword.trim().to_lowercase();
         let peers = self.list().await;
@@ -761,7 +1025,24 @@ async fn read_loop(
                 }
             }
             Some(FILE_CHUNK | FILE_END) => {
-                // Download receivers are added in the next migration slice.
+                let Some(request_id) = frame
+                    .get("requestId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty() && value.len() <= 128)
+                else {
+                    continue;
+                };
+                let sender = connection
+                    .incoming_transfers
+                    .lock()
+                    .await
+                    .get(request_id)
+                    .cloned();
+                if let Some(sender) = sender {
+                    if sender.send(frame).await.is_err() {
+                        connection.incoming_transfers.lock().await.remove(request_id);
+                    }
+                }
             }
             _ => break,
         }
