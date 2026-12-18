@@ -32,7 +32,7 @@ pub async fn set_device_name(
 ) -> Result<String, String> {
     let saved = state
         .peer
-        .lock()
+        .read()
         .await
         .set_device_name(device_name)
         .await?;
@@ -83,7 +83,7 @@ pub async fn start_peer(
     let tls = server_tls_config(&state)?;
     let snapshot = state
         .peer
-        .lock()
+        .write()
         .await
         .start(
             bind_address,
@@ -106,7 +106,7 @@ pub async fn start_peer(
         )
         .await
     {
-        let _ = state.peer.lock().await.stop().await;
+        let _ = state.peer.write().await.stop().await;
         return Err(format!("Peer listener started but LAN discovery failed: {error}"));
     }
     Ok(snapshot)
@@ -117,21 +117,21 @@ pub async fn stop_peer(
     state: State<'_, AppState>,
 ) -> Result<crate::core::peer::PeerSnapshot, String> {
     state.discovery.lock().await.stop().await;
-    state.peer.lock().await.stop().await
+    state.peer.write().await.stop().await
 }
 
 #[tauri::command]
 pub async fn peer_status(
     state: State<'_, AppState>,
 ) -> Result<crate::core::peer::PeerSnapshot, String> {
-    Ok(state.peer.lock().await.status())
+    Ok(state.peer.read().await.status())
 }
 
 #[tauri::command]
 pub async fn list_peers(
     state: State<'_, AppState>,
 ) -> Result<Vec<crate::core::peer::RemotePeerSnapshot>, String> {
-    Ok(state.peer.lock().await.list().await)
+    Ok(state.peer.read().await.list().await)
 }
 
 #[tauri::command]
@@ -144,7 +144,7 @@ pub async fn connect_peer(
     let tls = client_tls_config(&state)?;
     state
         .peer
-        .lock()
+        .read()
         .await
         .connect(host, port, expected_peer_id, tls)
         .await
@@ -155,7 +155,7 @@ pub async fn disconnect_peer(
     peer_id: String,
     state: State<'_, AppState>,
 ) -> Result<crate::core::peer::RemotePeerSnapshot, String> {
-    state.peer.lock().await.disconnect(&peer_id).await
+    state.peer.read().await.disconnect(&peer_id).await
 }
 
 #[tauri::command]
@@ -163,7 +163,7 @@ pub async fn list_remote_files(
     peer_id: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<crate::core::peer::RemoteFileSearchResult>, String> {
-    state.peer.lock().await.list_remote_files(&peer_id).await
+    state.peer.read().await.list_remote_files(&peer_id).await
 }
 
 #[tauri::command]
@@ -175,7 +175,7 @@ pub async fn download_peer_file(
 ) -> Result<crate::core::peer::DownloadedFileSnapshot, String> {
     state
         .peer
-        .lock()
+        .read()
         .await
         .download_file(&peer_id, &file_name, &destination_directory)
         .await
@@ -189,7 +189,7 @@ pub async fn search_peer_files(
     if keyword.chars().count() > 256 {
         return Err("Search keyword must not exceed 256 characters.".to_owned());
     }
-    Ok(state.peer.lock().await.search_files(&keyword).await)
+    Ok(state.peer.read().await.search_files(&keyword).await)
 }
 
 #[tauri::command]
