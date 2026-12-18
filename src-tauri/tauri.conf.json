@@ -26,6 +26,8 @@
     "active": false,
     "category": "Network",
     "shortDescription": "Private peer-to-peer file sharing",
-    "icon": []
+    "icon": [
+      "icons/icon.png"
+    ]
   }
 }
