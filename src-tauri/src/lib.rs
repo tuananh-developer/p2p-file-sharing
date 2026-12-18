@@ -3,14 +3,30 @@ mod core;
 
 use std::sync::Mutex as StdMutex;
 
-use tauri::Manager;
-use tokio::sync::{Mutex, RwLock};
+use tauri::{Emitter, Manager};
+use tokio::sync::{Mutex, RwLock, broadcast};
 
-#[derive(Default)]
+use core::discovery::DiscoveryEvent;
+
 pub struct AppState {
     pub discovery: Mutex<core::discovery::PeerDiscoveryService>,
     pub shared_directory: RwLock<core::shared_directory::SharedDirectoryService>,
     pub security: StdMutex<Option<core::security::SecurityContext>>,
+    pub discovery_events: broadcast::Sender<DiscoveryEvent>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        let (discovery_events, _) = broadcast::channel(128);
+        Self {
+            discovery: Mutex::new(core::discovery::PeerDiscoveryService::default()),
+            shared_directory: RwLock::new(
+                core::shared_directory::SharedDirectoryService::default(),
+            ),
+            security: StdMutex::new(None),
+            discovery_events,
+        }
+    }
 }
 
 pub fn run() {
@@ -28,11 +44,41 @@ pub fn run() {
             })?;
             let security = core::security::SecurityContext::open(home.join(".p2p-file-sharing"))?;
             let state = app.state::<AppState>();
-            let mut slot = state
-                .security
-                .lock()
-                .map_err(|_| std::io::Error::other("Peer security state lock is poisoned."))?;
-            *slot = Some(security);
+
+            {
+                let mut slot = state
+                    .security
+                    .lock()
+                    .map_err(|_| std::io::Error::other("Peer security state lock is poisoned."))?;
+                *slot = Some(security);
+            }
+
+            // The core emits framework-neutral events. Tauri only translates
+            // them for the current frontend; a future GPUI adapter can subscribe
+            // to the same broadcast channel without pulling Tauri into the core.
+            let mut events = state.discovery_events.subscribe();
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match events.recv().await {
+                        Ok(DiscoveryEvent::PeersChanged(peers)) => {
+                            let _ = app_handle.emit(
+                                "peerDiscoveryChanged",
+                                serde_json::json!({ "peers": peers }),
+                            );
+                        }
+                        Ok(DiscoveryEvent::Error(message)) => {
+                            let _ = app_handle.emit(
+                                "peerDiscoveryError",
+                                serde_json::json!({ "message": message }),
+                            );
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
