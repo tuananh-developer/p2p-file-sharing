@@ -292,7 +292,9 @@ impl PeerDiscoveryService {
 
 fn is_safe_device_name(value: &str) -> bool {
     let name = value.trim();
-    !name.is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control)
+    !name.is_empty()
+        && name.encode_utf16().count() <= 64
+        && !name.chars().any(char::is_control)
 }
 
 fn broadcast_addresses() -> Vec<SocketAddr> {
