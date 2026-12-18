@@ -2,7 +2,7 @@
   "name": "p2p-file-sharing-desktop",
   "version": "1.0.0",
   "private": true,
-  "description": "Electron and React desktop shell for the Java P2P file sharing core",
+  "description": "Cross-platform peer-to-peer file sharing desktop application with Electron and Tauri migration targets",
   "main": "dist/electron/main.js",
   "engines": {
     "node": ">=24.0.0",
