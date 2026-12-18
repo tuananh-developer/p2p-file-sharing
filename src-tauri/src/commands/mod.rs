@@ -1,0 +1,55 @@
+use serde::Serialize;
+use tauri::{AppHandle, State};
+
+use crate::{core::discovery::DiscoveredPeerSnapshot, AppState};
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppHealth {
+    pub shell: &'static str,
+    pub native_core: &'static str,
+    pub ready: bool,
+}
+
+#[tauri::command]
+pub fn app_health() -> AppHealth {
+    AppHealth {
+        shell: "tauri-2",
+        native_core: "migration-in-progress",
+        ready: true,
+    }
+}
+
+#[tauri::command]
+pub async fn start_lan_discovery(
+    peer_id: String,
+    device_name: String,
+    port: u16,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<DiscoveredPeerSnapshot>, String> {
+    let mut service = state.discovery.lock().await;
+    service.start(peer_id, device_name, port, app).await?;
+    Ok(service.list().await)
+}
+
+#[tauri::command]
+pub async fn stop_lan_discovery(state: State<'_, AppState>) -> Result<(), String> {
+    state.discovery.lock().await.stop().await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn list_lan_discovered_peers(
+    state: State<'_, AppState>,
+) -> Result<Vec<DiscoveredPeerSnapshot>, String> {
+    Ok(state.discovery.lock().await.list().await)
+}
+
+#[tauri::command]
+pub async fn update_lan_discovery_device_name(
+    device_name: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state.discovery.lock().await.update_device_name(device_name).await
+}
