@@ -138,14 +138,25 @@ pnpm run package:linux
 
 Cấu hình hiện tại dùng electron-builder target `dir`, tạo thư mục ứng dụng Linux đã đóng gói thay vì file cài đặt `.deb` hoặc `.AppImage`. Thư mục output nằm dưới `release/`.
 
-## Kết nối hai peer qua LAN
+## Kết nối và tìm file tự động qua LAN
 
-1. Khởi chạy ứng dụng trên cả hai thiết bị và bật peer listener.
-2. Trao đổi SHA-256 certificate fingerprint qua một kênh riêng đáng tin cậy.
-3. Mỗi thiết bị thêm fingerprint của thiết bị còn lại vào trusted peers. Cả hai chiều đều phải được xác nhận.
-4. Chọn thư mục chia sẻ trên máy gửi.
-5. Mở mục **Nearby devices** để chọn thiết bị được tự động phát hiện. Nếu UDP broadcast bị chặn, có thể nhập IP thủ công ở mục kết nối bên dưới.
-6. Khi kết nối, Java thực hiện TLS 1.3 mutual authentication và kiểm tra fingerprint; sau đó mở danh sách file, tìm kiếm và tải file cần thiết.
+1. Khởi chạy ứng dụng trên các thiết bị cùng mạng và cấu hình thư mục chia sẻ trên mỗi thiết bị muốn cung cấp file.
+2. Hai thiết bị cần trao đổi SHA-256 certificate fingerprint qua một kênh riêng đáng tin cậy, sau đó mỗi bên thêm fingerprint của bên kia vào trusted peers. Đây là bước xác nhận danh tính lần đầu; ứng dụng không tự tin cậy một máy chỉ vì nó xuất hiện trên cùng Wi-Fi.
+3. Nhấn **Start peer**. Ứng dụng tự bật UDP LAN discovery, chuyển thẳng tới trang **Find files on your network** và tìm danh sách file từ những peer đã kết nối.
+4. Những thiết bị LAN được phát hiện sẽ được thử kết nối tự động nếu fingerprint của chúng đã được tin cậy. Khi một peer kết nối thành công, danh sách file được làm mới tự động.
+5. Tìm theo tên file và lọc theo định dạng (PDF, Office, ảnh, video, archive, source code...). Chọn **Download** để bắt đầu tải; ứng dụng không tự tải file chỉ vì tìm thấy nó.
+6. Nếu không thể discovery hoặc auto-connect, mở **Nearby devices** để kiểm tra và kết nối thủ công, hoặc nhập IP ở mục kết nối.
+
+Desktop peer mặc định lắng nghe trên **TCP port `37611`**, bind vào `0.0.0.0` (mọi interface IPv4). Discovery sử dụng **UDP port `37612`** để quảng bá endpoint trong cùng IPv4 broadcast domain. Cần cho phép UDP 37612 và TCP 37611 qua firewall để khám phá và kết nối trên LAN. UDP discovery không vượt VLAN/router, Wi-Fi client isolation hoặc các mạng chỉ cho phép unicast. Có thể giới hạn bind address trong cấu hình nâng cao. Nếu firewall đang chặn kết nối đến, chỉ mở TCP port này trên interface/zone cần thiết.
+
+Ví dụ với Fedora host và VM dùng libvirt default network, khi VM cần truy cập peer trên host:
+
+```bash
+sudo firewall-cmd --permanent --zone=libvirt --add-port=37611/tcp
+sudo firewall-cmd --reload
+```
+
+Thư mục chia sẻ hiện publish các file trực tiếp ở cấp đầu của thư mục đã chọn; không duyệt đệ quy thư mục con. Symbolic link và file không hợp lệ không được publish.
 
 Desktop peer mặc định lắng nghe trên **TCP port `37611`**, bind vào `0.0.0.0` (mọi interface IPv4). Discovery sử dụng **UDP port `37612`** để quảng bá endpoint trong cùng IPv4 broadcast domain. Cần cho phép UDP 37612 và TCP 37611 qua firewall để khám phá và kết nối trên LAN. UDP discovery không vượt VLAN/router, Wi-Fi client isolation hoặc các mạng chỉ cho phép unicast. Có thể giới hạn bind address trong cấu hình nâng cao. Nếu firewall đang chặn kết nối đến, chỉ mở TCP port này trên interface/zone cần thiết.
 
