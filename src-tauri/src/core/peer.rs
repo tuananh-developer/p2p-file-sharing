@@ -576,7 +576,6 @@ impl PeerService {
             .get(&remote_peer_id)
             .cloned()
             .ok_or_else(|| "The requested peer is not connected.".to_owned())?;
-        let remote = peer.snapshot().await;
 
         let request_id = Uuid::new_v4().to_string();
         let frame = protocol::request(
@@ -1057,6 +1056,7 @@ async fn read_loop(
                     .get("requestId")
                     .and_then(Value::as_str)
                     .filter(|value| !value.trim().is_empty() && value.len() <= 128)
+                    .map(str::to_owned)
                 else {
                     continue;
                 };
@@ -1064,11 +1064,11 @@ async fn read_loop(
                     .incoming_transfers
                     .lock()
                     .await
-                    .get(request_id)
+                    .get(&request_id)
                     .cloned();
                 if let Some(sender) = sender {
                     if sender.send(frame).await.is_err() {
-                        connection.incoming_transfers.lock().await.remove(request_id);
+                        connection.incoming_transfers.lock().await.remove(&request_id);
                     }
                 }
             }
