@@ -10,7 +10,7 @@ use core::discovery::DiscoveryEvent;
 
 pub struct AppState {
     pub discovery: Mutex<core::discovery::PeerDiscoveryService>,
-    pub peer: Mutex<core::peer::PeerService>,
+    pub peer: RwLock<core::peer::PeerService>,
     pub shared_directory: Arc<RwLock<core::shared_directory::SharedDirectoryService>>,
     pub security: StdMutex<Option<core::security::SecurityContext>>,
     pub device_name: RwLock<String>,
@@ -30,7 +30,7 @@ impl Default for AppState {
         let shared_directory = Arc::new(RwLock::new(shared_directory_service));
         Self {
             discovery: Mutex::new(core::discovery::PeerDiscoveryService::default()),
-            peer: Mutex::new(core::peer::PeerService::new(Arc::clone(&shared_directory))),
+            peer: RwLock::new(core::peer::PeerService::new(Arc::clone(&shared_directory))),
             shared_directory,
             security: StdMutex::new(None),
             device_name: RwLock::new(
