@@ -13,6 +13,7 @@ pub struct AppState {
     pub peer: Mutex<core::peer::PeerService>,
     pub shared_directory: Arc<RwLock<core::shared_directory::SharedDirectoryService>>,
     pub security: StdMutex<Option<core::security::SecurityContext>>,
+    pub device_name: RwLock<String>,
     pub discovery_events: broadcast::Sender<DiscoveryEvent>,
 }
 
@@ -27,6 +28,13 @@ impl Default for AppState {
             peer: Mutex::new(core::peer::PeerService::new(Arc::clone(&shared_directory))),
             shared_directory,
             security: StdMutex::new(None),
+            device_name: RwLock::new(
+                std::env::var("HOSTNAME")
+                    .or_else(|_| std::env::var("COMPUTERNAME"))
+                    .ok()
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| "This device".to_owned()),
+            ),
             discovery_events,
         }
     }
@@ -86,6 +94,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_health,
+            commands::get_device_name,
+            commands::set_device_name,
             commands::start_peer,
             commands::stop_peer,
             commands::peer_status,
