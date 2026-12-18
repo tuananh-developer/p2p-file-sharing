@@ -8,6 +8,8 @@
 
 Electron Main quản lý tiến trình Java, IPC và quyền truy cập hệ thống. React Renderer chỉ sử dụng API được giới hạn qua Preload.
 
+> **Native migration track:** nhánh `rewrite/rust-tauri-desktop` đang port desktop shell sang Tauri 2 và các native subsystem sang Rust. Đây chưa phải bản thay thế hoàn chỉnh: Electron + Java vẫn là runtime tham chiếu cho tới khi TLS, file transfer, resume và UI bridge đạt feature parity. Chi tiết: [docs/rust-tauri-migration.md](docs/rust-tauri-migration.md).
+
 ## Tính năng chính
 
 ### Truyền file qua LAN
