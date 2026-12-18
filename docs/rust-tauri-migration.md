@@ -53,7 +53,9 @@ security properties:
 4. **Verified LAN download:** implemented a bounded single-source transfer with
    temporary-file staging, file-size checks, final SHA-256 verification and
    no-overwrite commit. The Tauri bridge can queue a download in the existing UI.
-5. **Transfer parity:** still pending. Implement byte progress, cancellation,
+   Rust Core emits throttled byte progress and terminal status events; Tauri only
+   translates those events for React.
+5. **Transfer parity:** still pending. Implement cancellation, concurrent
    multi-source ranged transfer, upload monitoring, durable partials and resume.
    The current multi-peer UI call tries candidates sequentially; it is not yet
    the previous concurrent multi-source algorithm.
@@ -88,7 +90,7 @@ Implemented in Rust:
 
 Not yet at feature parity:
 
-- Download progress and cancellation from the UI.
+- Download cancellation from the UI.
 - Concurrent multi-source ranged transfer, upload tracking, resumable partials
   and resume after restart. The current Tauri multi-source call falls back to
   trying each peer sequentially.
