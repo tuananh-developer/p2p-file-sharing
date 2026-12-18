@@ -53,3 +53,25 @@ pub async fn update_lan_discovery_device_name(
 ) -> Result<(), String> {
     state.discovery.lock().await.update_device_name(device_name).await
 }
+
+#[tauri::command]
+pub async fn set_shared_directory(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<crate::core::shared_directory::SharedDirectorySnapshot, String> {
+    state.shared_directory.write().await.set_directory(path)
+}
+
+#[tauri::command]
+pub async fn get_shared_directory(
+    state: State<'_, AppState>,
+) -> Result<crate::core::shared_directory::SharedDirectorySnapshot, String> {
+    Ok(state.shared_directory.read().await.snapshot())
+}
+
+#[tauri::command]
+pub async fn list_local_shared_files(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::core::shared_directory::SharedFileSnapshot>, String> {
+    state.shared_directory.read().await.list_files()
+}
