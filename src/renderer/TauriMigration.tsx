@@ -44,6 +44,7 @@ export default function TauriMigration() {
           {[
             ["Tauri 2 desktop shell", "Bootstrapped"],
             ["Rust LAN discovery", "Implemented in this migration slice"],
+            ["Safe shared-folder catalog", "Implemented with unit tests"],
             ["TLS identity and peer transport", "Next migration stage"],
             ["File catalog, transfer and resume", "Pending Rust port"],
             ["React-to-Tauri command adapter", "Pending bridge migration"],
