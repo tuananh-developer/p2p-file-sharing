@@ -830,4 +830,49 @@ mod tests {
             assert!(SecurityContext::open(directory.path()).is_err());
         }
     }
+    #[test]
+    fn pinned_verifier_accepts_only_the_exact_trusted_certificate() {
+        let (_local_directory, local) = temp_security_context();
+        let (_trusted_directory, trusted_peer) = temp_security_context();
+        let (_untrusted_directory, untrusted_peer) = temp_security_context();
+
+        let pins = [trusted_peer.local_fingerprint().to_owned()]
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        let verifier = PinnedPeerVerifier {
+            trusted_fingerprints: Arc::new(pins),
+            provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        };
+
+        let trusted_certificate =
+            CertificateDer::from(trusted_peer.certificate_der().to_vec());
+        let untrusted_certificate =
+            CertificateDer::from(untrusted_peer.certificate_der().to_vec());
+
+        assert!(verifier.verify_peer_chain(&trusted_certificate, &[]).is_ok());
+        assert!(verifier.verify_peer_chain(&untrusted_certificate, &[]).is_err());
+        assert!(verifier.verify_peer_chain(&trusted_certificate, &[trusted_certificate.clone()]).is_err());
+
+        // The local identity is never implicitly added to its own peer pin set.
+        assert!(!local.is_trusted_fingerprint(local.local_fingerprint()));
+    }
+
+    #[test]
+    fn builds_tls13_client_and_server_configs_after_bilateral_trust() {
+        let (_local_directory, mut local) = temp_security_context();
+        let (_remote_directory, mut remote) = temp_security_context();
+
+        local
+            .trust_fingerprint(remote.local_fingerprint())
+            .expect("trust remote identity");
+        remote
+            .trust_fingerprint(local.local_fingerprint())
+            .expect("trust local identity");
+
+        assert!(local.client_tls_config().is_ok());
+        assert!(local.server_tls_config().is_ok());
+        assert!(remote.client_tls_config().is_ok());
+        assert!(remote.server_tls_config().is_ok());
+    }
+
 }
