@@ -60,11 +60,25 @@ const SIGNALING_URL =
   "https://p2p-file-sharing-signaling.p2p-share-vn.workers.dev";
 const INTERNET_TRANSFER_HISTORY_KEY = "p2p-file-sharing.internet-transfer-history";
 const MAX_INTERNET_TRANSFER_HISTORY = 100;
+const COMMON_FILE_EXTENSIONS = [
+  ".pdf", ".doc", ".docx", ".odt", ".rtf", ".txt", ".md",
+  ".xls", ".xlsx", ".csv", ".ppt", ".pptx",
+  ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg",
+  ".mp3", ".wav", ".ogg", ".mp4", ".mkv", ".mov",
+  ".zip", ".7z", ".rar", ".tar", ".gz",
+  ".js", ".ts", ".tsx", ".jsx", ".java", ".kt", ".py", ".go", ".rs", ".cpp", ".c", ".h",
+] as const;
 
 interface InternetTransferRecord extends InternetTransferProgress {
   recordId: string;
   createdAt: string;
   updatedAt: string;
+}
+
+function getFileExtension(fileName: string): string {
+  const baseName = fileName.split(/[\\/]/).pop() ?? fileName;
+  const separator = baseName.lastIndexOf(".");
+  return separator > 0 ? baseName.slice(separator).toLowerCase() : "";
 }
 
 function isTerminalInternetTransfer(status: InternetTransferProgress["status"]): boolean {
@@ -168,9 +182,18 @@ function App() {
   );
   const [localFiles, setLocalFiles] = useState<SharedFileSnapshot[]>([]);
   const [keyword, setKeyword] = useState("");
+  const [extensionFilter, setExtensionFilter] = useState("all");
+  const [autoNetworkMode, setAutoNetworkMode] = useState(false);
   const [searchResults, setSearchResults] = useState<RemoteFileSearchResult[]>(
     [],
   );
+  const autoConnectAttempts = useRef<Map<string, number>>(new Map());
+  const autoConnectNotices = useRef<Set<string>>(new Set());
+  const manuallyDisconnectedPeers = useRef<Set<string>>(new Set());
+  const autoSearchGeneration = useRef(0);
+  const lastAutoSearchPeerKey = useRef("");
+  const searchKeywordRef = useRef("");
+  searchKeywordRef.current = keyword;
   const [searchErrors, setSearchErrors] = useState<
     FileSearchResponse["errors"]
   >([]);
@@ -489,6 +512,23 @@ function App() {
     () => peers.filter((item) => item.status === "CONNECTED"),
     [peers],
   );
+  const connectedPeerKey = useMemo(
+    () => connectedPeers.map((item) => item.peerId.toLowerCase()).sort().join("|"),
+    [connectedPeers],
+  );
+  const availableExtensions = useMemo(
+    () => [...new Set([
+      ...COMMON_FILE_EXTENSIONS,
+      ...searchResults.map((file) => getFileExtension(file.fileName)).filter(Boolean),
+    ])].sort(),
+    [searchResults],
+  );
+  const visibleSearchResults = useMemo(
+    () => extensionFilter === "all"
+      ? searchResults
+      : searchResults.filter((file) => getFileExtension(file.fileName) === extensionFilter),
+    [extensionFilter, searchResults],
+  );
 
   const runAction = useCallback(
     async (key: string, action: () => Promise<void>) => {
@@ -533,13 +573,27 @@ function App() {
         port: DEFAULT_P2P_LISTENING_PORT,
       });
       setPeer(snapshot);
+      autoConnectAttempts.current.clear();
+      autoConnectNotices.current.clear();
+      manuallyDisconnectedPeers.current.clear();
+      autoSearchGeneration.current += 1;
+      lastAutoSearchPeerKey.current = "";
+      setAutoNetworkMode(true);
+      setKeyword("");
+      setExtensionFilter("all");
+      setSearchResults([]);
+      setSearchErrors([]);
+      setActivePage("shared");
       setDiscoveredPeers(await window.p2p.peer.discoveredList().catch(() => []));
-      const addressCount =
-        snapshot.networkAddresses?.length ?? snapshot.addresses.length;
+      // Run the initial query immediately; the auto-search effect runs again
+      // as soon as a trusted nearby peer completes its TLS connection.
+      const initialSearch = await window.p2p.files.search("");
+      setSearchResults(initialSearch.results);
+      setSearchErrors(initialSearch.errors);
       setNotice({
         kind: "success",
         message:
-          `Peer is listening on port ${snapshot.port}. ${addressCount} interface address(es) are listed below; choose the address whose network matches the other device (LAN, VM bridge, or an authorized VPN).`,
+          `Peer is listening on port ${snapshot.port}. Searching for files and automatically connecting to previously trusted devices on the LAN. New devices still require fingerprint approval on both sides.`,
       });
     });
   };
@@ -581,8 +635,16 @@ function App() {
     void runAction("peer-stop", async () => {
       const snapshot = await window.p2p.peer.stop();
       setPeer(snapshot);
+      setAutoNetworkMode(false);
+      autoConnectAttempts.current.clear();
+      autoConnectNotices.current.clear();
+      manuallyDisconnectedPeers.current.clear();
+      autoSearchGeneration.current += 1;
+      lastAutoSearchPeerKey.current = "";
       setPeers([]);
       setDiscoveredPeers([]);
+      setSearchResults([]);
+      setSearchErrors([]);
       setNotice({ kind: "success", message: "Local peer stopped." });
     });
   };
@@ -656,8 +718,104 @@ function App() {
     });
   };
 
+  useEffect(() => {
+    if (!autoNetworkMode || peer?.status !== "RUNNING") return;
+
+    const connectedIds = new Set(connectedPeers.map((item) => item.peerId.toLowerCase()));
+    for (const candidate of discoveredPeers) {
+      const candidateId = candidate.peerId.toLowerCase();
+      const lastAttemptAt = autoConnectAttempts.current.get(candidateId) ?? 0;
+      if (
+        connectedIds.has(candidateId) ||
+        manuallyDisconnectedPeers.current.has(candidateId) ||
+        Date.now() - lastAttemptAt < 30_000
+      ) {
+        continue;
+      }
+
+      // Retry after a cooldown so peers can connect automatically once both
+      // sides have approved each other's fingerprints, without spamming TLS.
+      autoConnectAttempts.current.set(candidateId, Date.now());
+      void (async () => {
+        try {
+          const connected = await window.p2p.peer.connect({
+            host: candidate.host,
+            port: candidate.port,
+          });
+
+          // The UDP announcement is only a locator. The authenticated TLS
+          // identity must match the peer ID that was announced.
+          if (connected.peerId.toLowerCase() !== candidateId) {
+            await window.p2p.peer.disconnect(connected.peerId).catch(() => undefined);
+            throw new Error("The discovered endpoint announced a different peer identity.");
+          }
+
+          const latestPeers = await window.p2p.peer.list();
+          setPeers(latestPeers);
+          autoConnectAttempts.current.delete(candidateId);
+          autoConnectNotices.current.delete(candidateId);
+          const nextRecent = rememberPeerEndpoint(
+            recentEndpoints,
+            candidate.host,
+            candidate.port,
+          );
+          setRecentEndpoints(nextRecent);
+          saveRecentPeerEndpoints(nextRecent);
+          addActivity(
+            `Automatically connected to ${candidate.deviceName} (${candidate.host}:${candidate.port}).`,
+            "INFO",
+          );
+        } catch (error) {
+          const message = errorMessage(error);
+          const trustRequired = /authentication|fingerprint|trusted|trust|certificate/i.test(message);
+          if (!autoConnectNotices.current.has(candidateId)) {
+            autoConnectNotices.current.add(candidateId);
+            addActivity(
+              trustRequired
+                ? `Found ${candidate.deviceName} on the LAN. Automatic connection is waiting for mutual fingerprint trust on both devices.`
+                : `Could not automatically connect to ${candidate.deviceName}: ${message}`,
+              "WARNING",
+            );
+          }
+        }
+      })();
+    }
+  }, [addActivity, autoNetworkMode, connectedPeers, discoveredPeers, peer?.status, recentEndpoints]);
+
+  useEffect(() => {
+    if (!autoNetworkMode || activePage !== "shared" || peer?.status !== "RUNNING") {
+      return;
+    }
+    if (!connectedPeerKey) {
+      lastAutoSearchPeerKey.current = "";
+      return;
+    }
+    if (lastAutoSearchPeerKey.current === connectedPeerKey || busy["file-search"]) {
+      return;
+    }
+
+    lastAutoSearchPeerKey.current = connectedPeerKey;
+    const generation = ++autoSearchGeneration.current;
+    void window.p2p.files.search(searchKeywordRef.current)
+      .then((result) => {
+        if (generation !== autoSearchGeneration.current) return;
+        setSearchResults(result.results);
+        setSearchErrors(result.errors);
+        addActivity(
+          `Automatically searched shared files across ${connectedPeers.length} connected peer(s); found ${result.results.length} result(s).`,
+          "INFO",
+        );
+      })
+      .catch((error: unknown) => {
+        if (generation !== autoSearchGeneration.current) return;
+        addActivity("Automatic file search failed: " + errorMessage(error), "WARNING");
+      });
+  }, [activePage, addActivity, autoNetworkMode, busy["file-search"], connectedPeerKey, connectedPeers.length, peer?.status]);
+
   const handleConnectDiscovered = (candidate: DiscoveredPeerSnapshot) => {
     const actionKey = "peer-discover-connect-" + candidate.peerId;
+    manuallyDisconnectedPeers.current.delete(candidate.peerId.toLowerCase());
+    autoConnectAttempts.current.delete(candidate.peerId.toLowerCase());
     void runAction(actionKey, async () => {
       const connected = await window.p2p.peer.connect({
         host: candidate.host,
@@ -690,6 +848,7 @@ function App() {
   };
 
   const handleDisconnect = (peerId: string) => {
+    manuallyDisconnectedPeers.current.add(peerId.toLowerCase());
     void runAction("peer-disconnect-" + peerId, async () => {
       await window.p2p.peer.disconnect(peerId);
       setPeers(await window.p2p.peer.list());
@@ -711,6 +870,7 @@ function App() {
 
   const handleSearch = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    autoSearchGeneration.current += 1;
     void runAction("file-search", async () => {
       const result = await window.p2p.files.search(keyword);
       setSearchResults(result.results);
@@ -1669,7 +1829,7 @@ function App() {
                     <p>Search connected peers for a file by name.</p>
                   </div>
                   <span className="count-chip">
-                    {searchResults.length} results
+                    {visibleSearchResults.length} results
                   </span>
                 </div>
                 <form className="search-in-page" onSubmit={handleSearch}>
@@ -1680,6 +1840,18 @@ function App() {
                     placeholder="Try a file name, for example report.pdf"
                     disabled={backend.status !== "READY"}
                   />
+                  <select
+                    aria-label="Filter files by extension"
+                    title="Filter files by extension"
+                    value={extensionFilter}
+                    onChange={(event) => setExtensionFilter(event.target.value)}
+                    disabled={backend.status !== "READY"}
+                  >
+                    <option value="all">All formats</option>
+                    {availableExtensions.map((extension) => (
+                      <option key={extension} value={extension}>{extension}</option>
+                    ))}
+                  </select>
                   <button
                     className="button primary"
                     type="submit"
@@ -1692,6 +1864,12 @@ function App() {
                     {busy["file-search"] ? "Searching…" : "Search devices"}
                   </button>
                 </form>
+                {autoNetworkMode && (
+                  <small className="hint">
+                    LAN discovery and file search run automatically. Previously trusted peers connect on their own;
+                    first-time peers require fingerprint approval on both devices.
+                  </small>
+                )}
                 {searchErrors.length > 0 && (
                   <div className="inline-warning">
                     {searchErrors.length} peer(s) could not be refreshed.
@@ -1710,11 +1888,13 @@ function App() {
                     </button>
                   </div>
                 )}
-                {searchResults.length === 0 ? (
+                {visibleSearchResults.length === 0 ? (
                   <Empty
                     icon="search"
-                    title="No files to show yet"
-                    detail="Search connected devices to see files available for download."
+                    title={searchResults.length === 0 ? "No files to show yet" : "No files in this format"}
+                    detail={searchResults.length === 0
+                      ? "Start a peer on another device and trust its fingerprint to connect automatically, or connect manually."
+                      : "Choose another extension or select All formats to see the other available files."}
                   />
                 ) : (
                   <div className="remote-table">
@@ -1724,7 +1904,7 @@ function App() {
                       <span>Size</span>
                       <span>Actions</span>
                     </div>
-                    {searchResults.map((file) => (
+                    {visibleSearchResults.map((file) => (
                       <div
                         className="table-row"
                         key={file.peerId + ":" + file.fileName}
