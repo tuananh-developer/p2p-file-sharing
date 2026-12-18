@@ -20,13 +20,7 @@
         "minHeight": 720,
         "resizable": true
       }
-    ],
-    "security": {
-      "assetProtocol": {
-        "enable": true,
-        "scope": ["$APPDATA/**", "$DOWNLOAD/**"]
-      }
-    }
+    ]
   },
   "bundle": {
     "active": false,
