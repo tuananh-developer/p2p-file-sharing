@@ -1,7 +1,7 @@
 mod commands;
 mod core;
 
-use std::sync::Mutex as StdMutex;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use tauri::{Emitter, Manager};
 use tokio::sync::{Mutex, RwLock, broadcast};
@@ -10,7 +10,8 @@ use core::discovery::DiscoveryEvent;
 
 pub struct AppState {
     pub discovery: Mutex<core::discovery::PeerDiscoveryService>,
-    pub shared_directory: RwLock<core::shared_directory::SharedDirectoryService>,
+    pub peer: Mutex<core::peer::PeerService>,
+    pub shared_directory: Arc<RwLock<core::shared_directory::SharedDirectoryService>>,
     pub security: StdMutex<Option<core::security::SecurityContext>>,
     pub discovery_events: broadcast::Sender<DiscoveryEvent>,
 }
@@ -18,9 +19,13 @@ pub struct AppState {
 impl Default for AppState {
     fn default() -> Self {
         let (discovery_events, _) = broadcast::channel(128);
+        let shared_directory = Arc::new(RwLock::new(
+            core::shared_directory::SharedDirectoryService::default(),
+        ));
         Self {
             discovery: Mutex::new(core::discovery::PeerDiscoveryService::default()),
-            shared_directory: RwLock::new(core::shared_directory::SharedDirectoryService::default()),
+            peer: Mutex::new(core::peer::PeerService::new(Arc::clone(&shared_directory))),
+            shared_directory,
             security: StdMutex::new(None),
             discovery_events,
         }
@@ -81,6 +86,14 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_health,
+            commands::start_peer,
+            commands::stop_peer,
+            commands::peer_status,
+            commands::list_peers,
+            commands::connect_peer,
+            commands::disconnect_peer,
+            commands::list_remote_files,
+            commands::search_peer_files,
             commands::start_lan_discovery,
             commands::stop_lan_discovery,
             commands::list_lan_discovered_peers,
