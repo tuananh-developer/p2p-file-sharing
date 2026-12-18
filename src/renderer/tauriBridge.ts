@@ -290,8 +290,8 @@ export function installTauriBridge(): void {
     },
     security: {
       getStatus: () => invoke<SecuritySnapshot>("security_status"),
-      trustPeer: (fingerprint) => invoke("trust_peer", { fingerprint }),
-      untrustPeer: (fingerprint) => invoke("untrust_peer", { fingerprint }),
+      trustPeer: (fingerprint) => invoke<SecuritySnapshot>("trust_peer", { fingerprint }),
+      untrustPeer: (fingerprint) => invoke<SecuritySnapshot>("untrust_peer", { fingerprint }),
     },
     transfer: {
       download: (peerId, fileName) => startDownload([peerId], fileName),
@@ -299,14 +299,14 @@ export function installTauriBridge(): void {
       cancel: async (_taskId): Promise<TransferSnapshot> => unsupported("Transfer cancellation"),
       list: async () => [...transfers.values()].sort((a, b) => b.taskId.localeCompare(a.taskId)),
       listResumable: async (_promptForDirectory?: boolean): Promise<ResumableDownloadSnapshot[]> => [],
-      resume: async (_taskId, _peerIds) => unsupported("Resumable LAN downloads"),
+      resume: async (_taskId, _peerIds) => unsupported<DownloadAccepted>("Resumable LAN downloads"),
     },
     uploadTransfers: {
       list: async (): Promise<UploadTransferSnapshot[]> => [],
-      cancel: async (_transferId, _peerId) => unsupported("Outgoing upload cancellation"),
+      cancel: async (_transferId, _peerId) => unsupported<UploadTransferSnapshot>("Outgoing upload cancellation"),
     },
     internet: {
-      openSharedFile: async (_fileName) => unsupported("Internet file sending"),
+      openSharedFile: async (_fileName) => unsupported("Internet file sending") as Promise<never>,
       getResumeOffset: async (_input) => unsupported("Internet transfer resume"),
       readSharedFileChunk: async (_input) => unsupported("Internet file sending"),
       closeSharedFile: async (_handleId) => unsupported("Internet file sending cleanup"),
