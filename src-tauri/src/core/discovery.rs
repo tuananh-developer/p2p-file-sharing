@@ -13,7 +13,7 @@ use tokio::{
     net::UdpSocket,
     sync::{RwLock, watch},
     task::JoinHandle,
-    time::{interval, MissedTickBehavior},
+    time::{MissedTickBehavior, interval},
 };
 use uuid::Uuid;
 
@@ -128,13 +128,17 @@ impl PeerDiscoveryService {
             return Err("Device name must contain 1 to 64 printable characters.".to_owned());
         }
         if port == 0 {
-            return Err("The peer listener must have a valid TCP port before discovery starts.".to_owned());
+            return Err(
+                "The peer listener must have a valid TCP port before discovery starts.".to_owned(),
+            );
         }
 
         let socket = Arc::new(
             UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT))
                 .await
-                .map_err(|error| format!("Could not bind LAN discovery UDP port {DISCOVERY_PORT}: {error}"))?,
+                .map_err(|error| {
+                    format!("Could not bind LAN discovery UDP port {DISCOVERY_PORT}: {error}")
+                })?,
         );
         socket
             .set_broadcast(true)
@@ -308,9 +312,7 @@ fn broadcast_addresses() -> Vec<SocketAddr> {
                     IfAddr::V6(_) => None,
                 }
             })
-            .filter(|address| {
-                *address != Ipv4Addr::UNSPECIFIED && *address != Ipv4Addr::BROADCAST
-            })
+            .filter(|address| *address != Ipv4Addr::UNSPECIFIED && *address != Ipv4Addr::BROADCAST)
             .map(|address| SocketAddr::V4(SocketAddrV4::new(address, DISCOVERY_PORT)))
             .collect::<Vec<_>>()
     } else {
@@ -341,7 +343,10 @@ async fn announce(socket: &UdpSocket, identity: &DiscoveryIdentity, app: &AppHan
 
     for address in broadcast_addresses() {
         if let Err(error) = socket.send_to(&packet, address).await {
-            publish_error(app, format!("Could not broadcast LAN announcement: {error}"));
+            publish_error(
+                app,
+                format!("Could not broadcast LAN announcement: {error}"),
+            );
         }
     }
 }
@@ -417,10 +422,7 @@ async fn record_announcement(
     }
 }
 
-async fn expire_stale_peers(
-    peers: &RwLock<HashMap<String, DiscoveredPeerEntry>>,
-    app: &AppHandle,
-) {
+async fn expire_stale_peers(peers: &RwLock<HashMap<String, DiscoveredPeerEntry>>, app: &AppHandle) {
     let now = Instant::now();
     let removed = {
         let mut guard = peers.write().await;
@@ -434,10 +436,7 @@ async fn expire_stale_peers(
     }
 }
 
-async fn publish_snapshot(
-    peers: &RwLock<HashMap<String, DiscoveredPeerEntry>>,
-    app: &AppHandle,
-) {
+async fn publish_snapshot(peers: &RwLock<HashMap<String, DiscoveredPeerEntry>>, app: &AppHandle) {
     let mut snapshots = peers
         .read()
         .await
@@ -450,13 +449,19 @@ async fn publish_snapshot(
             .then_with(|| left.host.cmp(&right.host))
     });
 
-    if let Err(error) = app.emit("peerDiscoveryChanged", serde_json::json!({ "peers": snapshots })) {
+    if let Err(error) = app.emit(
+        "peerDiscoveryChanged",
+        serde_json::json!({ "peers": snapshots }),
+    ) {
         eprintln!("Could not publish LAN discovery update: {error}");
     }
 }
 
 fn publish_error(app: &AppHandle, message: String) {
-    if let Err(error) = app.emit("peerDiscoveryError", serde_json::json!({ "message": message })) {
+    if let Err(error) = app.emit(
+        "peerDiscoveryError",
+        serde_json::json!({ "message": message }),
+    ) {
         eprintln!("Could not publish LAN discovery error: {error}");
     }
 }
