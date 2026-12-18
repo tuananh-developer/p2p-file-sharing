@@ -530,5 +530,19 @@ mod tests {
 
         let invalid_port = DiscoveryAnnouncement { port: 0, ..base };
         assert_eq!(invalid_port.validate(&local_peer_id), None);
+
+        let unicode_name = DiscoveryAnnouncement {
+            peer_id: Uuid::new_v4().to_string(),
+            device_name: "Đ".repeat(64),
+            ..DiscoveryAnnouncement {
+                protocol: "p2p-file-sharing".to_owned(),
+                version: 1,
+                message_type: "announce".to_owned(),
+                peer_id: Uuid::new_v4().to_string(),
+                device_name: "valid".to_owned(),
+                port: 37_611,
+            }
+        };
+        assert!(unicode_name.validate(&local_peer_id).is_some());
     }
 }
