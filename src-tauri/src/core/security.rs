@@ -725,7 +725,7 @@ fn persist_private_file_initial(path: &Path, contents: &[u8]) -> io::Result<()> 
 }
 
 fn io_error(context: &str, error: impl std::fmt::Display) -> io::Error {
-    io::Error::new(ErrorKind::Other, format!("{context}: {error}"))
+    io::Error::other(format!("{context}: {error}"))
 }
 
 #[cfg(unix)]
@@ -881,7 +881,10 @@ mod tests {
         );
         assert!(
             verifier
-                .verify_peer_chain(&trusted_certificate, &[trusted_certificate.clone()])
+                .verify_peer_chain(
+                    &trusted_certificate,
+                    std::slice::from_ref(&trusted_certificate),
+                )
                 .is_err()
         );
 
