@@ -1,7 +1,7 @@
 use serde::Serialize;
 use tauri::{AppHandle, State};
 
-use crate::{core::discovery::DiscoveredPeerSnapshot, AppState};
+use crate::{AppState, core::discovery::DiscoveredPeerSnapshot};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,7 +51,12 @@ pub async fn update_lan_discovery_device_name(
     device_name: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    state.discovery.lock().await.update_device_name(device_name).await
+    state
+        .discovery
+        .lock()
+        .await
+        .update_device_name(device_name)
+        .await
 }
 
 #[tauri::command]
