@@ -954,7 +954,9 @@ async fn read_loop(
             }
         };
 
-        match frame.get("type").and_then(Value::as_str) {
+        // Copy the type before matching so branches can move the owned frame.
+        let frame_type = frame.get("type").and_then(Value::as_str).map(str::to_owned);
+        match frame_type.as_deref() {
             Some(RESPONSE) => {
                 let Some(request_id) = frame
                     .get("requestId")
@@ -1343,7 +1345,6 @@ mod tests {
         let server_a = security_a.server_tls_config().expect("A TLS server config");
         let server_b = security_b.server_tls_config().expect("B TLS server config");
         let client_a = security_a.client_tls_config().expect("A TLS client config");
-        let client_b = security_b.client_tls_config().expect("B TLS client config");
 
         let mut peer_a = PeerService::new(service_a);
         let mut peer_b = PeerService::new(service_b);
