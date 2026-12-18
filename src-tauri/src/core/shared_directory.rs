@@ -361,4 +361,50 @@ mod tests {
         assert!(!is_safe_file_name("bad\nname.txt"));
         assert!(!is_safe_file_name(""));
     }
+    #[test]
+    fn computes_file_metadata_and_reads_only_bounded_ranges() {
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let root = temporary.path().join("shared");
+        fs::create_dir(&root).expect("create shared directory");
+        fs::write(root.join("hello.txt"), b"hello world").expect("write shared file");
+
+        let mut service = SharedDirectoryService::default();
+        service
+            .set_directory(root.to_string_lossy().into_owned())
+            .expect("select shared directory");
+
+        let metadata = service
+            .file_metadata("hello.txt")
+            .expect("read file metadata");
+        assert_eq!(metadata.file_name, "hello.txt");
+        assert_eq!(metadata.size, 11);
+        assert_eq!(metadata.sha256, "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9");
+
+        assert_eq!(service.read_file_range("hello.txt", 6, 5).unwrap(), b"world");
+        assert!(service.read_file_range("hello.txt", 10, 2).is_err());
+        assert!(service.read_file_range("hello.txt", 0, MAX_FILE_CHUNK_BYTES + 1).is_err());
+        assert!(service.read_file_range("../outside.txt", 0, 1).is_err());
+    }
+
+    #[test]
+    fn does_not_follow_a_symlink_when_reading_a_file_range() {
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let root = temporary.path().join("shared");
+        fs::create_dir(&root).expect("create shared directory");
+        let outside = temporary.path().join("outside.txt");
+        fs::write(&outside, b"outside").expect("write outside file");
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("linked.txt"))
+            .expect("create symlink");
+
+        let mut service = SharedDirectoryService::default();
+        service
+            .set_directory(root.to_string_lossy().into_owned())
+            .expect("select shared directory");
+
+        #[cfg(unix)]
+        assert!(service.read_file_range("linked.txt", 0, 1).is_err());
+    }
+
 }
