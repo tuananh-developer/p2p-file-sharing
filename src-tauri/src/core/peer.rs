@@ -223,6 +223,23 @@ impl PeerService {
         DEFAULT_LISTENING_PORT
     }
 
+    pub fn set_device_name(&mut self, value: String) -> Result<String, String> {
+        let device_name = value.trim();
+        if device_name.is_empty()
+            || device_name.encode_utf16().count() > 64
+            || device_name.chars().any(char::is_control)
+        {
+            return Err("Device name must contain 1 to 64 printable characters.".to_owned());
+        }
+
+        self.device_name = device_name.to_owned();
+        Ok(self.device_name.clone())
+    }
+
+    pub fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
     pub async fn start(
         &mut self,
         bind_address: Option<String>,
