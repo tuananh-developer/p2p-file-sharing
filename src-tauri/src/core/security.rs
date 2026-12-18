@@ -12,12 +12,12 @@ use rcgen::{
     KeyUsagePurpose, PKCS_RSA_SHA256, PublicKeyData, RsaKeySize,
 };
 use rustls::{
+    CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, Error as TlsError,
+    HandshakeSignatureValid, ServerConfig, SignatureScheme,
     client::danger::{ServerCertVerified, ServerCertVerifier},
     crypto::CryptoProvider,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
     server::danger::{ClientCertVerified, ClientCertVerifier},
-    CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, Error as TlsError,
-    HandshakeSignatureValid, ServerConfig, SignatureScheme,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
