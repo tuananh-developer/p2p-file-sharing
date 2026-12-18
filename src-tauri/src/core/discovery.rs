@@ -89,6 +89,7 @@ struct DiscoveredPeerEntry {
     last_published: Instant,
 }
 
+#[derive(Default)]
 pub struct PeerDiscoveryService {
     identity: Option<DiscoveryIdentity>,
     socket: Option<Arc<UdpSocket>>,
@@ -96,19 +97,6 @@ pub struct PeerDiscoveryService {
     tasks: Vec<JoinHandle<()>>,
     peers: Arc<RwLock<HashMap<String, DiscoveredPeerEntry>>>,
     app: Option<AppHandle>,
-}
-
-impl Default for PeerDiscoveryService {
-    fn default() -> Self {
-        Self {
-            identity: None,
-            socket: None,
-            stop_signal: None,
-            tasks: Vec::new(),
-            peers: Arc::new(RwLock::new(HashMap::new())),
-            app: None,
-        }
-    }
 }
 
 impl PeerDiscoveryService {
@@ -296,7 +284,7 @@ impl PeerDiscoveryService {
 
 fn is_safe_device_name(value: &str) -> bool {
     let name = value.trim();
-    !name.is_empty() && name.len() <= 64 && !name.chars().any(char::is_control)
+    !name.is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control)
 }
 
 fn broadcast_addresses() -> Vec<SocketAddr> {
