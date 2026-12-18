@@ -1,0 +1,28 @@
+[package]
+name = "p2p-file-sharing"
+version = "1.0.0"
+description = "Native Rust peer-to-peer file sharing desktop application"
+authors = ["tuananh-developer"]
+edition = "2024"
+rust-version = "1.85"
+
+[lib]
+name = "p2p_file_sharing_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+if-addrs = "0.16"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
