@@ -153,7 +153,7 @@ impl PeerDiscoveryService {
         let receive_socket = Arc::clone(&socket);
         let receive_peers = Arc::clone(&peers);
         let receive_identity = identity.clone();
-        let mut receive_stop = stop_rx.clone();
+        let receive_events = events.clone();
         let mut receive_stop = stop_rx.clone();
         self.tasks.push(tokio::spawn(async move {
             let mut buffer = [0_u8; MAX_DATAGRAM_BYTES + 1];
@@ -176,7 +176,10 @@ impl PeerDiscoveryService {
                                 ).await;
                             }
                             Err(error) => {
-                                publish_error(&receive_events, format!("LAN discovery receive failed: {error}"));
+                                publish_error(
+                                    &receive_events,
+                                    format!("LAN discovery receive failed: {error}"),
+                                );
                                 break;
                             }
                         }
@@ -187,7 +190,7 @@ impl PeerDiscoveryService {
 
         let announce_socket = Arc::clone(&socket);
         let announce_identity = identity.clone();
-        let mut announce_stop = stop_rx.clone();
+        let announce_events = events.clone();
         let mut announce_stop = stop_rx.clone();
         self.tasks.push(tokio::spawn(async move {
             let mut ticker = interval(ANNOUNCE_INTERVAL);
@@ -207,7 +210,7 @@ impl PeerDiscoveryService {
         }));
 
         let expiry_peers = Arc::clone(&peers);
-        let mut expiry_stop = stop_rx;
+        let expiry_events = events.clone();
         let mut expiry_stop = stop_rx;
         self.tasks.push(tokio::spawn(async move {
             let mut ticker = interval(ANNOUNCE_INTERVAL);
