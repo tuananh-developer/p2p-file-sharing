@@ -81,8 +81,14 @@ impl SecurityContext {
             restrict_file_permissions(&certificate_path)?;
             (private_key_der, certificate_der)
         } else {
-            let key_pair = KeyPair::generate_rsa_for(&PKCS_RSA_SHA256, RsaKeySize::_3072)
-                .map_err(|error| io_error("Could not generate a persistent RSA-3072 peer identity", error))?;
+            let key_pair = KeyPair::generate_rsa_for(&PKCS_RSA_SHA256, RsaKeySize::_3072).map_err(
+                |error| {
+                    io_error(
+                        "Could not generate a persistent RSA-3072 peer identity",
+                        error,
+                    )
+                },
+            )?;
             let certificate_der = generate_certificate(&key_pair)?;
             let private_key_der = key_pair.serialize_der();
 
@@ -224,8 +230,12 @@ fn validate_identity(private_key_der: &[u8], certificate_der: &[u8]) -> io::Resu
     let key_pair = KeyPair::try_from(private_key_der)
         .map_err(|error| io_error("The saved peer private key is invalid", error))?;
 
-    let (remaining, certificate) = X509Certificate::from_der(certificate_der)
-        .map_err(|error| io::Error::new(ErrorKind::InvalidData, format!("The saved peer certificate is invalid: {error}")))?;
+    let (remaining, certificate) = X509Certificate::from_der(certificate_der).map_err(|error| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            format!("The saved peer certificate is invalid: {error}"),
+        )
+    })?;
     if !remaining.is_empty() {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
@@ -245,20 +255,19 @@ fn validate_identity(private_key_der: &[u8], certificate_der: &[u8]) -> io::Resu
             "The saved peer certificate is not currently valid.",
         ));
     }
-    if certificate
-        .verify_signature(None)
-        .is_err()
-    {
+    if certificate.verify_signature(None).is_err() {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             "The saved peer certificate has an invalid self-signature.",
         ));
     }
 
-    let public_key = certificate
-        .public_key()
-        .parsed()
-        .map_err(|error| io::Error::new(ErrorKind::InvalidData, format!("The saved peer public key is invalid: {error}")))?;
+    let public_key = certificate.public_key().parsed().map_err(|error| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            format!("The saved peer public key is invalid: {error}"),
+        )
+    })?;
     match public_key {
         x509_parser::public_key::PublicKey::RSA(rsa) if rsa.key_size() == 3072 => {}
         x509_parser::public_key::PublicKey::RSA(_) => {
@@ -306,14 +315,8 @@ pub fn normalize_fingerprint(value: &str) -> Result<String, String> {
         .collect::<String>()
         .to_ascii_uppercase();
 
-    if normalized.len() != 64
-        || !normalized
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Err(
-            "Fingerprint must contain exactly 64 hexadecimal characters.".to_owned(),
-        );
+    if normalized.len() != 64 || !normalized.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("Fingerprint must contain exactly 64 hexadecimal characters.".to_owned());
     }
 
     let mut formatted = String::with_capacity(95);
@@ -334,8 +337,12 @@ fn load_trusted_fingerprints(path: &Path) -> io::Result<BTreeSet<String>> {
     reject_symlink(path)?;
 
     let bytes = read_bounded(path, MAX_TRUST_STORE_BYTES)?;
-    let content = String::from_utf8(bytes)
-        .map_err(|error| io::Error::new(ErrorKind::InvalidData, format!("The trusted-peer store is not UTF-8: {error}")))?;
+    let content = String::from_utf8(bytes).map_err(|error| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            format!("The trusted-peer store is not UTF-8: {error}"),
+        )
+    })?;
     let mut fingerprints = BTreeSet::new();
 
     for line in content.lines() {
@@ -356,7 +363,10 @@ fn persist_trusted_fingerprints(path: &Path, fingerprints: &BTreeSet<String>) ->
     let content = if fingerprints.is_empty() {
         String::new()
     } else {
-        format!("{}\n", fingerprints.iter().cloned().collect::<Vec<_>>().join("\n"))
+        format!(
+            "{}\n",
+            fingerprints.iter().cloned().collect::<Vec<_>>().join("\n")
+        )
     };
     persist_private_file(path, content.as_bytes())
 }
@@ -374,13 +384,19 @@ fn reject_symlink(path: &Path) -> io::Result<()> {
     if metadata.file_type().is_symlink() {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
-            format!("Peer security file must not be a symbolic link: {}", path.display()),
+            format!(
+                "Peer security file must not be a symbolic link: {}",
+                path.display()
+            ),
         ));
     }
     if !metadata.is_file() {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
-            format!("Peer security path is not a regular file: {}", path.display()),
+            format!(
+                "Peer security path is not a regular file: {}",
+                path.display()
+            ),
         ));
     }
     Ok(())
@@ -392,7 +408,11 @@ fn read_bounded(path: &Path, maximum: u64) -> io::Result<Vec<u8>> {
     if metadata.len() > maximum {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
-            format!("Peer security file exceeds its {} byte limit: {}", maximum, path.display()),
+            format!(
+                "Peer security file exceeds its {} byte limit: {}",
+                maximum,
+                path.display()
+            ),
         ));
     }
     fs::read(path)
@@ -400,7 +420,10 @@ fn read_bounded(path: &Path, maximum: u64) -> io::Result<Vec<u8>> {
 
 fn persist_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
-        io::Error::new(ErrorKind::InvalidInput, "Peer security file has no parent directory.")
+        io::Error::new(
+            ErrorKind::InvalidInput,
+            "Peer security file has no parent directory.",
+        )
     })?;
     fs::create_dir_all(parent)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
@@ -420,14 +443,19 @@ fn persist_private_file_initial(path: &Path, contents: &[u8]) -> io::Result<()> 
     }
 
     let parent = path.parent().ok_or_else(|| {
-        io::Error::new(ErrorKind::InvalidInput, "Peer security file has no parent directory.")
+        io::Error::new(
+            ErrorKind::InvalidInput,
+            "Peer security file has no parent directory.",
+        )
     })?;
     fs::create_dir_all(parent)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     restrict_open_file_permissions(temporary.as_file())?;
     temporary.write_all(contents)?;
     temporary.as_file().sync_all()?;
-    temporary.persist_noclobber(path).map_err(|error| error.error)?;
+    temporary
+        .persist_noclobber(path)
+        .map_err(|error| error.error)?;
     restrict_file_permissions(path)
 }
 
@@ -503,9 +531,12 @@ mod tests {
         let other = "01-23-45-67-89-ab-cd-ef-01-23-45-67-89-ab-cd-ef-01-23-45-67-89-ab-cd-ef-01-23-45-67-89-ab-cd-ef";
 
         let snapshot = security.trust_fingerprint(other).expect("trust peer");
-        assert_eq!(snapshot.trusted_fingerprints, vec![
-            "01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF"
-        ]);
+        assert_eq!(
+            snapshot.trusted_fingerprints,
+            vec![
+                "01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF"
+            ]
+        );
         assert!(security.is_trusted_fingerprint(other));
 
         let duplicate = security.trust_fingerprint(other).expect("trust duplicate");
