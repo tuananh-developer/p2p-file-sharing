@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::core::{
     protocol::{
-        self, CLOSE_ACKNOWLEDGED, CLOSE_CONNECTION, FILE_CHUNK, FILE_END, HANDSHAKE,
+        self, CLOSE_ACKNOWLEDGED, CLOSE_CONNECTION, FILE_CHUNK, FILE_END,
         PROTOCOL_VERSION, REQUEST, REQUEST_FILE,
         REQUEST_FILE_INFO, REQUEST_FILE_LIST, REQUEST_FILE_RANGE, RESPONSE, TRANSFER_STATUS,
     },
@@ -177,9 +177,7 @@ impl ActivePeer {
     }
 
     async fn shutdown(&self) {
-        if let Ok(frame) = protocol::close_connection() {
-            let _ = self.write_value(&frame).await;
-        }
+        let _ = self.write_value(&protocol::close_connection()).await;
         let mut writer = self.writer.lock().await;
         let _ = tokio::io::AsyncWriteExt::shutdown(&mut *writer).await;
     }
@@ -772,15 +770,7 @@ async fn read_loop(
             Some(FILE_CHUNK | FILE_END) => {
                 // Download receivers are added in the next migration slice.
             }
-            _ => {
-                let _ = send_error(
-                    &connection,
-                    "",
-                    "INVALID_FRAME",
-                    "The peer sent an unsupported protocol frame.",
-                )
-                .await;
-            }
+            _ => break,
         }
     }
 
