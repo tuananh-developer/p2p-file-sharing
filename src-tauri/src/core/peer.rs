@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::core::{
     protocol::{
         self, CLOSE_ACKNOWLEDGED, CLOSE_CONNECTION, FILE_CHUNK, FILE_END, HANDSHAKE,
-        HANDSHAKE_ACCEPTED, MAX_FRAME_BYTES, PROTOCOL_VERSION, REQUEST, REQUEST_FILE,
+        PROTOCOL_VERSION, REQUEST, REQUEST_FILE,
         REQUEST_FILE_INFO, REQUEST_FILE_LIST, REQUEST_FILE_RANGE, RESPONSE, TRANSFER_STATUS,
     },
     security::SecurityContext,
@@ -222,9 +222,6 @@ impl PeerService {
                 return Ok(snapshot.clone());
             }
         }
-        if port == 0 && port != DEFAULT_LISTENING_PORT {
-            // Port zero is deliberately allowed for an ephemeral listener.
-        }
         let bind_address = bind_address
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| "0.0.0.0".to_owned());
@@ -419,6 +416,7 @@ impl PeerService {
             .0
             .peer_addr()
             .map_err(|error| format!("Could not inspect remote peer address: {error}"))?;
+        let (reader, writer) = split(Box::new(tls) as BoxedPeerStream);
         let connection = Arc::new(ActivePeer::new(
             RemotePeerSnapshot {
                 peer_id: remote.peer_id.to_string(),
@@ -429,25 +427,31 @@ impl PeerService {
                 connected_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
                 device_name: remote.device_name,
             },
-            split(Box::new(tls)).1,
+            writer,
         ));
         let snapshot = connection.snapshot().await;
-        {
+        let inserted = {
             let mut peers = self.connections.write().await;
-            if let Some(existing) = peers.get(&remote.peer_id) {
+            if peers.contains_key(&remote.peer_id) {
+                false
+            } else {
+                peers.insert(remote.peer_id, Arc::clone(&connection));
+                true
+            }
+        };
+        if !inserted {
+            let existing = self.connections.read().await.get(&remote.peer_id).cloned();
+            if let Some(existing) = existing {
                 return Ok(existing.snapshot().await);
             }
-            peers.insert(remote.peer_id, Arc::clone(&connection));
+            return Err("A peer connection was created concurrently.".to_owned());
         }
 
-        let (reader, _unused_writer) = {
-            // split() must happen once; reconnect the reader half from the owned
-            // TLS stream is impossible, so the stream is split before insertion.
-            // The active peer constructor below is used by the refactored path.
-            unreachable!("peer stream split is replaced by ActivePeer::from_tls below")
-        };
-        drop(reader);
-        drop(_unused_writer);
+        let connections = Arc::clone(&self.connections);
+        let shared_directory = Arc::clone(&self.shared_directory);
+        tokio::spawn(async move {
+            read_loop(reader, connection, remote.peer_id, connections, shared_directory).await;
+        });
         Ok(snapshot)
     }
 
@@ -780,7 +784,6 @@ async fn read_loop(
         }
     }
 
-    let _ = connection.snapshot.write().await.status.clone();
     let mut peers = connections.write().await;
     if peers.get(&peer_id).is_some_and(|active| Arc::ptr_eq(active, &connection)) {
         peers.remove(&peer_id);
@@ -1001,23 +1004,3 @@ async fn stream_shared_file(
     }
 }
 
-async fn open_client_connection(
-    host: &str,
-    port: u16,
-    security: &SecurityContext,
-) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
-    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
-        .await
-        .map_err(|_| "TCP connection to the peer timed out.".to_owned())?
-        .map_err(|error| format!("Could not connect to {host}:{port}: {error}"))?;
-    let config = security
-        .client_tls_config()
-        .map_err(|error| format!("Could not initialize TLS peer client: {error}"))?;
-    let connector = TlsConnector::from(config);
-    let server_name = rustls::pki_types::ServerName::try_from("p2p-peer".to_owned())
-        .map_err(|error| format!("Could not create peer TLS server name: {error}"))?;
-    timeout(HANDSHAKE_TIMEOUT, connector.connect(server_name, tcp))
-        .await
-        .map_err(|_| "TLS 1.3 mutual authentication timed out.".to_owned())?
-        .map_err(|error| format!("TLS 1.3 peer authentication failed: {error}"))
-}
