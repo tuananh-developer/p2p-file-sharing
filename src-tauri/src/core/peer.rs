@@ -728,6 +728,13 @@ impl PeerService {
             }
         };
 
+        let task_peer_id = remote_peer_id.to_string();
+        let progress_context = DownloadProgressContext {
+            task_id: &task_id,
+            peer_id: &task_peer_id,
+            file_name,
+        };
+
         publish_download_progress(
             progress_events.as_ref(),
             &progress_context,
@@ -751,12 +758,6 @@ impl PeerService {
         let mut expected_sequence = 0_u64;
         let mut last_progress_bytes = 0_u64;
         let mut last_progress_at = Instant::now();
-        let task_peer_id = remote_peer_id.to_string();
-        let progress_context = DownloadProgressContext {
-            task_id: &task_id,
-            peer_id: &task_peer_id,
-            file_name,
-        };
 
         let transfer_result = async {
             loop {
