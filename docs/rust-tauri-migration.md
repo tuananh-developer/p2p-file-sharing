@@ -8,9 +8,8 @@ not close PR #33.
 
 | Layer | Target | Responsibility |
 |---|---|---|
-| Desktop shell | Tauri 2 | Window lifecycle, native dialogs, permissions and packaging |
+| Desktop shell / adapter | Tauri 2 | Window lifecycle, native directory dialogs, capabilities, command/event translation and packaging |
 | Frontend | Existing React 19 + TypeScript + Vite | UI and typed application API client; Internet WebRTC is not yet enabled in the Tauri build |
-| Desktop adapter | Tauri 2 | Window lifecycle, native directory dialogs, command/event translation and packaging |
 | Native core | Framework-neutral Rust modules | Peer lifecycle, UDP discovery, TLS 1.3, peer protocol, shared catalog, verified single-source LAN download and persistent settings |
 | Internet signaling | Existing Cloudflare Worker / optional TURN | SDP, ICE and session coordination only |
 
