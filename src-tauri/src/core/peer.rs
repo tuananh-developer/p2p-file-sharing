@@ -279,26 +279,21 @@ impl PeerService {
             .local_addr()
             .map_err(|error| format!("Could not inspect the peer listener address: {error}"))?
             .port();
-        let acceptor = TlsAcceptor::from(server_config);
         let peer_id = Uuid::new_v4();
         let (shutdown, shutdown_rx) = watch::channel(false);
-        let connections = Arc::clone(&self.connections);
-        let shared_directory = Arc::clone(&self.shared_directory);
         *self.device_name.write().await = device_name;
-        let local_device_name = Arc::clone(&self.device_name);
+
+        let listener_context = IncomingPeerContext {
+            acceptor: TlsAcceptor::from(server_config),
+            local_peer_id: peer_id,
+            local_port: actual_port,
+            device_name: Arc::clone(&self.device_name),
+            connections: Arc::clone(&self.connections),
+            shared_directory: Arc::clone(&self.shared_directory),
+        };
 
         let task = tokio::spawn(async move {
-            accept_loop(
-                listener,
-                acceptor,
-                peer_id,
-                actual_port,
-                local_device_name,
-                connections,
-                shared_directory,
-                shutdown_rx,
-            )
-            .await;
+            accept_loop(listener, listener_context, shutdown_rx).await;
         });
 
         let snapshot = PeerSnapshot {
@@ -457,11 +452,12 @@ impl PeerService {
         let snapshot = connection.snapshot().await;
         let inserted = {
             let mut peers = self.connections.write().await;
-            if peers.contains_key(&remote.peer_id) {
-                false
-            } else {
-                peers.insert(remote.peer_id, Arc::clone(&connection));
-                true
+            match peers.entry(remote.peer_id) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(Arc::clone(&connection));
+                    true
+                }
+                std::collections::hash_map::Entry::Occupied(_) => false,
             }
         };
         if !inserted {
@@ -828,14 +824,19 @@ impl PeerService {
     }
 }
 
-async fn accept_loop(
-    listener: TcpListener,
+#[derive(Clone)]
+struct IncomingPeerContext {
     acceptor: TlsAcceptor,
     local_peer_id: Uuid,
     local_port: u16,
     device_name: Arc<RwLock<String>>,
     connections: Arc<RwLock<HashMap<Uuid, Arc<ActivePeer>>>>,
     shared_directory: Arc<RwLock<SharedDirectoryService>>,
+}
+
+async fn accept_loop(
+    listener: TcpListener,
+    context: IncomingPeerContext,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut tasks = JoinSet::new();
@@ -849,21 +850,9 @@ async fn accept_loop(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, address)) => {
-                        let acceptor = acceptor.clone();
-                        let connections = Arc::clone(&connections);
-                        let shared_directory = Arc::clone(&shared_directory);
-                        let device_name = Arc::clone(&device_name);
+                        let context = context.clone();
                         tasks.spawn(async move {
-                            let _ = handle_incoming(
-                                stream,
-                                address,
-                                acceptor,
-                                local_peer_id,
-                                local_port,
-                                device_name,
-                                connections,
-                                shared_directory,
-                            ).await;
+                            let _ = handle_incoming(stream, address, context).await;
                         });
                     }
                     Err(error) => {
@@ -882,14 +871,9 @@ async fn accept_loop(
 async fn handle_incoming(
     stream: TcpStream,
     remote_address: SocketAddr,
-    acceptor: TlsAcceptor,
-    local_peer_id: Uuid,
-    local_port: u16,
-    device_name: Arc<RwLock<String>>,
-    connections: Arc<RwLock<HashMap<Uuid, Arc<ActivePeer>>>>,
-    shared_directory: Arc<RwLock<SharedDirectoryService>>,
+    context: IncomingPeerContext,
 ) -> Result<(), String> {
-    let mut tls = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
+    let mut tls = timeout(HANDSHAKE_TIMEOUT, context.acceptor.accept(stream))
         .await
         .map_err(|_| "Incoming TLS handshake timed out.".to_owned())?
         .map_err(|error| format!("Incoming TLS authentication failed: {error}"))?;
@@ -908,12 +892,12 @@ async fn handle_incoming(
         }
     };
 
-    if remote.peer_id == local_peer_id {
+    if remote.peer_id == context.local_peer_id {
         let _ = protocol::write_frame(&mut tls, &protocol::handshake_rejected("SELF_CONNECTION")).await;
         return Err("Rejected a connection from this device's own peer ID.".to_owned());
     }
 
-    if connections.read().await.contains_key(&remote.peer_id) {
+    if context.connections.read().await.contains_key(&remote.peer_id) {
         let _ = protocol::write_frame(
             &mut tls,
             &protocol::handshake_rejected("DUPLICATE_CONNECTION"),
@@ -922,8 +906,12 @@ async fn handle_incoming(
         return Err("Rejected a duplicate peer connection.".to_owned());
     }
 
-    let device_name = device_name.read().await.clone();
-    let accepted = protocol::handshake_accepted(local_peer_id, local_port, &device_name)
+    let device_name = context.device_name.read().await.clone();
+    let accepted = protocol::handshake_accepted(
+        context.local_peer_id,
+        context.local_port,
+        &device_name,
+    )
         .map_err(|error| error.to_string())?;
     protocol::write_frame(&mut tls, &accepted)
         .await
@@ -944,14 +932,25 @@ async fn handle_incoming(
     ));
 
     {
-        let mut peers = connections.write().await;
-        if peers.contains_key(&remote.peer_id) {
-            return Err("A connection to this peer was established concurrently.".to_owned());
+        let mut peers = context.connections.write().await;
+        match peers.entry(remote.peer_id) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(Arc::clone(&connection));
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {
+                return Err("A connection to this peer was established concurrently.".to_owned());
+            }
         }
-        peers.insert(remote.peer_id, Arc::clone(&connection));
     }
 
-    read_loop(reader, connection, remote.peer_id, connections, shared_directory).await;
+    read_loop(
+        reader,
+        connection,
+        remote.peer_id,
+        Arc::clone(&context.connections),
+        Arc::clone(&context.shared_directory),
+    )
+    .await;
     Ok(())
 }
 
