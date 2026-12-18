@@ -1012,7 +1012,7 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
 
-    fn shared_service(directory: &std::path::Path) -> Arc<RwLock<SharedDirectoryService>> {
+    fn shared_service(_directory: &std::path::Path) -> Arc<RwLock<SharedDirectoryService>> {
         Arc::new(RwLock::new(SharedDirectoryService::default()))
     }
 
