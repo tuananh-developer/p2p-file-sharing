@@ -15,7 +15,10 @@
     "build:renderer": "vite build",
     "build": "pnpm run typecheck && pnpm run build:electron && pnpm run build:renderer",
     "test": "pnpm run build:electron && node --test tests/*.test.mjs",
-    "package:linux": "pnpm run build && electron-builder --linux dir"
+    "package:linux": "pnpm run build && electron-builder --linux dir",
+    "dev:renderer": "vite --host 127.0.0.1",
+    "tauri:dev": "cargo tauri dev",
+    "tauri:build": "cargo tauri build"
   },
   "dependencies": {
     "react": "19.3.1",
