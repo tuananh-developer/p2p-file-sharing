@@ -1464,6 +1464,33 @@ mod tests {
     }
 
     #[test]
+    fn download_progress_events_keep_the_frontend_task_identity() {
+        let (events, mut receiver) = broadcast::channel(4);
+        let context = DownloadProgressContext {
+            task_id: "task-123",
+            peer_id: "peer-456",
+            file_name: "archive.zip",
+        };
+
+        publish_download_progress(
+            Some(&events),
+            &context,
+            "TRANSFERRING",
+            512 * 1024,
+            2 * 1024 * 1024,
+            "Receiving file data.",
+        );
+
+        let progress = receiver.try_recv().expect("download progress event");
+        assert_eq!(progress.task_id, "task-123");
+        assert_eq!(progress.peer_id, "peer-456");
+        assert_eq!(progress.file_name, "archive.zip");
+        assert_eq!(progress.status, "TRANSFERRING");
+        assert_eq!(progress.received_bytes, 512 * 1024);
+        assert_eq!(progress.total_bytes, 2 * 1024 * 1024);
+    }
+
+    #[test]
     fn local_address_listing_respects_specific_bind_and_filters_unspecified_interfaces() {
         assert_eq!(
             local_peer_addresses(IpAddr::V4(Ipv4Addr::LOCALHOST)),
