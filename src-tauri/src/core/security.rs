@@ -5,9 +5,19 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use std::sync::Arc;
+
 use rcgen::{
     CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
     KeyUsagePurpose, PKCS_RSA_SHA256, PublicKeyData, RsaKeySize,
+};
+use rustls::{
+    client::danger::{ServerCertVerified, ServerCertVerifier},
+    crypto::CryptoProvider,
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
+    server::danger::{ClientCertVerified, ClientCertVerifier},
+    CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, Error as TlsError,
+    HandshakeSignatureValid, ServerConfig, SignatureScheme,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
