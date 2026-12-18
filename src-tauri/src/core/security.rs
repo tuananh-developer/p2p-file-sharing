@@ -848,8 +848,16 @@ mod tests {
         let trusted_certificate = CertificateDer::from(trusted_peer.certificate_der().to_vec());
         let untrusted_certificate = CertificateDer::from(untrusted_peer.certificate_der().to_vec());
 
-        assert!(verifier.verify_peer_chain(&trusted_certificate, &[]).is_ok());
-        assert!(verifier.verify_peer_chain(&untrusted_certificate, &[]).is_err());
+        assert!(
+            verifier
+                .verify_peer_chain(&trusted_certificate, &[])
+                .is_ok()
+        );
+        assert!(
+            verifier
+                .verify_peer_chain(&untrusted_certificate, &[])
+                .is_err()
+        );
         assert!(
             verifier
                 .verify_peer_chain(&trusted_certificate, &[trusted_certificate.clone()])
@@ -859,6 +867,7 @@ mod tests {
         // The local identity is never implicitly added to its own peer pin set.
         assert!(!local.is_trusted_fingerprint(local.local_fingerprint()));
     }
+
     #[test]
     fn builds_tls13_client_and_server_configs_after_bilateral_trust() {
         let (_local_directory, mut local) = temp_security_context();
@@ -892,13 +901,16 @@ mod tests {
             .trust_fingerprint(client_identity.local_fingerprint())
             .expect("server trusts client identity");
 
-        let client_config = client_identity.client_tls_config().expect("client TLS config");
-        let server_config = server_identity.server_tls_config().expect("server TLS config");
+        let client_config = client_identity
+            .client_tls_config()
+            .expect("client TLS config");
+        let server_config = server_identity
+            .server_tls_config()
+            .expect("server TLS config");
         let (client_io, server_io) = duplex(128 * 1024);
 
-        let server_task = tokio::spawn(async move {
-            TlsAcceptor::from(server_config).accept(server_io).await
-        });
+        let server_task =
+            tokio::spawn(async move { TlsAcceptor::from(server_config).accept(server_io).await });
         let server_name = ServerName::try_from("p2p-peer".to_owned()).expect("valid server name");
         let client_stream = TlsConnector::from(client_config)
             .connect(server_name, client_io)
@@ -909,8 +921,14 @@ mod tests {
             .await
             .expect("server task")
             .expect("TLS server handshake");
-        assert_eq!(client_stream.get_ref().1.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
-        assert_eq!(server_stream.get_ref().1.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
+        assert_eq!(
+            client_stream.get_ref().1.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(
+            server_stream.get_ref().1.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
     }
 
     #[tokio::test]
@@ -926,13 +944,16 @@ mod tests {
             .trust_fingerprint(server_identity.local_fingerprint())
             .expect("client trusts server identity");
 
-        let client_config = client_identity.client_tls_config().expect("client TLS config");
-        let server_config = server_identity.server_tls_config().expect("server TLS config");
+        let client_config = client_identity
+            .client_tls_config()
+            .expect("client TLS config");
+        let server_config = server_identity
+            .server_tls_config()
+            .expect("server TLS config");
         let (client_io, server_io) = duplex(128 * 1024);
 
-        let server_task = tokio::spawn(async move {
-            TlsAcceptor::from(server_config).accept(server_io).await
-        });
+        let server_task =
+            tokio::spawn(async move { TlsAcceptor::from(server_config).accept(server_io).await });
         let server_name = ServerName::try_from("p2p-peer".to_owned()).expect("valid server name");
         let client_result = TlsConnector::from(client_config)
             .connect(server_name, client_io)
@@ -944,5 +965,4 @@ mod tests {
             "mutual TLS must fail if the server does not trust the client's fingerprint"
         );
     }
-
 }
