@@ -25,6 +25,7 @@
   "bundle": {
     "active": false,
     "category": "Network",
-    "shortDescription": "Private peer-to-peer file sharing"
+    "shortDescription": "Private peer-to-peer file sharing",
+    "icon": []
   }
 }
