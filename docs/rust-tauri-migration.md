@@ -77,8 +77,10 @@ Implemented in Rust:
 - TLS 1.3-only mutual authentication with exact certificate fingerprint pins.
 - TCP peer listener on port 37611; Java protocol-v1 handshake, JSON Lines framing,
   bidirectional peer requests, file listing and search.
-- Shared-directory persistence in `~/.p2p-file-sharing/shared-directory.json`;
-  only canonical top-level regular files are exposed, symlinks are rejected.
+- Shared-directory persistence in `~/.p2p-file-sharing/shared-directory.json`
+  and device-name preferences in `device-name.json`; settings are atomically
+  written with owner-only POSIX permissions where supported. Only canonical
+  top-level regular files are exposed; symlinks are rejected.
 - Verified single-source LAN download with bounded chunks, safe destination
   handling, final SHA-256 verification and no-overwrite publication.
 - React uses the same `window.p2p` contract in Electron and Tauri; Tauri routes
