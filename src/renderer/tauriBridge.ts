@@ -117,6 +117,9 @@ async function startDownload(
   peerIds: string[],
   fileName: string,
 ): Promise<DownloadAccepted | null> {
+  ensureNativeEvents();
+  await nativeEventSetup;
+
   const candidates = [...new Set(peerIds.filter((peerId) => peerId.trim()))];
   const firstPeerId = candidates[0];
   if (!firstPeerId) {
