@@ -117,11 +117,15 @@ pub struct DownloadProgressSnapshot {
     pub detail: String,
 }
 
+struct DownloadProgressContext<'a> {
+    task_id: &'a str,
+    peer_id: &'a str,
+    file_name: &'a str,
+}
+
 fn publish_download_progress(
     events: Option<&broadcast::Sender<DownloadProgressSnapshot>>,
-    task_id: &str,
-    peer_id: &str,
-    file_name: &str,
+    context: &DownloadProgressContext<'_>,
     status: &str,
     received_bytes: u64,
     total_bytes: u64,
@@ -129,9 +133,9 @@ fn publish_download_progress(
 ) {
     if let Some(events) = events {
         let _ = events.send(DownloadProgressSnapshot {
-            task_id: task_id.to_owned(),
-            peer_id: peer_id.to_owned(),
-            file_name: file_name.to_owned(),
+            task_id: context.task_id.to_owned(),
+            peer_id: context.peer_id.to_owned(),
+            file_name: context.file_name.to_owned(),
             status: status.to_owned(),
             received_bytes,
             total_bytes,
@@ -726,9 +730,7 @@ impl PeerService {
 
         publish_download_progress(
             progress_events.as_ref(),
-            &task_id,
-            &remote_peer_id.to_string(),
-            file_name,
+            &progress_context,
             "TRANSFERRING",
             0,
             expected_size,
@@ -750,6 +752,11 @@ impl PeerService {
         let mut last_progress_bytes = 0_u64;
         let mut last_progress_at = Instant::now();
         let task_peer_id = remote_peer_id.to_string();
+        let progress_context = DownloadProgressContext {
+            task_id: &task_id,
+            peer_id: &task_peer_id,
+            file_name,
+        };
 
         let transfer_result = async {
             loop {
@@ -799,9 +806,7 @@ impl PeerService {
                         if should_publish {
                             publish_download_progress(
                                 progress_events.as_ref(),
-                                &task_id,
-                                &task_peer_id,
-                                file_name,
+                                &progress_context,
                                 "TRANSFERRING",
                                 received_bytes,
                                 expected_size,
@@ -877,9 +882,7 @@ impl PeerService {
         match &transfer_result {
             Ok(downloaded) => publish_download_progress(
                 progress_events.as_ref(),
-                &task_id,
-                &task_peer_id,
-                file_name,
+                &progress_context,
                 "COMPLETED",
                 downloaded.size,
                 expected_size,
@@ -887,9 +890,7 @@ impl PeerService {
             ),
             Err(error) => publish_download_progress(
                 progress_events.as_ref(),
-                &task_id,
-                &task_peer_id,
-                file_name,
+                &progress_context,
                 "FAILED",
                 received_bytes,
                 expected_size,
