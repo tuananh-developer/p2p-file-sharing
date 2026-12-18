@@ -56,6 +56,9 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Typecheck React and desktop adapters
+        run: pnpm run typecheck
+
       - name: Build React renderer
         run: pnpm run build:renderer
 
