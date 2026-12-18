@@ -23,7 +23,7 @@ fn write_placeholder_icon(path: &Path) -> std::io::Result<()> {
     // will be added with the product branding later.
     let mut scanlines = Vec::with_capacity(64 * (1 + 64 * 4));
     for _ in 0..64 {
-        scanlines.push(0); // PNG filter: None
+        scanlines.extend_from_slice(&[0]); // PNG filter: None
         for x in 0..64 {
             let (red, green, blue) = if (16..48).contains(&x) {
                 (38_u8, 105_u8, 72_u8)
