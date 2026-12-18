@@ -139,6 +139,21 @@ pub async fn list_remote_files(
 }
 
 #[tauri::command]
+pub async fn download_peer_file(
+    peer_id: String,
+    file_name: String,
+    destination_directory: String,
+    state: State<'_, AppState>,
+) -> Result<crate::core::peer::DownloadedFileSnapshot, String> {
+    state
+        .peer
+        .lock()
+        .await
+        .download_file(&peer_id, &file_name, &destination_directory)
+        .await
+}
+
+#[tauri::command]
 pub async fn search_peer_files(
     keyword: String,
     state: State<'_, AppState>,
