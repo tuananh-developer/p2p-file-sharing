@@ -893,34 +893,51 @@ async fn stream_shared_file(
         return;
     };
 
-    let metadata = match shared_directory.read().await.file_metadata(file_name) {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            let _ = send_error(&connection, &request_id, "FILE_UNAVAILABLE", &error).await;
-            return;
-        }
-    };
-
-    let (offset, length) = if is_range {
+    let (metadata, offset, length) = if is_range {
         let expected_size = payload.get("size").and_then(Value::as_u64);
         let expected_hash = payload.get("sha256").and_then(Value::as_str);
         let offset = payload.get("offset").and_then(Value::as_u64);
         let length = payload.get("length").and_then(Value::as_u64);
-        if expected_size != Some(metadata.size)
-            || expected_hash.is_none_or(|hash| !hash.eq_ignore_ascii_case(&metadata.sha256))
+        let actual_size = match shared_directory.read().await.file_size(file_name) {
+            Ok(size) => size,
+            Err(error) => {
+                let _ = send_error(&connection, &request_id, "FILE_UNAVAILABLE", &error).await;
+                return;
+            }
+        };
+        if expected_size != Some(actual_size)
+            || expected_hash.is_none_or(|hash| {
+                hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
             || offset.is_none()
             || length.is_none()
             || length.unwrap_or(0) == 0
             || length.unwrap_or(0) > MAX_FILE_RANGE_BYTES
-            || offset.unwrap_or(u64::MAX) > metadata.size
-            || length.unwrap_or(u64::MAX) > metadata.size.saturating_sub(offset.unwrap_or(0))
+            || offset.unwrap_or(u64::MAX) > actual_size
+            || length.unwrap_or(u64::MAX) > actual_size.saturating_sub(offset.unwrap_or(0))
         {
             let _ = send_error(&connection, &request_id, "FILE_CHANGED", "The source metadata no longer matches the requested range.").await;
             return;
         }
-        (offset.unwrap_or(0), length.unwrap_or(0))
+        (
+            crate::core::shared_directory::SharedFileMetadata {
+                file_name: file_name.to_owned(),
+                size: actual_size,
+                sha256: expected_hash.unwrap_or_default().to_ascii_lowercase(),
+            },
+            offset.unwrap_or(0),
+            length.unwrap_or(0),
+        )
     } else {
-        (0, metadata.size)
+        let metadata = match shared_directory.read().await.file_metadata(file_name) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                let _ = send_error(&connection, &request_id, "FILE_UNAVAILABLE", &error).await;
+                return;
+            }
+        };
+        let length = metadata.size;
+        (metadata, 0, length)
     };
 
     let response_data = if is_range {
