@@ -189,6 +189,8 @@ function App() {
   );
   const autoConnectAttempts = useRef<Map<string, number>>(new Map());
   const autoConnectNotices = useRef<Set<string>>(new Set());
+  const manuallyDisconnectedPeers = useRef<Set<string>>(new Set());
+  const autoSearchGeneration = useRef(0);
   const lastAutoSearchPeerKey = useRef("");
   const searchKeywordRef = useRef("");
   searchKeywordRef.current = keyword;
@@ -573,6 +575,8 @@ function App() {
       setPeer(snapshot);
       autoConnectAttempts.current.clear();
       autoConnectNotices.current.clear();
+      manuallyDisconnectedPeers.current.clear();
+      autoSearchGeneration.current += 1;
       lastAutoSearchPeerKey.current = "";
       setAutoNetworkMode(true);
       setKeyword("");
@@ -634,6 +638,8 @@ function App() {
       setAutoNetworkMode(false);
       autoConnectAttempts.current.clear();
       autoConnectNotices.current.clear();
+      manuallyDisconnectedPeers.current.clear();
+      autoSearchGeneration.current += 1;
       lastAutoSearchPeerKey.current = "";
       setPeers([]);
       setDiscoveredPeers([]);
@@ -719,7 +725,11 @@ function App() {
     for (const candidate of discoveredPeers) {
       const candidateId = candidate.peerId.toLowerCase();
       const lastAttemptAt = autoConnectAttempts.current.get(candidateId) ?? 0;
-      if (connectedIds.has(candidateId) || Date.now() - lastAttemptAt < 30_000) {
+      if (
+        connectedIds.has(candidateId) ||
+        manuallyDisconnectedPeers.current.has(candidateId) ||
+        Date.now() - lastAttemptAt < 30_000
+      ) {
         continue;
       }
 
@@ -785,8 +795,10 @@ function App() {
     }
 
     lastAutoSearchPeerKey.current = connectedPeerKey;
+    const generation = ++autoSearchGeneration.current;
     void window.p2p.files.search(searchKeywordRef.current)
       .then((result) => {
+        if (generation !== autoSearchGeneration.current) return;
         setSearchResults(result.results);
         setSearchErrors(result.errors);
         addActivity(
@@ -795,12 +807,15 @@ function App() {
         );
       })
       .catch((error: unknown) => {
+        if (generation !== autoSearchGeneration.current) return;
         addActivity("Automatic file search failed: " + errorMessage(error), "WARNING");
       });
   }, [activePage, addActivity, autoNetworkMode, busy["file-search"], connectedPeerKey, connectedPeers.length, peer?.status]);
 
   const handleConnectDiscovered = (candidate: DiscoveredPeerSnapshot) => {
     const actionKey = "peer-discover-connect-" + candidate.peerId;
+    manuallyDisconnectedPeers.current.delete(candidate.peerId.toLowerCase());
+    autoConnectAttempts.current.delete(candidate.peerId.toLowerCase());
     void runAction(actionKey, async () => {
       const connected = await window.p2p.peer.connect({
         host: candidate.host,
@@ -833,6 +848,7 @@ function App() {
   };
 
   const handleDisconnect = (peerId: string) => {
+    manuallyDisconnectedPeers.current.add(peerId.toLowerCase());
     void runAction("peer-disconnect-" + peerId, async () => {
       await window.p2p.peer.disconnect(peerId);
       setPeers(await window.p2p.peer.list());
@@ -854,6 +870,7 @@ function App() {
 
   const handleSearch = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    autoSearchGeneration.current += 1;
     void runAction("file-search", async () => {
       const result = await window.p2p.files.search(keyword);
       setSearchResults(result.results);
