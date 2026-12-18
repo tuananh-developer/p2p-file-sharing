@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeSet,
-    fs::{self, OpenOptions},
+    fs,
     io::{self, ErrorKind, Write},
     path::{Path, PathBuf},
 };
@@ -88,8 +88,8 @@ impl SecurityContext {
 
             // Validate the generated material before committing either file.
             validate_identity(&private_key_der, &certificate_der)?;
-            persist_private_file(&private_key_path, &private_key_der)?;
-            if let Err(error) = persist_private_file(&certificate_path, &certificate_der) {
+            persist_private_file_initial(&private_key_path, &private_key_der)?;
+            if let Err(error) = persist_private_file_initial(&certificate_path, &certificate_der) {
                 let _ = fs::remove_file(&private_key_path);
                 return Err(error);
             }
@@ -407,9 +407,7 @@ fn persist_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     restrict_open_file_permissions(temporary.as_file())?;
     temporary.write_all(contents)?;
     temporary.as_file().sync_all()?;
-    temporary
-        .persist(path)
-        .map_err(|error| error.error)?;
+    temporary.persist(path).map_err(|error| error.error)?;
     restrict_file_permissions(path)
 }
 
@@ -420,16 +418,7 @@ fn persist_private_file_initial(path: &Path, contents: &[u8]) -> io::Result<()> 
             format!("Peer security file already exists: {}", path.display()),
         ));
     }
-    persist_private_file(path, contents)
-}
 
-fn persist_private_file_for_identity(path: &Path, contents: &[u8]) -> io::Result<()> {
-    // Identity creation must never replace a pre-existing file that appeared
-    // between the initial existence check and the write.
-    persist_private_file_initial(path, contents)
-}
-
-fn persist_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(ErrorKind::InvalidInput, "Peer security file has no parent directory.")
     })?;
@@ -438,7 +427,7 @@ fn persist_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     restrict_open_file_permissions(temporary.as_file())?;
     temporary.write_all(contents)?;
     temporary.as_file().sync_all()?;
-    temporary.persist(path).map_err(|error| error.error)?;
+    temporary.persist_noclobber(path).map_err(|error| error.error)?;
     restrict_file_permissions(path)
 }
 
@@ -496,8 +485,8 @@ mod tests {
         let security = SecurityContext::open(directory.path()).expect("create peer identity");
         let fingerprint = security.local_fingerprint().to_owned();
 
-        assert_eq!(security.certificate_der().len() > 0, true);
-        assert_eq!(security.private_key_der().len() > 0, true);
+        assert!(!security.certificate_der().is_empty());
+        assert!(!security.private_key_der().is_empty());
         assert_eq!(security.snapshot().protocol, "TLSv1.3");
         assert_eq!(fingerprint.len(), 95);
         assert!(security.private_key_path().ends_with(IDENTITY_KEY_FILE));
@@ -544,7 +533,10 @@ mod tests {
         fs::write(directory.path().join(IDENTITY_KEY_FILE), b"partial")
             .expect("write incomplete identity");
 
-        let error = SecurityContext::open(directory.path()).unwrap_err();
+        let error = match SecurityContext::open(directory.path()) {
+            Ok(_) => panic!("incomplete identity must not be regenerated"),
+            Err(error) => error,
+        };
         assert_eq!(error.kind(), ErrorKind::InvalidData);
     }
 
