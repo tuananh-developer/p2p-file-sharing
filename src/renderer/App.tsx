@@ -575,8 +575,6 @@ function App() {
       const initialSearch = await window.p2p.files.search("");
       setSearchResults(initialSearch.results);
       setSearchErrors(initialSearch.errors);
-      const addressCount =
-        snapshot.networkAddresses?.length ?? snapshot.addresses.length;
       setNotice({
         kind: "success",
         message:
@@ -780,7 +778,7 @@ function App() {
       .catch((error: unknown) => {
         addActivity("Automatic file search failed: " + errorMessage(error), "WARNING");
       });
-  }, [activePage, addActivity, autoNetworkMode, busy, connectedPeerKey, connectedPeers.length, peer?.status]);
+  }, [activePage, addActivity, autoNetworkMode, busy["file-search"], connectedPeerKey, connectedPeers.length, peer?.status]);
 
   const handleConnectDiscovered = (candidate: DiscoveredPeerSnapshot) => {
     const actionKey = "peer-discover-connect-" + candidate.peerId;
