@@ -110,46 +110,71 @@ pub fn close_acknowledged() -> Value {
     })
 }
 
-pub fn request(request_id: Uuid, operation: &str, payload: Value) -> Result<Value, ProtocolError> {
-    if operation.trim().is_empty() || operation.chars().count() > 128 {
+pub fn request(
+    request_id: &str,
+    operation: &str,
+    payload: Value,
+) -> Result<Value, ProtocolError> {
+    if request_id.trim().is_empty() || request_id.chars().count() > 128 {
+        return Err(ProtocolError::InvalidField("requestId"));
+    }
+    if operation.trim().is_empty() || operation.chars().count() > 64 {
         return Err(ProtocolError::InvalidField("operation"));
     }
-    if !payload.is_object() {
+    let payload = if payload.is_null() {
+        serde_json::json!({})
+    } else if payload.is_object() {
+        payload
+    } else {
         return Err(ProtocolError::InvalidField("payload"));
-    }
+    };
     Ok(serde_json::json!({
         "type": REQUEST,
         "protocolVersion": PROTOCOL_VERSION,
-        "requestId": request_id.to_string(),
+        "requestId": request_id,
         "operation": operation,
         "payload": payload,
     }))
 }
 
-pub fn success_response(request_id: Uuid, data: Value) -> Result<Value, ProtocolError> {
-    if !data.is_object() {
-        return Err(ProtocolError::InvalidField("data"));
+pub fn success_response(request_id: &str, data: Value) -> Result<Value, ProtocolError> {
+    if request_id.trim().is_empty() || request_id.chars().count() > 128 {
+        return Err(ProtocolError::InvalidField("requestId"));
     }
+    let data = if data.is_null() {
+        serde_json::json!({})
+    } else if data.is_object() {
+        data
+    } else {
+        return Err(ProtocolError::InvalidField("data"));
+    };
     Ok(serde_json::json!({
         "type": RESPONSE,
         "protocolVersion": PROTOCOL_VERSION,
-        "requestId": request_id.to_string(),
+        "requestId": request_id,
         "success": true,
         "data": data,
     }))
 }
 
-pub fn error_response(request_id: Uuid, code: &str, message: &str) -> Result<Value, ProtocolError> {
-    if code.trim().is_empty()
+pub fn error_response(
+    request_id: &str,
+    code: &str,
+    message: Option<&str>,
+) -> Result<Value, ProtocolError> {
+    if request_id.trim().is_empty()
+        || request_id.chars().count() > 128
+        || code.trim().is_empty()
         || code.chars().count() > 64
-        || message.trim().is_empty()
-        || message.chars().count() > 512
     {
         return Err(ProtocolError::InvalidField("error"));
     }
     let mut error = Map::new();
     error.insert("code".to_owned(), Value::String(code.to_owned()));
-    error.insert("message".to_owned(), Value::String(message.to_owned()));
+    error.insert(
+        "message".to_owned(),
+        Value::String(message.unwrap_or("Peer request failed.").to_owned()),
+    );
 
     let mut frame = Map::new();
     frame.insert("type".to_owned(), Value::String(RESPONSE.to_owned()));
@@ -159,11 +184,52 @@ pub fn error_response(request_id: Uuid, code: &str, message: &str) -> Result<Val
     );
     frame.insert(
         "requestId".to_owned(),
-        Value::String(request_id.to_string()),
+        Value::String(request_id.to_owned()),
     );
     frame.insert("success".to_owned(), Value::Bool(false));
     frame.insert("error".to_owned(), Value::Object(error));
     Ok(Value::Object(frame))
+}
+
+pub fn file_chunk(request_id: &str, sequence: u64, base64_data: &str) -> Value {
+    serde_json::json!({
+        "type": FILE_CHUNK,
+        "protocolVersion": PROTOCOL_VERSION,
+        "requestId": request_id,
+        "sequence": sequence,
+        "data": base64_data,
+    })
+}
+
+pub fn file_end(
+    request_id: &str,
+    success: bool,
+    total_bytes: u64,
+    code: Option<&str>,
+    message: Option<&str>,
+) -> Value {
+    let mut frame = serde_json::json!({
+        "type": FILE_END,
+        "protocolVersion": PROTOCOL_VERSION,
+        "requestId": request_id,
+        "success": success,
+        "totalBytes": total_bytes,
+    });
+    if !success {
+        frame["error"] = serde_json::json!({
+            "code": code.unwrap_or("TRANSFER_FAILED"),
+            "message": message.unwrap_or("File transfer failed."),
+        });
+    }
+    frame
+}
+
+pub fn cancel_transfer(request_id: &str) -> Value {
+    serde_json::json!({
+        "type": CANCEL_TRANSFER,
+        "protocolVersion": PROTOCOL_VERSION,
+        "requestId": request_id,
+    })
 }
 
 pub fn parse_handshake(frame: &Value) -> Result<HandshakeInfo, ProtocolError> {
@@ -433,24 +499,45 @@ mod tests {
 
     #[test]
     fn request_and_response_shapes_match_java_v1() {
-        let request_id = Uuid::new_v4();
+        let request_id = Uuid::new_v4().to_string();
         let request = request(
-            request_id,
+            &request_id,
             REQUEST_FILE_LIST,
             serde_json::json!({ "keyword": "report" }),
         )
         .unwrap();
         assert_eq!(request["type"], REQUEST);
-        assert_eq!(request["requestId"], request_id.to_string());
+        assert_eq!(request["requestId"], request_id);
         assert_eq!(request["operation"], REQUEST_FILE_LIST);
 
-        let success = success_response(request_id, serde_json::json!({ "files": [] })).unwrap();
+        let empty_payload = request(&request_id, REQUEST_FILE_LIST, Value::Null).unwrap();
+        assert_eq!(empty_payload["payload"], serde_json::json!({}));
+
+        let success = success_response(&request_id, serde_json::json!({ "files": [] })).unwrap();
         assert_eq!(success["type"], RESPONSE);
         assert_eq!(success["success"], true);
 
-        let failure = error_response(request_id, "NOT_FOUND", "No such file").unwrap();
+        let empty_success = success_response(&request_id, Value::Null).unwrap();
+        assert_eq!(empty_success["data"], serde_json::json!({}));
+
+        let failure = error_response(&request_id, "NOT_FOUND", Some("No such file")).unwrap();
         assert_eq!(failure["success"], false);
         assert_eq!(failure["error"]["code"], "NOT_FOUND");
+
+        let default_error = error_response(&request_id, "INTERNAL_ERROR", None).unwrap();
+        assert_eq!(default_error["error"]["message"], "Peer request failed.");
+
+        let chunk = file_chunk(&request_id, 3, "YWJj");
+        assert_eq!(chunk["type"], FILE_CHUNK);
+        assert_eq!(chunk["sequence"], 3);
+        assert_eq!(chunk["data"], "YWJj");
+
+        let end = file_end(&request_id, false, 12, None, None);
+        assert_eq!(end["type"], FILE_END);
+        assert_eq!(end["error"]["code"], "TRANSFER_FAILED");
+        assert_eq!(end["error"]["message"], "File transfer failed.");
+
+        assert_eq!(cancel_transfer(&request_id)["type"], CANCEL_TRANSFER);
     }
 
     #[tokio::test]
