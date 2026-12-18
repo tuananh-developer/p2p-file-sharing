@@ -10,7 +10,7 @@ use if_addrs::{IfAddr, get_if_addrs};
 use serde::{Deserialize, Serialize};
 use tokio::{
     net::UdpSocket,
-    sync::{broadcast, RwLock, watch},
+    sync::{RwLock, broadcast, watch},
     task::JoinHandle,
     time::{MissedTickBehavior, interval},
 };
@@ -336,7 +336,10 @@ async fn announce(
         Ok(packet) if packet.len() <= MAX_DATAGRAM_BYTES => packet,
         Ok(_) => return,
         Err(error) => {
-            publish_error(events, format!("Could not encode LAN announcement: {error}"));
+            publish_error(
+                events,
+                format!("Could not encode LAN announcement: {error}"),
+            );
             return;
         }
     };
