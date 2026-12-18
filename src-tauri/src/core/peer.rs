@@ -25,7 +25,6 @@ use crate::core::{
         PROTOCOL_VERSION, REQUEST, REQUEST_FILE,
         REQUEST_FILE_INFO, REQUEST_FILE_LIST, REQUEST_FILE_RANGE, RESPONSE, TRANSFER_STATUS,
     },
-    security::SecurityContext,
     shared_directory::SharedDirectoryService,
 };
 
@@ -213,7 +212,7 @@ impl PeerService {
         bind_address: Option<String>,
         port: u16,
         device_name: String,
-        security: &SecurityContext,
+        server_config: Arc<rustls::ServerConfig>,
     ) -> Result<PeerSnapshot, String> {
         if let Some(snapshot) = &self.local_snapshot {
             if snapshot.status == "RUNNING" {
@@ -247,9 +246,6 @@ impl PeerService {
             .local_addr()
             .map_err(|error| format!("Could not inspect the peer listener address: {error}"))?
             .port();
-        let server_config = security
-            .server_tls_config()
-            .map_err(|error| format!("Could not initialize TLS peer listener: {error}"))?;
         let acceptor = TlsAcceptor::from(server_config);
         let peer_id = Uuid::new_v4();
         let (shutdown, shutdown_rx) = watch::channel(false);
@@ -346,7 +342,7 @@ impl PeerService {
         host: String,
         port: u16,
         expected_peer_id: Option<String>,
-        security: &SecurityContext,
+        client_config: Arc<rustls::ClientConfig>,
     ) -> Result<RemotePeerSnapshot, String> {
         if self.local_snapshot.as_ref().is_none_or(|peer| peer.status != "RUNNING") {
             return Err("Start the local peer before connecting to another device.".to_owned());
@@ -370,9 +366,6 @@ impl PeerService {
             .await
             .map_err(|_| "TCP connection to the peer timed out.".to_owned())?
             .map_err(|error| format!("Could not connect to {host}:{port}: {error}"))?;
-        let client_config = security
-            .client_tls_config()
-            .map_err(|error| format!("Could not initialize TLS peer client: {error}"))?;
         let connector = TlsConnector::from(client_config);
         let server_name = rustls::pki_types::ServerName::try_from("p2p-peer".to_owned())
             .map_err(|error| format!("Could not create peer TLS server name: {error}"))?;
