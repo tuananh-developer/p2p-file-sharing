@@ -30,11 +30,15 @@ pub async fn set_device_name(
     device_name: String,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    let saved = state
+    let saved = crate::core::preferences::PreferencesStore::in_user_home()
+        .ok_or_else(|| "Could not resolve the current user's home directory.".to_owned())?
+        .save_device_name(&device_name)?;
+
+    state
         .peer
         .read()
         .await
-        .set_device_name(device_name)
+        .set_device_name(saved.clone())
         .await?;
 
     *state.device_name.write().await = saved.clone();
