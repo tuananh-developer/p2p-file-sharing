@@ -8,15 +8,14 @@ use std::{
 use std::sync::Arc;
 
 use rcgen::{
-    CertificateParams, DistinguishedName as RcgenDistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-    KeyUsagePurpose, PKCS_RSA_SHA256, PublicKeyData, RsaKeySize,
+    CertificateParams, DistinguishedName as RcgenDistinguishedName, DnType,
+    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, PKCS_RSA_SHA256, PublicKeyData,
+    RsaKeySize,
 };
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, Error as TlsError,
     ServerConfig, SignatureScheme,
-    client::danger::{
-        HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
-    },
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     crypto::CryptoProvider,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
     server::danger::{ClientCertVerified, ClientCertVerifier},
