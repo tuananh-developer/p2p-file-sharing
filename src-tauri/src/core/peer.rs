@@ -200,7 +200,7 @@ impl ActivePeer {
 
 pub struct PeerService {
     local_snapshot: Option<PeerSnapshot>,
-    device_name: String,
+    device_name: Arc<RwLock<String>>,
     shutdown: Option<watch::Sender<bool>>,
     accept_task: Option<JoinHandle<()>>,
     connections: Arc<RwLock<HashMap<Uuid, Arc<ActivePeer>>>>,
@@ -211,7 +211,7 @@ impl PeerService {
     pub fn new(shared_directory: Arc<RwLock<SharedDirectoryService>>) -> Self {
         Self {
             local_snapshot: None,
-            device_name: "Unknown device".to_owned(),
+            device_name: Arc::new(RwLock::new("Unknown device".to_owned())),
             shutdown: None,
             accept_task: None,
             connections: Arc::new(RwLock::new(HashMap::new())),
@@ -223,7 +223,7 @@ impl PeerService {
         DEFAULT_LISTENING_PORT
     }
 
-    pub fn set_device_name(&mut self, value: String) -> Result<String, String> {
+    pub async fn set_device_name(&self, value: String) -> Result<String, String> {
         let device_name = value.trim();
         if device_name.is_empty()
             || device_name.encode_utf16().count() > 64
@@ -232,12 +232,12 @@ impl PeerService {
             return Err("Device name must contain 1 to 64 printable characters.".to_owned());
         }
 
-        self.device_name = device_name.to_owned();
-        Ok(self.device_name.clone())
+        *self.device_name.write().await = device_name.to_owned();
+        Ok(device_name.to_owned())
     }
 
-    pub fn device_name(&self) -> &str {
-        &self.device_name
+    pub async fn device_name(&self) -> String {
+        self.device_name.read().await.clone()
     }
 
     pub async fn start(
@@ -284,7 +284,8 @@ impl PeerService {
         let (shutdown, shutdown_rx) = watch::channel(false);
         let connections = Arc::clone(&self.connections);
         let shared_directory = Arc::clone(&self.shared_directory);
-        let local_device_name = device_name.clone();
+        *self.device_name.write().await = device_name;
+        let local_device_name = Arc::clone(&self.device_name);
 
         let task = tokio::spawn(async move {
             accept_loop(
@@ -307,7 +308,6 @@ impl PeerService {
             port: actual_port,
             addresses: vec![bind_address],
         };
-        self.device_name = device_name;
         self.shutdown = Some(shutdown);
         self.accept_task = Some(task);
         self.local_snapshot = Some(snapshot.clone());
@@ -408,10 +408,11 @@ impl PeerService {
             .map_err(|error| format!("TLS 1.3 peer authentication failed: {error}"))?;
 
         let local = self.local_snapshot.as_ref().expect("checked local peer");
+        let local_device_name = self.device_name.read().await.clone();
         let handshake = protocol::handshake(
             Uuid::parse_str(&local.peer_id).map_err(|error| error.to_string())?,
             local.port,
-            &self.device_name,
+            &local_device_name,
         )
         .map_err(|error| error.to_string())?;
         protocol::write_frame(&mut tls, &handshake)
@@ -833,7 +834,7 @@ async fn accept_loop(
     acceptor: TlsAcceptor,
     local_peer_id: Uuid,
     local_port: u16,
-    device_name: String,
+    device_name: Arc<RwLock<String>>,
     connections: Arc<RwLock<HashMap<Uuid, Arc<ActivePeer>>>>,
     shared_directory: Arc<RwLock<SharedDirectoryService>>,
     mut shutdown: watch::Receiver<bool>,
@@ -852,7 +853,7 @@ async fn accept_loop(
                         let acceptor = acceptor.clone();
                         let connections = Arc::clone(&connections);
                         let shared_directory = Arc::clone(&shared_directory);
-                        let device_name = device_name.clone();
+                        let device_name = Arc::clone(&device_name);
                         tasks.spawn(async move {
                             let _ = handle_incoming(
                                 stream,
@@ -885,7 +886,7 @@ async fn handle_incoming(
     acceptor: TlsAcceptor,
     local_peer_id: Uuid,
     local_port: u16,
-    device_name: String,
+    device_name: Arc<RwLock<String>>,
     connections: Arc<RwLock<HashMap<Uuid, Arc<ActivePeer>>>>,
     shared_directory: Arc<RwLock<SharedDirectoryService>>,
 ) -> Result<(), String> {
@@ -922,6 +923,7 @@ async fn handle_incoming(
         return Err("Rejected a duplicate peer connection.".to_owned());
     }
 
+    let device_name = device_name.read().await.clone();
     let accepted = protocol::handshake_accepted(local_peer_id, local_port, &device_name)
         .map_err(|error| error.to_string())?;
     protocol::write_frame(&mut tls, &accepted)
