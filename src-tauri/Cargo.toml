@@ -15,6 +15,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+base64 = "0.22"
 dirs = "6"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "zeroize"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
