@@ -1383,6 +1383,21 @@ mod tests {
         assert_eq!(files_on_a[0].file_name, "a-report.txt");
         assert_eq!(files_on_a[0].size, 11);
 
+        let downloads = directory_a.path().join("downloads");
+        fs::create_dir(&downloads).expect("create download destination");
+        let downloaded = peer_a
+            .download_file(&snapshot_b.peer_id, "b-image.png", &downloads.to_string_lossy())
+            .await
+            .expect("download and verify a file from peer B");
+        assert_eq!(downloaded.file_name, "b-image.png");
+        assert_eq!(downloaded.size, 11);
+        assert_eq!(fs::read(&downloaded.path).unwrap(), b"from peer B");
+
+        let duplicate = peer_a
+            .download_file(&snapshot_b.peer_id, "b-image.png", &downloads.to_string_lossy())
+            .await;
+        assert!(duplicate.is_err(), "existing destination files must never be overwritten");
+
         peer_a.stop().await.expect("stop peer A");
         peer_b.stop().await.expect("stop peer B");
     }
