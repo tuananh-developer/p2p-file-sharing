@@ -20,9 +20,14 @@ pub struct AppState {
 impl Default for AppState {
     fn default() -> Self {
         let (discovery_events, _) = broadcast::channel(128);
-        let shared_directory = Arc::new(RwLock::new(
-            core::shared_directory::SharedDirectoryService::default(),
-        ));
+        let shared_directory_service = dirs::home_dir()
+            .map(|home| {
+                core::shared_directory::SharedDirectoryService::open(
+                    home.join(".p2p-file-sharing").join("shared-directory.json"),
+                )
+            })
+            .unwrap_or_default();
+        let shared_directory = Arc::new(RwLock::new(shared_directory_service));
         Self {
             discovery: Mutex::new(core::discovery::PeerDiscoveryService::default()),
             peer: Mutex::new(core::peer::PeerService::new(Arc::clone(&shared_directory))),
