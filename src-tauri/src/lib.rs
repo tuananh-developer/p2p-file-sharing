@@ -34,10 +34,14 @@ impl Default for AppState {
             shared_directory,
             security: StdMutex::new(None),
             device_name: RwLock::new(
-                std::env::var("HOSTNAME")
-                    .or_else(|_| std::env::var("COMPUTERNAME"))
-                    .ok()
-                    .filter(|name| !name.trim().is_empty())
+                core::preferences::PreferencesStore::in_user_home()
+                    .and_then(|store| store.load_device_name())
+                    .or_else(|| {
+                        std::env::var("HOSTNAME")
+                            .or_else(|_| std::env::var("COMPUTERNAME"))
+                            .ok()
+                            .filter(|name| !name.trim().is_empty())
+                    })
                     .unwrap_or_else(|| "This device".to_owned()),
             ),
             discovery_events,
