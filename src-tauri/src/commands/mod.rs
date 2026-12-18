@@ -80,3 +80,51 @@ pub async fn list_local_shared_files(
 ) -> Result<Vec<crate::core::shared_directory::SharedFileSnapshot>, String> {
     state.shared_directory.read().await.list_files()
 }
+
+#[tauri::command]
+pub fn security_status(
+    state: State<'_, AppState>,
+) -> Result<crate::core::security::SecuritySnapshot, String> {
+    let guard = state
+        .security
+        .lock()
+        .map_err(|_| "Peer security state lock is poisoned.".to_owned())?;
+    guard
+        .as_ref()
+        .map(crate::core::security::SecurityContext::snapshot)
+        .ok_or_else(|| "Peer security context is not initialized.".to_owned())
+}
+
+#[tauri::command]
+pub fn trust_peer(
+    fingerprint: String,
+    state: State<'_, AppState>,
+) -> Result<crate::core::security::SecuritySnapshot, String> {
+    let mut guard = state
+        .security
+        .lock()
+        .map_err(|_| "Peer security state lock is poisoned.".to_owned())?;
+    let security = guard
+        .as_mut()
+        .ok_or_else(|| "Peer security context is not initialized.".to_owned())?;
+    security
+        .trust_fingerprint(&fingerprint)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn untrust_peer(
+    fingerprint: String,
+    state: State<'_, AppState>,
+) -> Result<crate::core::security::SecuritySnapshot, String> {
+    let mut guard = state
+        .security
+        .lock()
+        .map_err(|_| "Peer security state lock is poisoned.".to_owned())?;
+    let security = guard
+        .as_mut()
+        .ok_or_else(|| "Peer security context is not initialized.".to_owned())?;
+    security
+        .remove_trusted_fingerprint(&fingerprint)
+        .map_err(|error| error.to_string())
+}
