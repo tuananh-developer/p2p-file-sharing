@@ -110,11 +110,7 @@ pub fn close_acknowledged() -> Value {
     })
 }
 
-pub fn request(
-    request_id: &str,
-    operation: &str,
-    payload: Value,
-) -> Result<Value, ProtocolError> {
+pub fn request(request_id: &str, operation: &str, payload: Value) -> Result<Value, ProtocolError> {
     if request_id.trim().is_empty() || request_id.chars().count() > 128 {
         return Err(ProtocolError::InvalidField("requestId"));
     }
@@ -182,10 +178,7 @@ pub fn error_response(
         "protocolVersion".to_owned(),
         Value::Number(PROTOCOL_VERSION.into()),
     );
-    frame.insert(
-        "requestId".to_owned(),
-        Value::String(request_id.to_owned()),
-    );
+    frame.insert("requestId".to_owned(), Value::String(request_id.to_owned()));
     frame.insert("success".to_owned(), Value::Bool(false));
     frame.insert("error".to_owned(), Value::Object(error));
     Ok(Value::Object(frame))
