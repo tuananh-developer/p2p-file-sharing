@@ -657,8 +657,15 @@ impl PeerService {
             }
         };
 
-        let mut temporary = tempfile::NamedTempFile::new_in(&destination)
-            .map_err(|error| format!("Could not create a temporary download file: {error}"))?;
+        let mut temporary = match tempfile::NamedTempFile::new_in(&destination) {
+            Ok(file) => file,
+            Err(error) => {
+                peer.pending.lock().await.remove(&request_id);
+                peer.incoming_transfers.lock().await.remove(&request_id);
+                let _ = peer.write_value(&protocol::cancel_transfer(&request_id)).await;
+                return Err(format!("Could not create a temporary download file: {error}"));
+            }
+        };
         let mut hash = Sha256::new();
         let mut received_bytes = 0_u64;
         let mut expected_sequence = 0_u64;
