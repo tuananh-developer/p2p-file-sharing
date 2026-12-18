@@ -52,7 +52,10 @@ impl SharedDirectoryService {
     pub fn snapshot(&self) -> SharedDirectorySnapshot {
         SharedDirectorySnapshot {
             configured: self.root.is_some(),
-            path: self.root.as_ref().map(|path| path.to_string_lossy().into_owned()),
+            path: self
+                .root
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
         }
     }
 
@@ -67,8 +70,9 @@ impl SharedDirectoryService {
         let mut files = Vec::new();
 
         for entry in entries {
-            let entry = entry
-                .map_err(|_| "The shared directory changed while it was being listed.".to_owned())?;
+            let entry = entry.map_err(|_| {
+                "The shared directory changed while it was being listed.".to_owned()
+            })?;
             let path = entry.path();
 
             // symlink_metadata does not follow a symbolic link. Only direct,
@@ -131,14 +135,12 @@ mod tests {
 
         fs::write(root.join("report.txt"), b"hello").expect("write top-level file");
         fs::write(root.join("unsafe..txt"), b"not shared").expect("write unsafe filename");
-        fs::write(nested.join("nested.txt"), b"not recursively shared")
-            .expect("write nested file");
+        fs::write(nested.join("nested.txt"), b"not recursively shared").expect("write nested file");
 
         let outside = temporary.path().join("outside.txt");
         fs::write(&outside, b"outside").expect("write outside file");
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, root.join("linked.txt"))
-            .expect("create symlink");
+        std::os::unix::fs::symlink(&outside, root.join("linked.txt")).expect("create symlink");
 
         let mut service = SharedDirectoryService::default();
         let selected = service
@@ -147,7 +149,10 @@ mod tests {
         let files = service.list_files().expect("list files");
 
         assert!(selected.configured);
-        assert_eq!(selected.path, Some(root.canonicalize().unwrap().to_string_lossy().into_owned()));
+        assert_eq!(
+            selected.path,
+            Some(root.canonicalize().unwrap().to_string_lossy().into_owned())
+        );
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].file_name, "report.txt");
         assert_eq!(files[0].size, 5);
@@ -166,7 +171,11 @@ mod tests {
             .set_directory(root.to_string_lossy().into_owned())
             .expect("select valid directory");
 
-        assert!(service.set_directory(not_a_directory.to_string_lossy().into_owned()).is_err());
+        assert!(
+            service
+                .set_directory(not_a_directory.to_string_lossy().into_owned())
+                .is_err()
+        );
         assert_eq!(
             service.snapshot().path,
             Some(root.canonicalize().unwrap().to_string_lossy().into_owned())
