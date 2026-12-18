@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use rcgen::{
     CertificateParams, DistinguishedName as RcgenDistinguishedName, DnType,
@@ -54,7 +54,7 @@ pub struct SecurityContext {
     private_key_der: Vec<u8>,
     certificate_der: Vec<u8>,
     local_fingerprint: String,
-    trusted_fingerprints: BTreeSet<String>,
+    trusted_fingerprints: Arc<RwLock<BTreeSet<String>>>,
 }
 
 impl SecurityContext {
@@ -130,7 +130,7 @@ impl SecurityContext {
             private_key_der,
             certificate_der,
             local_fingerprint,
-            trusted_fingerprints,
+            trusted_fingerprints: Arc::new(RwLock::new(trusted_fingerprints)),
         })
     }
 
@@ -138,7 +138,7 @@ impl SecurityContext {
         SecuritySnapshot {
             protocol: "TLSv1.3",
             local_fingerprint: self.local_fingerprint.clone(),
-            trusted_fingerprints: self.trusted_fingerprints.iter().cloned().collect(),
+            trusted_fingerprints: self.trusted_fingerprints(),
         }
     }
 
@@ -173,7 +173,7 @@ impl SecurityContext {
     pub fn client_tls_config(&self) -> Result<Arc<ClientConfig>, TlsError> {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier = Arc::new(PinnedPeerVerifier {
-            trusted_fingerprints: Arc::new(self.trusted_fingerprints.clone()),
+            trusted_fingerprints: Arc::clone(&self.trusted_fingerprints),
             provider: Arc::clone(&provider),
         });
         let builder = ClientConfig::builder_with_provider(provider)
@@ -194,7 +194,7 @@ impl SecurityContext {
     pub fn server_tls_config(&self) -> Result<Arc<ServerConfig>, TlsError> {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier = Arc::new(PinnedPeerVerifier {
-            trusted_fingerprints: Arc::new(self.trusted_fingerprints.clone()),
+            trusted_fingerprints: Arc::clone(&self.trusted_fingerprints),
             provider: Arc::clone(&provider),
         });
         let builder = ServerConfig::builder_with_provider(provider)
@@ -214,7 +214,10 @@ impl SecurityContext {
     }
 
     pub fn trusted_fingerprints(&self) -> Vec<String> {
-        self.trusted_fingerprints.iter().cloned().collect()
+        self.trusted_fingerprints
+            .read()
+            .map(|fingerprints| fingerprints.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     pub fn is_trusted_fingerprint(&self, value: &str) -> bool {
@@ -233,10 +236,14 @@ impl SecurityContext {
             ));
         }
 
-        let mut updated = self.trusted_fingerprints.clone();
+        let mut current = self
+            .trusted_fingerprints
+            .write()
+            .map_err(|_| io::Error::other("Trusted fingerprint store lock is poisoned."))?;
+        let mut updated = current.clone();
         if updated.insert(fingerprint) {
             persist_trusted_fingerprints(&self.trusted_peers_path, &updated)?;
-            self.trusted_fingerprints = updated;
+            *current = updated;
         }
         Ok(self.snapshot())
     }
@@ -245,10 +252,14 @@ impl SecurityContext {
         let fingerprint = normalize_fingerprint(value)
             .map_err(|message| io::Error::new(ErrorKind::InvalidInput, message))?;
 
-        let mut updated = self.trusted_fingerprints.clone();
+        let mut current = self
+            .trusted_fingerprints
+            .write()
+            .map_err(|_| io::Error::other("Trusted fingerprint store lock is poisoned."))?;
+        let mut updated = current.clone();
         if updated.remove(&fingerprint) {
             persist_trusted_fingerprints(&self.trusted_peers_path, &updated)?;
-            self.trusted_fingerprints = updated;
+            *current = updated;
         }
         Ok(self.snapshot())
     }
@@ -256,7 +267,7 @@ impl SecurityContext {
 
 #[derive(Debug)]
 struct PinnedPeerVerifier {
-    trusted_fingerprints: Arc<BTreeSet<String>>,
+    trusted_fingerprints: Arc<RwLock<BTreeSet<String>>>,
     provider: Arc<CryptoProvider>,
 }
 
@@ -273,7 +284,11 @@ impl PinnedPeerVerifier {
         }
 
         let presented = fingerprint(end_entity.as_ref());
-        if !self.trusted_fingerprints.contains(&presented) {
+        let trusted = self
+            .trusted_fingerprints
+            .read()
+            .map_err(|_| TlsError::General("Trusted fingerprint store lock is poisoned.".to_owned()))?;
+        if !trusted.contains(&presented) {
             return Err(TlsError::InvalidCertificate(
                 CertificateError::UnknownIssuer,
             ));
@@ -841,7 +856,7 @@ mod tests {
             .into_iter()
             .collect::<BTreeSet<_>>();
         let verifier = PinnedPeerVerifier {
-            trusted_fingerprints: Arc::new(pins),
+            trusted_fingerprints: Arc::new(RwLock::new(pins)),
             provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
         };
 
