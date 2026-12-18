@@ -1019,17 +1019,22 @@ function App() {
       const status = await window.p2p.backend.restart();
       setBackend(status);
       if (status.status !== "READY") {
-        throw new Error(status.error ?? "Java backend did not become ready.");
+        throw new Error(status.error ?? "Native Rust Core did not become ready.");
       }
       await refreshAll();
-      setNotice({ kind: "success", message: "Java backend is ready." });
+      setNotice({ kind: "success", message: "Native Rust Core is ready." });
     });
   };
 
   const createInternetSession = (): InternetPeerSession => {
+    if ("__TAURI_INTERNALS__" in window) {
+      throw new Error(
+        "Internet file transfer is being migrated to the Rust WebRTC transport and is not available in this Tauri build yet.",
+      );
+    }
     if (!peer?.peerId) {
       throw new Error(
-        "The local peer identity is not available. Check that the Java backend is ready.",
+        "The local peer identity is not available. Check that the Native Rust Core is ready.",
       );
     }
     if (internetSession.current) {
@@ -1375,11 +1380,11 @@ function App() {
                 <strong>
                   {backend.status === "STARTING"
                     ? "Starting your desktop engine"
-                    : "Java Core is unavailable"}
+                    : "Native Rust Core is unavailable"}
                 </strong>
                 <p>
                   {backend.error ??
-                    "Waiting for the local Java service to become ready."}
+                    "Waiting for the local Rust Core to become ready."}
                 </p>
               </div>
               {backend.status === "FAILED" && (
@@ -3097,7 +3102,7 @@ function App() {
                 <div className="surface-heading">
                   <div>
                     <h2>Desktop engine</h2>
-                    <p>Local Java process and bridge status.</p>
+                    <p>Native Rust Core status.</p>
                   </div>
                   <span
                     className={
@@ -3109,7 +3114,7 @@ function App() {
                   </span>
                 </div>
                 <div className="detail-line">
-                  <small>Java P2P Core</small>
+                  <small>Rust P2P Core</small>
                   <span>
                     {backend.error ?? "JSON Lines bridge is available."}
                   </span>
@@ -3133,7 +3138,7 @@ function App() {
           <footer className="workspace-footer">
             <span>Mesh · Files move directly between your devices</span>
             <span>
-              Java 27 <i /> TCP/TLS <i /> WebRTC
+              Rust Core <i /> TCP/TLS <i /> WebRTC
             </span>
           </footer>
         </main>
