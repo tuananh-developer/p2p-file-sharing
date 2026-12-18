@@ -20,6 +20,135 @@ pub fn app_health() -> AppHealth {
     }
 }
 
+
+fn server_tls_config(state: &AppState) -> Result<std::sync::Arc<rustls::ServerConfig>, String> {
+    let guard = state
+        .security
+        .lock()
+        .map_err(|_| "Peer security state lock is poisoned.".to_owned())?;
+    guard
+        .as_ref()
+        .ok_or_else(|| "Peer security context is not initialized.".to_owned())?
+        .server_tls_config()
+        .map_err(|error| format!("Could not initialize peer TLS listener: {error}"))
+}
+
+fn client_tls_config(state: &AppState) -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
+    let guard = state
+        .security
+        .lock()
+        .map_err(|_| "Peer security state lock is poisoned.".to_owned())?;
+    guard
+        .as_ref()
+        .ok_or_else(|| "Peer security context is not initialized.".to_owned())?
+        .client_tls_config()
+        .map_err(|error| format!("Could not initialize peer TLS client: {error}"))
+}
+
+#[tauri::command]
+pub async fn start_peer(
+    bind_address: Option<String>,
+    port: Option<u16>,
+    device_name: String,
+    state: State<'_, AppState>,
+) -> Result<crate::core::peer::PeerSnapshot, String> {
+    let tls = server_tls_config(&state)?;
+    let snapshot = state
+        .peer
+        .lock()
+        .await
+        .start(
+            bind_address,
+            port.unwrap_or_else(crate::core::peer::PeerService::default_port),
+            device_name.clone(),
+            tls,
+        )
+        .await?;
+
+    let events = state.discovery_events.clone();
+    if let Err(error) = state
+        .discovery
+        .lock()
+        .await
+        .start(
+            snapshot.peer_id.clone(),
+            device_name,
+            snapshot.port,
+            events,
+        )
+        .await
+    {
+        let _ = state.peer.lock().await.stop().await;
+        return Err(format!("Peer listener started but LAN discovery failed: {error}"));
+    }
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub async fn stop_peer(
+    state: State<'_, AppState>,
+) -> Result<crate::core::peer::PeerSnapshot, String> {
+    state.discovery.lock().await.stop().await;
+    state.peer.lock().await.stop().await
+}
+
+#[tauri::command]
+pub async fn peer_status(
+    state: State<'_, AppState>,
+) -> Result<crate::core::peer::PeerSnapshot, String> {
+    Ok(state.peer.lock().await.status())
+}
+
+#[tauri::command]
+pub async fn list_peers(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::core::peer::RemotePeerSnapshot>, String> {
+    Ok(state.peer.lock().await.list().await)
+}
+
+#[tauri::command]
+pub async fn connect_peer(
+    host: String,
+    port: u16,
+    expected_peer_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<crate::core::peer::RemotePeerSnapshot, String> {
+    let tls = client_tls_config(&state)?;
+    state
+        .peer
+        .lock()
+        .await
+        .connect(host, port, expected_peer_id, tls)
+        .await
+}
+
+#[tauri::command]
+pub async fn disconnect_peer(
+    peer_id: String,
+    state: State<'_, AppState>,
+) -> Result<crate::core::peer::RemotePeerSnapshot, String> {
+    state.peer.lock().await.disconnect(&peer_id).await
+}
+
+#[tauri::command]
+pub async fn list_remote_files(
+    peer_id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::core::peer::RemoteFileSearchResult>, String> {
+    state.peer.lock().await.list_remote_files(&peer_id).await
+}
+
+#[tauri::command]
+pub async fn search_peer_files(
+    keyword: String,
+    state: State<'_, AppState>,
+) -> Result<crate::core::peer::PeerFileSearchResponse, String> {
+    if keyword.chars().count() > 256 {
+        return Err("Search keyword must not exceed 256 characters.".to_owned());
+    }
+    Ok(state.peer.lock().await.search_files(&keyword).await)
+}
+
 #[tauri::command]
 pub async fn start_lan_discovery(
     peer_id: String,
