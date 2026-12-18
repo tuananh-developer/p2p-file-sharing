@@ -394,9 +394,7 @@ impl ClientCertVerifier for PinnedPeerVerifier {
     }
 }
 
-fn parse_and_validate_peer_certificate(
-    certificate_der: &[u8],
-) -> io::Result<X509Certificate<'_>> {
+fn parse_and_validate_peer_certificate(certificate_der: &[u8]) -> io::Result<X509Certificate<'_>> {
     let (remaining, certificate) = X509Certificate::from_der(certificate_der).map_err(|error| {
         io::Error::new(
             ErrorKind::InvalidData,
@@ -428,12 +426,15 @@ fn parse_and_validate_peer_certificate(
         ));
     }
 
-    let basic_constraints = certificate.tbs_certificate.basic_constraints().map_err(|error| {
-        io::Error::new(
-            ErrorKind::InvalidData,
-            format!("The peer certificate basic constraints are invalid: {error}"),
-        )
-    })?;
+    let basic_constraints = certificate
+        .tbs_certificate
+        .basic_constraints()
+        .map_err(|error| {
+            io::Error::new(
+                ErrorKind::InvalidData,
+                format!("The peer certificate basic constraints are invalid: {error}"),
+            )
+        })?;
     if basic_constraints.is_some_and(|extension| extension.value.ca) {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
@@ -463,9 +464,9 @@ fn parse_and_validate_peer_certificate(
                 format!("The peer certificate extended key usage is invalid: {error}"),
             )
         })?;
-    if !extended_key_usage.is_some_and(|extension| {
-        extension.value.client_auth && extension.value.server_auth
-    }) {
+    if !extended_key_usage
+        .is_some_and(|extension| extension.value.client_auth && extension.value.server_auth)
+    {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             "The peer identity certificate must support both TLS client and server authentication.",
