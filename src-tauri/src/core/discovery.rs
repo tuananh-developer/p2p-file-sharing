@@ -8,10 +8,9 @@ use std::{
 use chrono::{SecondsFormat, Utc};
 use if_addrs::{IfAddr, get_if_addrs};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
 use tokio::{
     net::UdpSocket,
-    sync::{RwLock, watch},
+    sync::{broadcast, RwLock, watch},
     task::JoinHandle,
     time::{MissedTickBehavior, interval},
 };
@@ -31,6 +30,12 @@ pub struct DiscoveredPeerSnapshot {
     pub host: String,
     pub port: u16,
     pub last_seen_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum DiscoveryEvent {
+    PeersChanged(Vec<DiscoveredPeerSnapshot>),
+    Error(String),
 }
 
 #[derive(Debug, Clone)]
@@ -96,7 +101,7 @@ pub struct PeerDiscoveryService {
     stop_signal: Option<watch::Sender<bool>>,
     tasks: Vec<JoinHandle<()>>,
     peers: Arc<RwLock<HashMap<String, DiscoveredPeerEntry>>>,
-    app: Option<AppHandle>,
+    event_sender: Option<broadcast::Sender<DiscoveryEvent>>,
 }
 
 impl PeerDiscoveryService {
@@ -105,7 +110,7 @@ impl PeerDiscoveryService {
         peer_id: String,
         device_name: String,
         port: u16,
-        app: AppHandle,
+        events: broadcast::Sender<DiscoveryEvent>,
     ) -> Result<(), String> {
         self.stop().await;
 
@@ -143,12 +148,12 @@ impl PeerDiscoveryService {
         self.identity = Some(identity.clone());
         self.socket = Some(Arc::clone(&socket));
         self.stop_signal = Some(stop_tx);
-        self.app = Some(app.clone());
+        self.event_sender = Some(events.clone());
 
         let receive_socket = Arc::clone(&socket);
         let receive_peers = Arc::clone(&peers);
         let receive_identity = identity.clone();
-        let receive_app = app.clone();
+        let mut receive_stop = stop_rx.clone();
         let mut receive_stop = stop_rx.clone();
         self.tasks.push(tokio::spawn(async move {
             let mut buffer = [0_u8; MAX_DATAGRAM_BYTES + 1];
@@ -167,11 +172,11 @@ impl PeerDiscoveryService {
                                     &buffer[..length],
                                     remote,
                                     &receive_identity,
-                                    &receive_app,
+                                    &receive_events,
                                 ).await;
                             }
                             Err(error) => {
-                                publish_error(&receive_app, format!("LAN discovery receive failed: {error}"));
+                                publish_error(&receive_events, format!("LAN discovery receive failed: {error}"));
                                 break;
                             }
                         }
@@ -182,7 +187,7 @@ impl PeerDiscoveryService {
 
         let announce_socket = Arc::clone(&socket);
         let announce_identity = identity.clone();
-        let announce_app = app.clone();
+        let mut announce_stop = stop_rx.clone();
         let mut announce_stop = stop_rx.clone();
         self.tasks.push(tokio::spawn(async move {
             let mut ticker = interval(ANNOUNCE_INTERVAL);
@@ -195,14 +200,14 @@ impl PeerDiscoveryService {
                         }
                     }
                     _ = ticker.tick() => {
-                        announce(&announce_socket, &announce_identity, &announce_app).await;
+                        announce(&announce_socket, &announce_identity, &announce_events).await;
                     }
                 }
             }
         }));
 
         let expiry_peers = Arc::clone(&peers);
-        let expiry_app = app.clone();
+        let mut expiry_stop = stop_rx;
         let mut expiry_stop = stop_rx;
         self.tasks.push(tokio::spawn(async move {
             let mut ticker = interval(ANNOUNCE_INTERVAL);
@@ -215,13 +220,13 @@ impl PeerDiscoveryService {
                         }
                     }
                     _ = ticker.tick() => {
-                        expire_stale_peers(&expiry_peers, &expiry_app).await;
+                        expire_stale_peers(&expiry_peers, &expiry_events).await;
                     }
                 }
             }
         }));
 
-        publish_snapshot(&peers, &app).await;
+        publish_snapshot(&peers, &events).await;
         Ok(())
     }
 
@@ -245,11 +250,11 @@ impl PeerDiscoveryService {
         };
 
         if had_peers {
-            if let Some(app) = &self.app {
-                publish_snapshot(&self.peers, app).await;
+            if let Some(events) = &self.event_sender {
+                publish_snapshot(&self.peers, events).await;
             }
         }
-        self.app = None;
+        self.event_sender = None;
     }
 
     pub async fn list(&self) -> Vec<DiscoveredPeerSnapshot> {
@@ -275,8 +280,8 @@ impl PeerDiscoveryService {
         };
 
         identity.device_name = device_name.trim().to_owned();
-        if let (Some(socket), Some(app)) = (&self.socket, &self.app) {
-            announce(socket, identity, app).await;
+        if let (Some(socket), Some(events)) = (&self.socket, &self.event_sender) {
+            announce(socket, identity, events).await;
         }
         Ok(())
     }
@@ -318,13 +323,17 @@ fn broadcast_addresses() -> Vec<SocketAddr> {
     addresses
 }
 
-async fn announce(socket: &UdpSocket, identity: &DiscoveryIdentity, app: &AppHandle) {
+async fn announce(
+    socket: &UdpSocket,
+    identity: &DiscoveryIdentity,
+    events: &broadcast::Sender<DiscoveryEvent>,
+) {
     let message = DiscoveryAnnouncement::new(identity);
     let packet = match serde_json::to_vec(&message) {
         Ok(packet) if packet.len() <= MAX_DATAGRAM_BYTES => packet,
         Ok(_) => return,
         Err(error) => {
-            publish_error(app, format!("Could not encode LAN announcement: {error}"));
+            publish_error(events, format!("Could not encode LAN announcement: {error}"));
             return;
         }
     };
@@ -332,7 +341,7 @@ async fn announce(socket: &UdpSocket, identity: &DiscoveryIdentity, app: &AppHan
     for address in broadcast_addresses() {
         if let Err(error) = socket.send_to(&packet, address).await {
             publish_error(
-                app,
+                events,
                 format!("Could not broadcast LAN announcement: {error}"),
             );
         }
@@ -344,7 +353,7 @@ async fn record_announcement(
     bytes: &[u8],
     remote: SocketAddr,
     local_identity: &DiscoveryIdentity,
-    app: &AppHandle,
+    events: &broadcast::Sender<DiscoveryEvent>,
 ) {
     if bytes.is_empty() || bytes.len() > MAX_DATAGRAM_BYTES || !remote.is_ipv4() {
         return;
@@ -406,11 +415,14 @@ async fn record_announcement(
     };
 
     if changed {
-        publish_snapshot(peers, app).await;
+        publish_snapshot(peers, events).await;
     }
 }
 
-async fn expire_stale_peers(peers: &RwLock<HashMap<String, DiscoveredPeerEntry>>, app: &AppHandle) {
+async fn expire_stale_peers(
+    peers: &RwLock<HashMap<String, DiscoveredPeerEntry>>,
+    events: &broadcast::Sender<DiscoveryEvent>,
+) {
     let now = Instant::now();
     let removed = {
         let mut guard = peers.write().await;
@@ -420,11 +432,14 @@ async fn expire_stale_peers(peers: &RwLock<HashMap<String, DiscoveredPeerEntry>>
     };
 
     if removed {
-        publish_snapshot(peers, app).await;
+        publish_snapshot(peers, events).await;
     }
 }
 
-async fn publish_snapshot(peers: &RwLock<HashMap<String, DiscoveredPeerEntry>>, app: &AppHandle) {
+async fn publish_snapshot(
+    peers: &RwLock<HashMap<String, DiscoveredPeerEntry>>,
+    events: &broadcast::Sender<DiscoveryEvent>,
+) {
     let mut snapshots = peers
         .read()
         .await
@@ -437,21 +452,11 @@ async fn publish_snapshot(peers: &RwLock<HashMap<String, DiscoveredPeerEntry>>, 
             .then_with(|| left.host.cmp(&right.host))
     });
 
-    if let Err(error) = app.emit(
-        "peerDiscoveryChanged",
-        serde_json::json!({ "peers": snapshots }),
-    ) {
-        eprintln!("Could not publish LAN discovery update: {error}");
-    }
+    let _ = events.send(DiscoveryEvent::PeersChanged(snapshots));
 }
 
-fn publish_error(app: &AppHandle, message: String) {
-    if let Err(error) = app.emit(
-        "peerDiscoveryError",
-        serde_json::json!({ "message": message }),
-    ) {
-        eprintln!("Could not publish LAN discovery error: {error}");
-    }
+fn publish_error(events: &broadcast::Sender<DiscoveryEvent>, message: String) {
+    let _ = events.send(DiscoveryEvent::Error(message));
 }
 
 #[cfg(test)]
