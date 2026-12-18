@@ -15,11 +15,13 @@ pub struct AppState {
     pub security: StdMutex<Option<core::security::SecurityContext>>,
     pub device_name: RwLock<String>,
     pub discovery_events: broadcast::Sender<DiscoveryEvent>,
+    pub transfer_events: broadcast::Sender<core::peer::DownloadProgressSnapshot>,
 }
 
 impl Default for AppState {
     fn default() -> Self {
         let (discovery_events, _) = broadcast::channel(128);
+        let (transfer_events, _) = broadcast::channel(256);
         let shared_directory_service = dirs::home_dir()
             .map(|home| {
                 core::shared_directory::SharedDirectoryService::open(
@@ -45,6 +47,7 @@ impl Default for AppState {
                     .unwrap_or_else(|| "This device".to_owned()),
             ),
             discovery_events,
+            transfer_events,
         }
     }
 }
@@ -92,6 +95,25 @@ pub fn run() {
                                 "peerDiscoveryError",
                                 serde_json::json!({ "message": message }),
                             );
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+
+            let mut transfer_events = state.transfer_events.subscribe();
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match transfer_events.recv().await {
+                        Ok(progress) => {
+                            let event_name = if progress.status == "TRANSFERRING" {
+                                "transferProgress"
+                            } else {
+                                "transferStatusChanged"
+                            };
+                            let _ = app_handle.emit(event_name, progress);
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(broadcast::error::RecvError::Closed) => break,
