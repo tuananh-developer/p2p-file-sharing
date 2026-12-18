@@ -2,8 +2,11 @@ import type {
   BackendEvent,
   BackendStatusSnapshot,
   DownloadAccepted,
+  FileSearchResponse,
   DiscoveredPeerSnapshot,
   P2PBridgeApi,
+  PeerSnapshot,
+  RemoteFileSearchResult,
   RemotePeerSnapshot,
   ResumableDownloadSnapshot,
   SecuritySnapshot,
@@ -243,9 +246,9 @@ export function installTauriBridge(): void {
         publish("connectionStatusChanged", {});
         return snapshot;
       },
-      getStatus: () => invoke("peer_status"),
-      list: () => invoke("list_peers"),
-      discoveredList: () => invoke("list_lan_discovered_peers"),
+      getStatus: () => invoke<PeerSnapshot>("peer_status"),
+      list: () => invoke<RemotePeerSnapshot[]>("list_peers"),
+      discoveredList: () => invoke<DiscoveredPeerSnapshot[]>("list_lan_discovered_peers"),
       connect: async (input) => {
         const nearby = await invoke<DiscoveredPeerSnapshot[]>("list_lan_discovered_peers");
         const match = nearby.find((peer) =>
@@ -278,12 +281,12 @@ export function installTauriBridge(): void {
         publish("sharedDirectoryChanged", snapshot as unknown as Record<string, unknown>);
         return snapshot;
       },
-      getDirectory: () => invoke("get_shared_directory"),
+      getDirectory: () => invoke<SharedDirectorySnapshot>("get_shared_directory"),
       listLocalFiles: () => invoke<SharedFileSnapshot[]>("list_local_shared_files"),
     },
     files: {
-      listRemote: (peerId) => invoke("list_remote_files", { peerId }),
-      search: (keyword) => invoke("search_peer_files", { keyword }),
+      listRemote: (peerId) => invoke<RemoteFileSearchResult[]>("list_remote_files", { peerId }),
+      search: (keyword) => invoke<FileSearchResponse>("search_peer_files", { keyword }),
     },
     security: {
       getStatus: () => invoke<SecuritySnapshot>("security_status"),
