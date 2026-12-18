@@ -106,7 +106,8 @@ async function startDownload(
   fileName: string,
 ): Promise<DownloadAccepted | null> {
   const candidates = [...new Set(peerIds.filter((peerId) => peerId.trim()))];
-  if (candidates.length === 0) {
+  const firstPeerId = candidates[0];
+  if (!firstPeerId) {
     throw new Error("At least one connected source peer is required.");
   }
 
@@ -116,7 +117,7 @@ async function startDownload(
   const taskId = crypto.randomUUID();
   const initial: TransferSnapshot = {
     taskId,
-    peerId: candidates[0],
+    peerId: firstPeerId,
     fileName,
     targetFileName: fileName,
     status: "QUEUED",
