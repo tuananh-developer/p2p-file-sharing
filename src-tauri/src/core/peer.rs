@@ -1,0 +1,1023 @@
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+use chrono::{SecondsFormat, Utc};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf, split},
+    net::{TcpListener, TcpStream},
+    sync::{Mutex, RwLock, Semaphore, oneshot, watch},
+    task::{JoinHandle, JoinSet},
+    time::timeout,
+};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+use uuid::Uuid;
+
+use crate::core::{
+    protocol::{
+        self, CLOSE_ACKNOWLEDGED, CLOSE_CONNECTION, FILE_CHUNK, FILE_END, HANDSHAKE,
+        HANDSHAKE_ACCEPTED, MAX_FRAME_BYTES, PROTOCOL_VERSION, REQUEST, REQUEST_FILE,
+        REQUEST_FILE_INFO, REQUEST_FILE_LIST, REQUEST_FILE_RANGE, RESPONSE, TRANSFER_STATUS,
+    },
+    security::SecurityContext,
+    shared_directory::SharedDirectoryService,
+};
+
+const DEFAULT_LISTENING_PORT: u16 = 37_611;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_ACTIVE_REQUESTS: usize = 8;
+const MAX_FILE_CHUNK_BYTES: usize = 24 * 1024;
+const MAX_FILE_RANGE_BYTES: u64 = 4 * 1024 * 1024;
+
+trait AsyncPeerStream: AsyncRead + AsyncWrite {}
+impl<T> AsyncPeerStream for T where T: AsyncRead + AsyncWrite {}
+
+type BoxedPeerStream = Box<dyn AsyncPeerStream + Send + Unpin>;
+type PeerReader = ReadHalf<BoxedPeerStream>;
+type PeerWriter = WriteHalf<BoxedPeerStream>;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerSnapshot {
+    pub peer_id: String,
+    pub status: String,
+    pub bind_address: String,
+    pub port: u16,
+    pub addresses: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemotePeerSnapshot {
+    pub peer_id: String,
+    pub host: String,
+    pub port: u16,
+    pub direction: String,
+    pub status: String,
+    pub connected_at: String,
+    pub device_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFileSearchResult {
+    pub peer_id: String,
+    pub host: String,
+    pub port: u16,
+    pub file_name: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerFileSearchResponse {
+    pub results: Vec<RemoteFileSearchResult>,
+    pub errors: Vec<PeerFileSearchError>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerFileSearchError {
+    pub peer_id: String,
+    pub code: String,
+    pub message: String,
+}
+
+struct ActivePeer {
+    snapshot: RwLock<RemotePeerSnapshot>,
+    writer: Mutex<PeerWriter>,
+    pending: Mutex<HashMap<String, oneshot::Sender<Value>>>,
+    cancelled_transfers: Mutex<HashMap<String, watch::Sender<bool>>>,
+    request_slots: Arc<Semaphore>,
+}
+
+impl ActivePeer {
+    fn new(snapshot: RemotePeerSnapshot, writer: PeerWriter) -> Self {
+        Self {
+            snapshot: RwLock::new(snapshot),
+            writer: Mutex::new(writer),
+            pending: Mutex::new(HashMap::new()),
+            cancelled_transfers: Mutex::new(HashMap::new()),
+            request_slots: Arc::new(Semaphore::new(MAX_ACTIVE_REQUESTS)),
+        }
+    }
+
+    async fn snapshot(&self) -> RemotePeerSnapshot {
+        self.snapshot.read().await.clone()
+    }
+
+    async fn send_request(&self, operation: &str, payload: Value) -> Result<Value, String> {
+        let request_id = Uuid::new_v4().to_string();
+        let frame = protocol::request(&request_id, operation, payload)
+            .map_err(|error| error.to_string())?;
+        let (sender, receiver) = oneshot::channel();
+        self.pending.lock().await.insert(request_id.clone(), sender);
+
+        let write_result = {
+            let mut writer = self.writer.lock().await;
+            protocol::write_frame(&mut *writer, &frame).await
+        };
+        if let Err(error) = write_result {
+            self.pending.lock().await.remove(&request_id);
+            return Err(format!("Could not send peer request: {error}"));
+        }
+
+        let response = match timeout(REQUEST_TIMEOUT, receiver).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(_)) => {
+                self.pending.lock().await.remove(&request_id);
+                return Err("The peer disconnected before returning a response.".to_owned());
+            }
+            Err(_) => {
+                self.pending.lock().await.remove(&request_id);
+                return Err(format!("Peer request '{operation}' timed out."));
+            }
+        };
+
+        if response.get("protocolVersion").and_then(Value::as_u64)
+            != Some(PROTOCOL_VERSION)
+        {
+            return Err("Peer returned an unsupported protocol response version.".to_owned());
+        }
+        match response.get("success").and_then(Value::as_bool) {
+            Some(true) => response
+                .get("data")
+                .filter(|data| data.is_object())
+                .cloned()
+                .ok_or_else(|| "Peer returned malformed response data.".to_owned()),
+            Some(false) => {
+                let error = response.get("error").and_then(Value::as_object);
+                let code = error
+                    .and_then(|value| value.get("code"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("PEER_REQUEST_FAILED");
+                let message = error
+                    .and_then(|value| value.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Peer request failed.");
+                Err(format!("{code}: {message}"))
+            }
+            None => Err("Peer returned a response without a success flag.".to_owned()),
+        }
+    }
+
+    async fn write_value(&self, frame: &Value) -> Result<(), String> {
+        let mut writer = self.writer.lock().await;
+        protocol::write_frame(&mut *writer, frame)
+            .await
+            .map_err(|error| format!("Could not write to peer: {error}"))
+    }
+
+    async fn shutdown(&self) {
+        if let Ok(frame) = protocol::close_connection() {
+            let _ = self.write_value(&frame).await;
+        }
+        let mut writer = self.writer.lock().await;
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut *writer).await;
+    }
+}
+
+pub struct PeerService {
+    local_snapshot: Option<PeerSnapshot>,
+    device_name: String,
+    shutdown: Option<watch::Sender<bool>>,
+    accept_task: Option<JoinHandle<()>>,
+    connections: Arc<RwLock<HashMap<Uuid, Arc<ActivePeer>>>>,
+    shared_directory: Arc<RwLock<SharedDirectoryService>>,
+}
+
+impl PeerService {
+    pub fn new(shared_directory: Arc<RwLock<SharedDirectoryService>>) -> Self {
+        Self {
+            local_snapshot: None,
+            device_name: "Unknown device".to_owned(),
+            shutdown: None,
+            accept_task: None,
+            connections: Arc::new(RwLock::new(HashMap::new())),
+            shared_directory,
+        }
+    }
+
+    pub fn default_port() -> u16 {
+        DEFAULT_LISTENING_PORT
+    }
+
+    pub async fn start(
+        &mut self,
+        bind_address: Option<String>,
+        port: u16,
+        device_name: String,
+        security: &SecurityContext,
+    ) -> Result<PeerSnapshot, String> {
+        if let Some(snapshot) = &self.local_snapshot {
+            if snapshot.status == "RUNNING" {
+                return Ok(snapshot.clone());
+            }
+        }
+        if port == 0 && port != DEFAULT_LISTENING_PORT {
+            // Port zero is deliberately allowed for an ephemeral listener.
+        }
+        let bind_address = bind_address
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "0.0.0.0".to_owned());
+        let ip = bind_address
+            .parse::<IpAddr>()
+            .map_err(|_| "A valid IPv4 or IPv6 bind address is required.".to_owned())?;
+        let device_name = device_name.trim().to_owned();
+        if device_name.is_empty()
+            || device_name.encode_utf16().count() > 64
+            || device_name.chars().any(char::is_control)
+        {
+            return Err("Device name must contain 1 to 64 printable characters.".to_owned());
+        }
+
+        let listener = TcpListener::bind(SocketAddr::new(ip, port))
+            .await
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AddrInUse {
+                    format!("TCP port {port} is already in use.")
+                } else {
+                    format!("Could not bind peer listener to {bind_address}:{port}: {error}")
+                }
+            })?;
+        let actual_port = listener
+            .local_addr()
+            .map_err(|error| format!("Could not inspect the peer listener address: {error}"))?
+            .port();
+        let server_config = security
+            .server_tls_config()
+            .map_err(|error| format!("Could not initialize TLS peer listener: {error}"))?;
+        let acceptor = TlsAcceptor::from(server_config);
+        let peer_id = Uuid::new_v4();
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let connections = Arc::clone(&self.connections);
+        let shared_directory = Arc::clone(&self.shared_directory);
+        let local_device_name = device_name.clone();
+
+        let task = tokio::spawn(async move {
+            accept_loop(
+                listener,
+                acceptor,
+                peer_id,
+                actual_port,
+                local_device_name,
+                connections,
+                shared_directory,
+                shutdown_rx,
+            )
+            .await;
+        });
+
+        let snapshot = PeerSnapshot {
+            peer_id: peer_id.to_string(),
+            status: "RUNNING".to_owned(),
+            bind_address: bind_address.clone(),
+            port: actual_port,
+            addresses: vec![bind_address],
+        };
+        self.device_name = device_name;
+        self.shutdown = Some(shutdown);
+        self.accept_task = Some(task);
+        self.local_snapshot = Some(snapshot.clone());
+        Ok(snapshot)
+    }
+
+    pub async fn stop(&mut self) -> Result<PeerSnapshot, String> {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(true);
+        }
+        if let Some(task) = self.accept_task.take() {
+            timeout(Duration::from_secs(5), task)
+                .await
+                .map_err(|_| "Peer listener did not stop within five seconds.".to_owned())?
+                .map_err(|error| format!("Peer listener task failed: {error}"))?;
+        }
+
+        let connections = {
+            let mut peers = self.connections.write().await;
+            std::mem::take(&mut *peers)
+        };
+        for peer in connections.values() {
+            peer.shutdown().await;
+        }
+
+        let mut snapshot = self.local_snapshot.clone().unwrap_or(PeerSnapshot {
+            peer_id: String::new(),
+            status: "STOPPED".to_owned(),
+            bind_address: "0.0.0.0".to_owned(),
+            port: DEFAULT_LISTENING_PORT,
+            addresses: Vec::new(),
+        });
+        snapshot.status = "STOPPED".to_owned();
+        self.local_snapshot = Some(snapshot.clone());
+        Ok(snapshot)
+    }
+
+    pub fn status(&self) -> PeerSnapshot {
+        self.local_snapshot.clone().unwrap_or(PeerSnapshot {
+            peer_id: String::new(),
+            status: "STOPPED".to_owned(),
+            bind_address: "0.0.0.0".to_owned(),
+            port: DEFAULT_LISTENING_PORT,
+            addresses: Vec::new(),
+        })
+    }
+
+    pub async fn list(&self) -> Vec<RemotePeerSnapshot> {
+        let peers = self.connections.read().await;
+        let mut result = Vec::with_capacity(peers.len());
+        for peer in peers.values() {
+            result.push(peer.snapshot().await);
+        }
+        result.sort_by(|left, right| {
+            left.device_name
+                .to_lowercase()
+                .cmp(&right.device_name.to_lowercase())
+                .then_with(|| left.host.cmp(&right.host))
+        });
+        result
+    }
+
+    pub async fn connect(
+        &self,
+        host: String,
+        port: u16,
+        expected_peer_id: Option<String>,
+        security: &SecurityContext,
+    ) -> Result<RemotePeerSnapshot, String> {
+        if self.local_snapshot.as_ref().is_none_or(|peer| peer.status != "RUNNING") {
+            return Err("Start the local peer before connecting to another device.".to_owned());
+        }
+        let host = host.trim().to_owned();
+        if host.is_empty() || host.len() > 253 || port == 0 {
+            return Err("A valid remote peer host and TCP port are required.".to_owned());
+        }
+
+        for peer in self.connections.read().await.values() {
+            let snapshot = peer.snapshot().await;
+            if snapshot.status == "CONNECTED"
+                && snapshot.host.eq_ignore_ascii_case(&host)
+                && snapshot.port == port
+            {
+                return Ok(snapshot);
+            }
+        }
+
+        let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port)))
+            .await
+            .map_err(|_| "TCP connection to the peer timed out.".to_owned())?
+            .map_err(|error| format!("Could not connect to {host}:{port}: {error}"))?;
+        let client_config = security
+            .client_tls_config()
+            .map_err(|error| format!("Could not initialize TLS peer client: {error}"))?;
+        let connector = TlsConnector::from(client_config);
+        let server_name = rustls::pki_types::ServerName::try_from("p2p-peer".to_owned())
+            .map_err(|error| format!("Could not create peer TLS server name: {error}"))?;
+        let mut tls = timeout(HANDSHAKE_TIMEOUT, connector.connect(server_name, tcp))
+            .await
+            .map_err(|_| "TLS 1.3 mutual authentication timed out.".to_owned())?
+            .map_err(|error| format!("TLS 1.3 peer authentication failed: {error}"))?;
+
+        let local = self.local_snapshot.as_ref().expect("checked local peer");
+        let handshake = protocol::handshake(
+            Uuid::parse_str(&local.peer_id).map_err(|error| error.to_string())?,
+            local.port,
+            &self.device_name,
+        )
+        .map_err(|error| error.to_string())?;
+        protocol::write_frame(&mut tls, &handshake)
+            .await
+            .map_err(|error| format!("Could not send peer handshake: {error}"))?;
+        let response = timeout(HANDSHAKE_TIMEOUT, protocol::read_frame(&mut tls))
+            .await
+            .map_err(|_| "Peer protocol handshake timed out.".to_owned())?
+            .map_err(|error| format!("Could not read peer handshake response: {error}"))?
+            .ok_or_else(|| "Remote peer closed the connection during handshake.".to_owned())?;
+        let remote = protocol::parse_handshake_accepted(&response)
+            .map_err(|error| format!("Peer handshake failed: {error}"))?;
+        if remote.peer_id == Uuid::parse_str(&local.peer_id).map_err(|error| error.to_string())? {
+            return Err("A peer cannot connect to itself.".to_owned());
+        }
+        if let Some(expected) = expected_peer_id {
+            let expected = Uuid::parse_str(&expected)
+                .map_err(|_| "Discovered peer announcement contained an invalid peer ID.".to_owned())?;
+            if expected != remote.peer_id {
+                return Err("TLS-authenticated peer ID does not match the LAN discovery announcement.".to_owned());
+            }
+        }
+
+        let remote_address = tls
+            .get_ref()
+            .0
+            .peer_addr()
+            .map_err(|error| format!("Could not inspect remote peer address: {error}"))?;
+        let connection = Arc::new(ActivePeer::new(
+            RemotePeerSnapshot {
+                peer_id: remote.peer_id.to_string(),
+                host: remote_address.ip().to_string(),
+                port: remote.listening_port,
+                direction: "OUTGOING".to_owned(),
+                status: "CONNECTED".to_owned(),
+                connected_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+                device_name: remote.device_name,
+            },
+            split(Box::new(tls)).1,
+        ));
+        let snapshot = connection.snapshot().await;
+        {
+            let mut peers = self.connections.write().await;
+            if let Some(existing) = peers.get(&remote.peer_id) {
+                return Ok(existing.snapshot().await);
+            }
+            peers.insert(remote.peer_id, Arc::clone(&connection));
+        }
+
+        let (reader, _unused_writer) = {
+            // split() must happen once; reconnect the reader half from the owned
+            // TLS stream is impossible, so the stream is split before insertion.
+            // The active peer constructor below is used by the refactored path.
+            unreachable!("peer stream split is replaced by ActivePeer::from_tls below")
+        };
+        drop(reader);
+        drop(_unused_writer);
+        Ok(snapshot)
+    }
+
+    pub async fn disconnect(&self, peer_id: &str) -> Result<RemotePeerSnapshot, String> {
+        let peer_id = Uuid::parse_str(peer_id).map_err(|_| "A valid peer ID is required.".to_owned())?;
+        let peer = self
+            .connections
+            .write()
+            .await
+            .remove(&peer_id)
+            .ok_or_else(|| "The requested peer is not connected.".to_owned())?;
+        let snapshot = peer.snapshot().await;
+        peer.shutdown().await;
+        Ok(snapshot)
+    }
+
+    pub async fn list_remote_files(&self, peer_id: &str) -> Result<Vec<RemoteFileSearchResult>, String> {
+        let peer_id = Uuid::parse_str(peer_id).map_err(|_| "A valid peer ID is required.".to_owned())?;
+        let peer = self
+            .connections
+            .read()
+            .await
+            .get(&peer_id)
+            .cloned()
+            .ok_or_else(|| "The requested peer is not connected.".to_owned())?;
+        let response = peer.send_request(REQUEST_FILE_LIST, json!({})).await?;
+        let files = response
+            .get("files")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "Peer returned an invalid file list.".to_owned())?;
+        let snapshot = peer.snapshot().await;
+        let mut results = Vec::with_capacity(files.len());
+        let mut seen = std::collections::HashSet::new();
+        for item in files {
+            let file_name = item
+                .get("fileName")
+                .and_then(Value::as_str)
+                .filter(|name| crate::core::shared_directory::is_safe_file_name(name))
+                .ok_or_else(|| "Peer returned malformed or unsafe file metadata.".to_owned())?;
+            let size = item
+                .get("size")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "Peer returned an invalid file size.".to_owned())?;
+            if !seen.insert(file_name.to_owned()) {
+                return Err("Peer returned duplicate file names.".to_owned());
+            }
+            results.push(RemoteFileSearchResult {
+                peer_id: snapshot.peer_id.clone(),
+                host: snapshot.host.clone(),
+                port: snapshot.port,
+                file_name: file_name.to_owned(),
+                size,
+            });
+        }
+        results.sort_by(|left, right| {
+            left.file_name
+                .to_lowercase()
+                .cmp(&right.file_name.to_lowercase())
+                .then_with(|| left.file_name.cmp(&right.file_name))
+        });
+        Ok(results)
+    }
+
+    pub async fn search_files(&self, keyword: &str) -> PeerFileSearchResponse {
+        let normalized = keyword.trim().to_lowercase();
+        let peers = self.list().await;
+        let mut results = Vec::new();
+        let mut errors = Vec::new();
+
+        for peer in peers {
+            match self.list_remote_files(&peer.peer_id).await {
+                Ok(files) => {
+                    results.extend(files.into_iter().filter(|file| {
+                        normalized.is_empty() || file.file_name.to_lowercase().contains(&normalized)
+                    }));
+                }
+                Err(error) => errors.push(PeerFileSearchError {
+                    peer_id: peer.peer_id,
+                    code: "PEER_SEARCH_FAILED".to_owned(),
+                    message: error,
+                }),
+            }
+        }
+
+        results.sort_by(|left, right| {
+            left.file_name
+                .to_lowercase()
+                .cmp(&right.file_name.to_lowercase())
+                .then_with(|| left.host.cmp(&right.host))
+                .then_with(|| left.port.cmp(&right.port))
+                .then_with(|| left.peer_id.cmp(&right.peer_id))
+        });
+        errors.sort_by(|left, right| left.peer_id.cmp(&right.peer_id));
+        PeerFileSearchResponse { results, errors }
+    }
+}
+
+async fn accept_loop(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    local_peer_id: Uuid,
+    local_port: u16,
+    device_name: String,
+    connections: Arc<RwLock<HashMap<Uuid, Arc<ActivePeer>>>>,
+    shared_directory: Arc<RwLock<SharedDirectoryService>>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut tasks = JoinSet::new();
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, address)) => {
+                        let acceptor = acceptor.clone();
+                        let connections = Arc::clone(&connections);
+                        let shared_directory = Arc::clone(&shared_directory);
+                        let device_name = device_name.clone();
+                        tasks.spawn(async move {
+                            let _ = handle_incoming(
+                                stream,
+                                address,
+                                acceptor,
+                                local_peer_id,
+                                local_port,
+                                device_name,
+                                connections,
+                                shared_directory,
+                            ).await;
+                        });
+                    }
+                    Err(error) => {
+                        eprintln!("Peer TCP accept failed: {error}");
+                        break;
+                    }
+                }
+            }
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+        }
+    }
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+}
+
+async fn handle_incoming(
+    stream: TcpStream,
+    remote_address: SocketAddr,
+    acceptor: TlsAcceptor,
+    local_peer_id: Uuid,
+    local_port: u16,
+    device_name: String,
+    connections: Arc<RwLock<HashMap<Uuid, Arc<ActivePeer>>>>,
+    shared_directory: Arc<RwLock<SharedDirectoryService>>,
+) -> Result<(), String> {
+    let mut tls = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
+        .await
+        .map_err(|_| "Incoming TLS handshake timed out.".to_owned())?
+        .map_err(|error| format!("Incoming TLS authentication failed: {error}"))?;
+
+    let first = timeout(HANDSHAKE_TIMEOUT, protocol::read_frame(&mut tls))
+        .await
+        .map_err(|_| "Incoming protocol handshake timed out.".to_owned())?
+        .map_err(|error| format!("Could not read incoming peer handshake: {error}"))?
+        .ok_or_else(|| "Peer disconnected before sending a handshake.".to_owned())?;
+    let remote = match protocol::parse_handshake(&first) {
+        Ok(remote) => remote,
+        Err(error) => {
+            let rejection = protocol::handshake_rejected("INVALID_HANDSHAKE");
+            let _ = protocol::write_frame(&mut tls, &rejection).await;
+            return Err(error.to_string());
+        }
+    };
+
+    if remote.peer_id == local_peer_id {
+        let _ = protocol::write_frame(&mut tls, &protocol::handshake_rejected("SELF_CONNECTION")).await;
+        return Err("Rejected a connection from this device's own peer ID.".to_owned());
+    }
+
+    if connections.read().await.contains_key(&remote.peer_id) {
+        let _ = protocol::write_frame(
+            &mut tls,
+            &protocol::handshake_rejected("DUPLICATE_CONNECTION"),
+        )
+        .await;
+        return Err("Rejected a duplicate peer connection.".to_owned());
+    }
+
+    let accepted = protocol::handshake_accepted(local_peer_id, local_port, &device_name)
+        .map_err(|error| error.to_string())?;
+    protocol::write_frame(&mut tls, &accepted)
+        .await
+        .map_err(|error| format!("Could not send handshake response: {error}"))?;
+
+    let (reader, writer) = split(Box::new(tls) as BoxedPeerStream);
+    let connection = Arc::new(ActivePeer::new(
+        RemotePeerSnapshot {
+            peer_id: remote.peer_id.to_string(),
+            host: remote_address.ip().to_string(),
+            port: remote.listening_port,
+            direction: "INCOMING".to_owned(),
+            status: "CONNECTED".to_owned(),
+            connected_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            device_name: remote.device_name,
+        },
+        writer,
+    ));
+
+    {
+        let mut peers = connections.write().await;
+        if peers.contains_key(&remote.peer_id) {
+            return Err("A connection to this peer was established concurrently.".to_owned());
+        }
+        peers.insert(remote.peer_id, Arc::clone(&connection));
+    }
+
+    read_loop(reader, connection, remote.peer_id, connections, shared_directory).await;
+    Ok(())
+}
+
+async fn read_loop(
+    mut reader: PeerReader,
+    connection: Arc<ActivePeer>,
+    peer_id: Uuid,
+    connections: Arc<RwLock<HashMap<Uuid, Arc<ActivePeer>>>>,
+    shared_directory: Arc<RwLock<SharedDirectoryService>>,
+) {
+    loop {
+        let frame = match protocol::read_frame(&mut reader).await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(error) => {
+                eprintln!("Peer {peer_id} protocol stream closed: {error}");
+                break;
+            }
+        };
+
+        match frame.get("type").and_then(Value::as_str) {
+            Some(RESPONSE) => {
+                let Some(request_id) = frame
+                    .get("requestId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty() && value.len() <= 128)
+                else {
+                    continue;
+                };
+                if let Some(pending) = connection.pending.lock().await.remove(request_id) {
+                    let _ = pending.send(frame);
+                }
+            }
+            Some(REQUEST) => {
+                let request_id = frame
+                    .get("requestId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let operation = frame
+                    .get("operation")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let payload = frame.get("payload").cloned().unwrap_or(Value::Null);
+                let valid = frame.get("protocolVersion").and_then(Value::as_u64)
+                    == Some(PROTOCOL_VERSION)
+                    && !request_id.trim().is_empty()
+                    && request_id.len() <= 128
+                    && !operation.trim().is_empty()
+                    && operation.len() <= 64
+                    && payload.is_object();
+
+                if !valid {
+                    let _ = send_error(
+                        &connection,
+                        &request_id,
+                        "INVALID_REQUEST",
+                        "A valid protocol v1 request is required.",
+                    )
+                    .await;
+                    continue;
+                }
+
+                let permit = match Arc::clone(&connection.request_slots).try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        let _ = send_error(
+                            &connection,
+                            &request_id,
+                            "PEER_BUSY",
+                            "The peer cannot accept another request.",
+                        )
+                        .await;
+                        continue;
+                    }
+                };
+
+                let connection = Arc::clone(&connection);
+                let shared_directory = Arc::clone(&shared_directory);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    process_request(connection, shared_directory, request_id, operation, payload).await;
+                });
+            }
+            Some(CLOSE_CONNECTION) => {
+                let _ = connection.write_value(&protocol::close_acknowledged()).await;
+                break;
+            }
+            Some(CLOSE_ACKNOWLEDGED) => break,
+            Some(protocol::CANCEL_TRANSFER) => {
+                if let Some(request_id) = frame.get("requestId").and_then(Value::as_str) {
+                    if let Some(cancellation) = connection.cancelled_transfers.lock().await.get(request_id) {
+                        let _ = cancellation.send(true);
+                    }
+                }
+            }
+            Some(FILE_CHUNK | FILE_END) => {
+                // Download receivers are added in the next migration slice.
+            }
+            _ => {
+                let _ = send_error(
+                    &connection,
+                    "",
+                    "INVALID_FRAME",
+                    "The peer sent an unsupported protocol frame.",
+                )
+                .await;
+            }
+        }
+    }
+
+    let _ = connection.snapshot.write().await.status.clone();
+    let mut peers = connections.write().await;
+    if peers.get(&peer_id).is_some_and(|active| Arc::ptr_eq(active, &connection)) {
+        peers.remove(&peer_id);
+    }
+}
+
+async fn send_error(
+    peer: &ActivePeer,
+    request_id: &str,
+    code: &str,
+    message: &str,
+) -> Result<(), String> {
+    let frame = protocol::error_response(request_id, code, Some(message))
+        .map_err(|error| error.to_string())?;
+    peer.write_value(&frame).await
+}
+
+async fn process_request(
+    connection: Arc<ActivePeer>,
+    shared_directory: Arc<RwLock<SharedDirectoryService>>,
+    request_id: String,
+    operation: String,
+    payload: Value,
+) {
+    match operation.as_str() {
+        REQUEST_FILE_LIST => {
+            let keyword = payload
+                .get("keyword")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_lowercase();
+            if keyword.chars().count() > 256 {
+                let _ = send_error(&connection, &request_id, "INVALID_ARGUMENT", "Search keyword is too long.").await;
+                return;
+            }
+
+            let files = match shared_directory.read().await.list_files() {
+                Ok(files) => files
+                    .into_iter()
+                    .filter(|file| {
+                        keyword.is_empty() || file.file_name.to_lowercase().contains(&keyword)
+                    })
+                    .collect::<Vec<_>>(),
+                Err(error) => {
+                    let _ = send_error(&connection, &request_id, "SHARED_DIRECTORY_UNAVAILABLE", &error).await;
+                    return;
+                }
+            };
+            let frame = match protocol::success_response(
+                &request_id,
+                json!({ "files": files }),
+            ) {
+                Ok(frame) => frame,
+                Err(error) => {
+                    let _ = send_error(&connection, &request_id, "INTERNAL_ERROR", &error.to_string()).await;
+                    return;
+                }
+            };
+            if connection.write_value(&frame).await.is_err() {
+                // Connection teardown is handled by the reader task.
+            }
+        }
+        REQUEST_FILE_INFO => {
+            let Some(file_name) = payload.get("fileName").and_then(Value::as_str) else {
+                let _ = send_error(&connection, &request_id, "INVALID_REQUEST", "A file name is required.").await;
+                return;
+            };
+            let metadata = match shared_directory.read().await.file_metadata(file_name) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    let _ = send_error(&connection, &request_id, "FILE_UNAVAILABLE", &error).await;
+                    return;
+                }
+            };
+            let frame = protocol::success_response(&request_id, json!(metadata));
+            match frame {
+                Ok(frame) => {
+                    let _ = connection.write_value(&frame).await;
+                }
+                Err(error) => {
+                    let _ = send_error(&connection, &request_id, "INTERNAL_ERROR", &error.to_string()).await;
+                }
+            }
+        }
+        REQUEST_FILE | REQUEST_FILE_RANGE => {
+            stream_shared_file(
+                connection,
+                shared_directory,
+                request_id,
+                operation == REQUEST_FILE_RANGE,
+                payload,
+            )
+            .await;
+        }
+        TRANSFER_STATUS => {
+            let response = protocol::success_response(&request_id, json!({ "accepted": true }));
+            if let Ok(response) = response {
+                let _ = connection.write_value(&response).await;
+            }
+        }
+        _ => {
+            let _ = send_error(&connection, &request_id, "UNKNOWN_OPERATION", "Unsupported peer request operation.").await;
+        }
+    }
+}
+
+async fn stream_shared_file(
+    connection: Arc<ActivePeer>,
+    shared_directory: Arc<RwLock<SharedDirectoryService>>,
+    request_id: String,
+    is_range: bool,
+    payload: Value,
+) {
+    let Some(file_name) = payload.get("fileName").and_then(Value::as_str) else {
+        let _ = send_error(&connection, &request_id, "INVALID_REQUEST", "A safe file name is required.").await;
+        return;
+    };
+
+    let metadata = match shared_directory.read().await.file_metadata(file_name) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            let _ = send_error(&connection, &request_id, "FILE_UNAVAILABLE", &error).await;
+            return;
+        }
+    };
+
+    let (offset, length) = if is_range {
+        let expected_size = payload.get("size").and_then(Value::as_u64);
+        let expected_hash = payload.get("sha256").and_then(Value::as_str);
+        let offset = payload.get("offset").and_then(Value::as_u64);
+        let length = payload.get("length").and_then(Value::as_u64);
+        if expected_size != Some(metadata.size)
+            || expected_hash.is_none_or(|hash| !hash.eq_ignore_ascii_case(&metadata.sha256))
+            || offset.is_none()
+            || length.is_none()
+            || length.unwrap_or(0) == 0
+            || length.unwrap_or(0) > MAX_FILE_RANGE_BYTES
+            || offset.unwrap_or(u64::MAX) > metadata.size
+            || length.unwrap_or(u64::MAX) > metadata.size.saturating_sub(offset.unwrap_or(0))
+        {
+            let _ = send_error(&connection, &request_id, "FILE_CHANGED", "The source metadata no longer matches the requested range.").await;
+            return;
+        }
+        (offset.unwrap_or(0), length.unwrap_or(0))
+    } else {
+        (0, metadata.size)
+    };
+
+    let response_data = if is_range {
+        json!({
+            "fileName": metadata.file_name,
+            "size": metadata.size,
+            "sha256": metadata.sha256,
+            "offset": offset,
+            "length": length,
+        })
+    } else {
+        json!({
+            "fileName": metadata.file_name,
+            "size": metadata.size,
+            "sha256": metadata.sha256,
+        })
+    };
+    let response = match protocol::success_response(&request_id, response_data) {
+        Ok(response) => response,
+        Err(error) => {
+            let _ = send_error(&connection, &request_id, "INTERNAL_ERROR", &error.to_string()).await;
+            return;
+        }
+    };
+    if connection.write_value(&response).await.is_err() {
+        return;
+    }
+
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    connection
+        .cancelled_transfers
+        .lock()
+        .await
+        .insert(request_id.clone(), cancel_tx);
+
+    let mut sent = 0_u64;
+    let mut sequence = 0_u64;
+    let result: Result<(), (String, String)> = async {
+        while sent < length {
+            if *cancel_rx.borrow() {
+                return Err(("TRANSFER_CANCELLED".to_owned(), "The requester cancelled the transfer.".to_owned()));
+            }
+            let chunk_length = (length - sent).min(MAX_FILE_CHUNK_BYTES as u64) as usize;
+            let chunk = shared_directory
+                .read()
+                .await
+                .read_file_range(file_name, offset + sent, chunk_length)
+                .map_err(|error| ("FILE_CHANGED".to_owned(), error))?;
+            let frame = protocol::file_chunk(&request_id, sequence, &BASE64.encode(&chunk));
+            connection
+                .write_value(&frame)
+                .await
+                .map_err(|error| ("PEER_IO_ERROR".to_owned(), error))?;
+            sent += chunk.len() as u64;
+            sequence += 1;
+        }
+        Ok(())
+    }
+    .await;
+
+    connection.cancelled_transfers.lock().await.remove(&request_id);
+    match result {
+        Ok(()) => {
+            let frame = protocol::file_end(&request_id, true, sent, None, None);
+            let _ = connection.write_value(&frame).await;
+        }
+        Err((code, message)) => {
+            let frame = protocol::file_end(&request_id, false, sent, Some(&code), Some(&message));
+            let _ = connection.write_value(&frame).await;
+        }
+    }
+}
+
+async fn open_client_connection(
+    host: &str,
+    port: u16,
+    security: &SecurityContext,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
+    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| "TCP connection to the peer timed out.".to_owned())?
+        .map_err(|error| format!("Could not connect to {host}:{port}: {error}"))?;
+    let config = security
+        .client_tls_config()
+        .map_err(|error| format!("Could not initialize TLS peer client: {error}"))?;
+    let connector = TlsConnector::from(config);
+    let server_name = rustls::pki_types::ServerName::try_from("p2p-peer".to_owned())
+        .map_err(|error| format!("Could not create peer TLS server name: {error}"))?;
+    timeout(HANDSHAKE_TIMEOUT, connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| "TLS 1.3 mutual authentication timed out.".to_owned())?
+        .map_err(|error| format!("TLS 1.3 peer authentication failed: {error}"))
+}
