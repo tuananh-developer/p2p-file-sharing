@@ -60,6 +60,14 @@ const SIGNALING_URL =
   "https://p2p-file-sharing-signaling.p2p-share-vn.workers.dev";
 const INTERNET_TRANSFER_HISTORY_KEY = "p2p-file-sharing.internet-transfer-history";
 const MAX_INTERNET_TRANSFER_HISTORY = 100;
+const COMMON_FILE_EXTENSIONS = [
+  ".pdf", ".doc", ".docx", ".odt", ".rtf", ".txt", ".md",
+  ".xls", ".xlsx", ".csv", ".ppt", ".pptx",
+  ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg",
+  ".mp3", ".wav", ".ogg", ".mp4", ".mkv", ".mov",
+  ".zip", ".7z", ".rar", ".tar", ".gz",
+  ".js", ".ts", ".tsx", ".jsx", ".java", ".kt", ".py", ".go", ".rs", ".cpp", ".c", ".h",
+] as const;
 
 interface InternetTransferRecord extends InternetTransferProgress {
   recordId: string;
@@ -506,9 +514,10 @@ function App() {
     [connectedPeers],
   );
   const availableExtensions = useMemo(
-    () => [...new Set(searchResults
-      .map((file) => getFileExtension(file.fileName))
-      .filter(Boolean))].sort(),
+    () => [...new Set([
+      ...COMMON_FILE_EXTENSIONS,
+      ...searchResults.map((file) => getFileExtension(file.fileName)).filter(Boolean),
+    ])].sort(),
     [searchResults],
   );
   const visibleSearchResults = useMemo(
