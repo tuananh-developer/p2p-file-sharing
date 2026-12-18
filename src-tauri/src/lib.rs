@@ -40,7 +40,7 @@ impl Default for AppState {
                         std::env::var("HOSTNAME")
                             .or_else(|_| std::env::var("COMPUTERNAME"))
                             .ok()
-                            .filter(|name| !name.trim().is_empty())
+                            .and_then(|name| core::preferences::normalize_device_name(&name).ok())
                     })
                     .unwrap_or_else(|| "This device".to_owned()),
             ),
