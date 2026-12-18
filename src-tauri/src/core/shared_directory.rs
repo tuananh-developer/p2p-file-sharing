@@ -124,6 +124,15 @@ impl SharedDirectoryService {
         Ok(files)
     }
 
+    pub fn file_size(&self, file_name: &str) -> Result<u64, String> {
+        let file = self.open_regular_file(file_name)?;
+        let metadata = file
+            .metadata()
+            .map_err(|_| "The selected shared file cannot be inspected.".to_owned())?;
+        validate_shared_file_size(metadata.len())?;
+        Ok(metadata.len())
+    }
+
     pub fn file_metadata(&self, file_name: &str) -> Result<SharedFileMetadata, String> {
         let mut file = self.open_regular_file(file_name)?;
         let before = file
