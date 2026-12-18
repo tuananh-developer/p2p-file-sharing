@@ -456,6 +456,7 @@ mod tests {
         let (mut writer, mut reader) = duplex(1024);
         let value = serde_json::json!({ "type": HANDSHAKE, "protocolVersion": 1 });
         write_frame(&mut writer, &value).await.unwrap();
+        drop(writer);
         let decoded = read_frame(&mut reader).await.unwrap().unwrap();
         assert_eq!(decoded, value);
         assert_eq!(read_frame(&mut reader).await.unwrap(), None);
