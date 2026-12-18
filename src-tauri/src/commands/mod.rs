@@ -20,6 +20,34 @@ pub fn app_health() -> AppHealth {
     }
 }
 
+#[tauri::command]
+pub async fn get_device_name(state: State<'_, AppState>) -> Result<String, String> {
+    Ok(state.device_name.read().await.clone())
+}
+
+#[tauri::command]
+pub async fn set_device_name(
+    device_name: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let saved = state
+        .peer
+        .lock()
+        .await
+        .set_device_name(device_name)
+        .await?;
+
+    *state.device_name.write().await = saved.clone();
+    state
+        .discovery
+        .lock()
+        .await
+        .update_device_name(saved.clone())
+        .await?;
+
+    Ok(saved)
+}
+
 
 fn server_tls_config(state: &AppState) -> Result<std::sync::Arc<rustls::ServerConfig>, String> {
     let guard = state
