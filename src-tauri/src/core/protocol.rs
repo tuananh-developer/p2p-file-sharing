@@ -493,15 +493,15 @@ mod tests {
     #[test]
     fn request_and_response_shapes_match_java_v1() {
         let request_id = Uuid::new_v4().to_string();
-        let request = request(
+        let request_frame = request(
             &request_id,
             REQUEST_FILE_LIST,
             serde_json::json!({ "keyword": "report" }),
         )
         .unwrap();
-        assert_eq!(request["type"], REQUEST);
-        assert_eq!(request["requestId"], request_id);
-        assert_eq!(request["operation"], REQUEST_FILE_LIST);
+        assert_eq!(request_frame["type"], REQUEST);
+        assert_eq!(request_frame["requestId"], request_id);
+        assert_eq!(request_frame["operation"], REQUEST_FILE_LIST);
 
         let empty_payload = request(&request_id, REQUEST_FILE_LIST, Value::Null).unwrap();
         assert_eq!(empty_payload["payload"], serde_json::json!({}));
