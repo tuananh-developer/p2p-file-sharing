@@ -5,7 +5,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf, split},
     net::{TcpListener, TcpStream},
-    sync::{Mutex, RwLock, Semaphore, mpsc, oneshot, watch},
+    sync::{Mutex, RwLock, Semaphore, broadcast, mpsc, oneshot, watch},
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
@@ -103,6 +103,41 @@ pub struct DownloadedFileSnapshot {
     pub path: String,
     pub size: u64,
     pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadProgressSnapshot {
+    pub task_id: String,
+    pub peer_id: String,
+    pub file_name: String,
+    pub status: String,
+    pub received_bytes: u64,
+    pub total_bytes: u64,
+    pub detail: String,
+}
+
+fn publish_download_progress(
+    events: Option<&broadcast::Sender<DownloadProgressSnapshot>>,
+    task_id: &str,
+    peer_id: &str,
+    file_name: &str,
+    status: &str,
+    received_bytes: u64,
+    total_bytes: u64,
+    detail: impl Into<String>,
+) {
+    if let Some(events) = events {
+        let _ = events.send(DownloadProgressSnapshot {
+            task_id: task_id.to_owned(),
+            peer_id: peer_id.to_owned(),
+            file_name: file_name.to_owned(),
+            status: status.to_owned(),
+            received_bytes,
+            total_bytes,
+            detail: detail.into(),
+        });
+    }
 }
 
 struct ActivePeer {
@@ -543,6 +578,24 @@ impl PeerService {
         file_name: &str,
         destination_directory: &str,
     ) -> Result<DownloadedFileSnapshot, String> {
+        self.download_file_with_progress(
+            Uuid::new_v4().to_string(),
+            peer_id,
+            file_name,
+            destination_directory,
+            None,
+        )
+        .await
+    }
+
+    pub async fn download_file_with_progress(
+        &self,
+        task_id: String,
+        peer_id: &str,
+        file_name: &str,
+        destination_directory: &str,
+        progress_events: Option<broadcast::Sender<DownloadProgressSnapshot>>,
+    ) -> Result<DownloadedFileSnapshot, String> {
         let remote_peer_id = Uuid::parse_str(peer_id)
             .map_err(|_| "A valid peer ID is required.".to_owned())?;
         if !crate::core::shared_directory::is_safe_file_name(file_name) {
@@ -671,6 +724,17 @@ impl PeerService {
             }
         };
 
+        publish_download_progress(
+            progress_events.as_ref(),
+            &task_id,
+            &remote_peer_id.to_string(),
+            file_name,
+            "TRANSFERRING",
+            0,
+            expected_size,
+            "Receiving file data over the authenticated peer connection.",
+        );
+
         let mut temporary = match tempfile::NamedTempFile::new_in(&destination) {
             Ok(file) => file,
             Err(error) => {
@@ -683,6 +747,9 @@ impl PeerService {
         let mut hash = Sha256::new();
         let mut received_bytes = 0_u64;
         let mut expected_sequence = 0_u64;
+        let mut last_progress_bytes = 0_u64;
+        let mut last_progress_at = Instant::now();
+        let task_peer_id = remote_peer_id.to_string();
 
         let transfer_result = async {
             loop {
@@ -725,6 +792,24 @@ impl PeerService {
                         hash.update(&bytes);
                         received_bytes += bytes.len() as u64;
                         expected_sequence += 1;
+
+                        let now = Instant::now();
+                        let should_publish = received_bytes.saturating_sub(last_progress_bytes) >= 512 * 1024
+                            || now.duration_since(last_progress_at) >= Duration::from_millis(250);
+                        if should_publish {
+                            publish_download_progress(
+                                progress_events.as_ref(),
+                                &task_id,
+                                &task_peer_id,
+                                file_name,
+                                "TRANSFERRING",
+                                received_bytes,
+                                expected_size,
+                                format!("Received {} of {} bytes.", received_bytes, expected_size),
+                            );
+                            last_progress_bytes = received_bytes;
+                            last_progress_at = now;
+                        }
                     }
                     Some(FILE_END) => {
                         let succeeded = frame
@@ -787,6 +872,29 @@ impl PeerService {
         peer.incoming_transfers.lock().await.remove(&request_id);
         if transfer_result.is_err() {
             let _ = peer.write_value(&protocol::cancel_transfer(&request_id)).await;
+        }
+
+        match &transfer_result {
+            Ok(downloaded) => publish_download_progress(
+                progress_events.as_ref(),
+                &task_id,
+                &task_peer_id,
+                file_name,
+                "COMPLETED",
+                downloaded.size,
+                expected_size,
+                format!("SHA-256 verified. Saved to {}.", downloaded.path),
+            ),
+            Err(error) => publish_download_progress(
+                progress_events.as_ref(),
+                &task_id,
+                &task_peer_id,
+                file_name,
+                "FAILED",
+                received_bytes,
+                expected_size,
+                error.clone(),
+            ),
         }
         transfer_result
     }
