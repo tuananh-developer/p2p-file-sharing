@@ -959,7 +959,7 @@ async fn stream_shared_file(
         return;
     }
 
-    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
     connection
         .cancelled_transfers
         .lock()
