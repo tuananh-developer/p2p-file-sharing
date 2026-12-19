@@ -178,6 +178,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_health,
+            commands::restart_native_app,
             commands::get_device_name,
             commands::set_device_name,
             commands::start_peer,
