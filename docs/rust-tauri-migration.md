@@ -56,8 +56,10 @@ interoperability gates pass.
 
 - The Tauri build uses the Rust WebRTC implementation; it does not require
   WebRTC support from the WebView.
-- Rust talks to the existing signaling Worker for short-lived room creation,
-  invite joining, SDP/ICE exchange and TURN REST credentials.
+- Rust talks to the existing signaling Worker for short-lived invite creation,
+  invite joining, SDP/ICE exchange and TURN REST credentials. The invite window
+  remains short; after both peers join, authenticated polling renews the active
+  rendezvous lease so large file transfers are not cut off by invite expiry.
 - The creator can request ICE policy `all` or `relay`; the policy is carried
   in the invite so both peers use the same route policy.
 - DTLS fingerprints are converted into a short safety code. Each side must
