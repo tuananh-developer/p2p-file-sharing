@@ -247,7 +247,8 @@ fn hash_range(path: &Path, offset: u64, length: u64) -> Result<String, TransferE
     let mut remaining = length;
     let mut buffer = [0_u8; 64 * 1024];
     while remaining > 0 {
-        let read = file.read(&mut buffer[..buffer.len().min(remaining as usize)])
+        let capacity = buffer.len().min(remaining as usize);
+        let read = file.read(&mut buffer[..capacity])
             .map_err(|error| TransferError::with_cause("FILE_IO_ERROR", "Could not hash a completed range.", error))?;
         if read == 0 {
             return Err(TransferError::new("FILE_IO_ERROR", "Partial file ended before a completed range."));
