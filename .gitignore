@@ -59,3 +59,6 @@ infra/nat-traversal/certs/
 # Tauri desktop build output
 /src-tauri/target/
 /src-tauri/gen/
+
+# Generated Tauri app icon
+/src-tauri/icons/
