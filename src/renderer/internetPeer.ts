@@ -111,11 +111,23 @@ interface FileAdapter {
   suspendReceive(handleId: string): Promise<void>;
 }
 
-interface Callbacks {
+export interface InternetPeerSessionCallbacks {
   onState(snapshot: InternetSessionSnapshot): void;
   onIncomingFile(offer: InternetIncomingFileOffer | null): void;
   onProgress(progress: InternetTransferProgress | null): void;
   onError(message: string): void;
+}
+
+export interface InternetPeerSessionController {
+  createInvite(signalingUrl: string, iceTransportPolicy?: IceTransportPolicyMode): Promise<string>;
+  joinInvite(code: string): Promise<void>;
+  confirmSafetyCode(): void | Promise<InternetSessionSnapshot>;
+  sendFile(fileName: string): Promise<void>;
+  acceptIncomingFile(): Promise<void>;
+  rejectIncomingFile(): void | Promise<void>;
+  cancelTransfer(): Promise<void>;
+  close(): Promise<void>;
+  snapshot(): InternetSessionSnapshot;
 }
 
 interface Outgoing {
@@ -622,7 +634,7 @@ function scheduleIceDiagnostics(
   }
 }
 
-export class InternetPeerSession {
+export class InternetPeerSession implements InternetPeerSessionController {
   private readonly peerId: string;
   private readonly files: FileAdapter;
   private readonly callbacks: Callbacks;
@@ -655,7 +667,7 @@ export class InternetPeerSession {
   private localCandidateSendQueue: Promise<void> = Promise.resolve();
   private signalSendQueue: Promise<void> = Promise.resolve();
 
-  constructor(peerId: string, files: FileAdapter, callbacks: Callbacks) {
+  constructor(peerId: string, files: FileAdapter, callbacks: InternetPeerSessionCallbacks) {
     if (!/^[0-9a-f-]{36}$/i.test(peerId))
       throw new Error("Local peer ID is invalid.");
     this.peerId = peerId.toLowerCase();

@@ -26,10 +26,12 @@ import type {
 import {
   InternetPeerSession,
   type InternetIncomingFileOffer,
+  type InternetPeerSessionController,
   type InternetSessionSnapshot,
   type InternetTransferProgress,
   type IceTransportPolicyMode,
 } from "./internetPeer";
+import { NativeInternetPeerSession } from "./nativeInternetPeer";
 
 type WorkspacePage =
   | "home"
@@ -240,7 +242,7 @@ function App() {
   const [internetTransfers, setInternetTransfers] = useState<InternetTransferRecord[]>(
     loadInternetTransferHistory,
   );
-  const internetSession = useRef<InternetPeerSession | null>(null);
+  const internetSession = useRef<InternetPeerSessionController | null>(null);
 
   const internetHistoryPersistRef = useRef<{
     recordId: string;
@@ -1026,25 +1028,49 @@ function App() {
     });
   };
 
-  const createInternetSession = (): InternetPeerSession => {
-    if ("__TAURI_INTERNALS__" in window) {
-      throw new Error(
-        "Internet file transfer is being migrated to the Rust WebRTC transport and is not available in this Tauri build yet.",
-      );
-    }
-    if (!peer?.peerId) {
-      throw new Error(
-        "The local peer identity is not available. Check that the Native Rust Core is ready.",
-      );
-    }
+  const createInternetSession = (): InternetPeerSessionController => {
     if (internetSession.current) {
       throw new Error(
         "Close the current Internet session before starting another one.",
       );
     }
+    if (!peer?.peerId) {
+      throw new Error(
+        "The local peer identity is not available. Start the local peer service first.",
+      );
+    }
 
     setInternetProgress(null);
     setIncomingInternetFile(null);
+    const callbacks = {
+      onState: setInternetState,
+      onIncomingFile: setIncomingInternetFile,
+      onProgress: (progress: InternetTransferProgress | null) => {
+        setInternetProgress(progress);
+        if (progress) {
+          setInternetTransfers((current) =>
+            mergeInternetTransferHistory(current, progress),
+          );
+        }
+      },
+      onError: (message: string) =>
+        addActivity(message, "WARN", undefined, undefined, "INTERNET"),
+    };
+
+    if ("__TAURI_INTERNALS__" in window) {
+      const bridge = window.p2p.internetSession;
+      if (!bridge) {
+        throw new Error("The native Rust Internet session bridge is unavailable.");
+      }
+      const session = new NativeInternetPeerSession(
+        bridge,
+        callbacks,
+        window.p2p.onEvent,
+      );
+      internetSession.current = session;
+      return session;
+    }
+
     const session = new InternetPeerSession(
       peer.peerId,
       {
@@ -1063,20 +1089,7 @@ function App() {
         abortReceive: (handleId) => window.p2p.internet.abortReceive(handleId),
         suspendReceive: (handleId) => window.p2p.internet.suspendReceive(handleId),
       },
-      {
-        onState: setInternetState,
-        onIncomingFile: setIncomingInternetFile,
-        onProgress: (progress) => {
-          setInternetProgress(progress);
-          if (progress) {
-            setInternetTransfers((current) =>
-              mergeInternetTransferHistory(current, progress),
-            );
-          }
-        },
-        onError: (message) =>
-          addActivity(message, "WARN", undefined, undefined, "INTERNET"),
-      },
+      callbacks,
     );
     internetSession.current = session;
     return session;
@@ -1109,7 +1122,7 @@ function App() {
     void runAction("internet-confirm", async () => {
       if (!internetSession.current)
         throw new Error("No Internet session is active.");
-      internetSession.current.confirmSafetyCode();
+      await internetSession.current.confirmSafetyCode();
       setNotice({
         kind: "info",
         message:
@@ -1144,7 +1157,7 @@ function App() {
 
   const handleRejectInternetFile = () => {
     void runAction("internet-reject-file", async () => {
-      internetSession.current?.rejectIncomingFile();
+      await internetSession.current?.rejectIncomingFile();
       setNotice({ kind: "info", message: "Incoming file offer rejected." });
     });
   };

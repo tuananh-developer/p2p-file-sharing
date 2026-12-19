@@ -150,6 +150,38 @@ export interface InternetReceiveHandle {
   offset: number;
 }
 
+export interface InternetSessionSnapshot {
+  status: "IDLE" | "SIGNALING" | "CONNECTING" | "VERIFYING" | "CONNECTED" | "CLOSED" | "FAILED";
+  invite: string | null;
+  authenticationCode: string | null;
+  localConfirmed: boolean;
+  remoteConfirmed: boolean;
+  secure: boolean;
+  detail: string;
+  iceTransportPolicy: "all" | "relay";
+  selectedRoute: "DIRECT" | "RELAY" | "UNKNOWN";
+  localCandidateType: string | null;
+  remoteCandidateType: string | null;
+}
+
+export interface InternetIncomingFileOffer {
+  transferId: string;
+  fileName: string;
+  size: number;
+  sha256: string;
+  resumeOffset: number;
+}
+
+export interface InternetTransferProgress {
+  transferId: string;
+  fileName: string;
+  direction: "SENDING" | "RECEIVING";
+  transferredBytes: number;
+  totalBytes: number;
+  status: "OFFERED" | "TRANSFERRING" | "COMPLETED" | "FAILED" | "CANCELLED" | "INTERRUPTED";
+  detail: string;
+}
+
 export interface BackendEvent {
   event: string;
   data: Record<string, unknown>;
@@ -196,6 +228,17 @@ export interface P2PBridgeApi {
   uploadTransfers: {
     list(): Promise<UploadTransferSnapshot[]>;
     cancel(transferId: string, peerId: string): Promise<UploadTransferSnapshot>;
+  };
+  internetSession?: {
+    createInvite(input: { signalingUrl: string; iceTransportPolicy: "all" | "relay" }): Promise<string>;
+    joinInvite(inviteCode: string): Promise<void>;
+    confirmSafetyCode(): Promise<InternetSessionSnapshot>;
+    snapshot(): Promise<InternetSessionSnapshot>;
+    sendFile(fileName: string): Promise<void>;
+    acceptIncomingFile(fileName: string): Promise<InternetReceiveHandle | null>;
+    rejectIncomingFile(): Promise<void>;
+    cancelTransfer(): Promise<void>;
+    close(): Promise<void>;
   };
   internet: {
     openSharedFile(fileName: string): Promise<InternetSharedFileHandle>;

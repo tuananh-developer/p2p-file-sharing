@@ -14,6 +14,9 @@ import type {
   SharedFileSnapshot,
   TransferSnapshot,
   UploadTransferSnapshot,
+  InternetSessionSnapshot,
+  InternetTransferProgress,
+  InternetIncomingFileOffer,
 } from "../../electron/shared/contracts";
 
 interface DownloadedFileSnapshot {
@@ -81,6 +84,24 @@ function ensureNativeEvents(): void {
       window.__TAURI__.event.listen<Record<string, unknown>>(
         "uploadTransferStatusChanged",
         ({ payload }) => publish("uploadTransferStatusChanged", payload),
+      ),
+      window.__TAURI__.event.listen<InternetSessionSnapshot>(
+        "internetStateChanged",
+        ({ payload }) => publish("internetStateChanged", payload as unknown as Record<string, unknown>),
+      ),
+      window.__TAURI__.event.listen<InternetIncomingFileOffer | null>(
+        "internetIncomingFileOffer",
+        ({ payload }) => publish("internetIncomingFileOffer", payload
+          ? payload as unknown as Record<string, unknown>
+          : {}),
+      ),
+      window.__TAURI__.event.listen<InternetTransferProgress>(
+        "internetTransferProgress",
+        ({ payload }) => publish("internetTransferProgress", payload as unknown as Record<string, unknown>),
+      ),
+      window.__TAURI__.event.listen<{ message: string }>(
+        "internetError",
+        ({ payload }) => publish("internetError", { message: payload.message }),
       ),
     ]);
 
@@ -385,6 +406,29 @@ export function installTauriBridge(): void {
         "cancel_peer_upload_transfer",
         { transferId, peerId },
       ),
+    },
+    internetSession: {
+      createInvite: (input) => invoke<string>("create_native_internet_session", {
+        signalingUrl: input.signalingUrl,
+        iceTransportPolicy: input.iceTransportPolicy,
+      }),
+      joinInvite: (inviteCode) => invoke("join_native_internet_session", { inviteCode }),
+      confirmSafetyCode: () => invoke<InternetSessionSnapshot>("confirm_native_internet_safety_code"),
+      snapshot: () => invoke<InternetSessionSnapshot>("get_native_internet_session_snapshot"),
+      sendFile: (fileName) => invoke("send_native_internet_file", { fileName }),
+      acceptIncomingFile: async (fileName) => {
+        const targetPath = await (window as unknown as {
+          __TAURI__?: { dialog?: { save?: (options: Record<string, unknown>) => Promise<string | null> } }
+        }).__TAURI__?.dialog?.save?.({
+          title: "Save incoming file",
+          defaultPath: fileName,
+        });
+        if (!targetPath) return null;
+        return invoke<InternetReceiveHandle>("accept_native_internet_file", { targetPath });
+      },
+      rejectIncomingFile: () => invoke("reject_native_internet_file"),
+      cancelTransfer: () => invoke("cancel_native_internet_transfer"),
+      close: () => invoke("close_native_internet_session"),
     },
     internet: {
       openSharedFile: (fileName) => invoke("open_internet_shared_file", { fileName }),

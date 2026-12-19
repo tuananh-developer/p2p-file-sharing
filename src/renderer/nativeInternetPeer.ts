@@ -1,0 +1,143 @@
+import type {
+  InternetIncomingFileOffer,
+  InternetPeerSessionCallbacks,
+  InternetPeerSessionController,
+  InternetSessionSnapshot,
+  InternetTransferProgress,
+  IceTransportPolicyMode,
+} from "./internetPeer";
+import type { P2PBridgeApi } from "../../electron/shared/contracts";
+
+type NativeSessionApi = NonNullable<P2PBridgeApi["internetSession"]>;
+
+const initialSnapshot = (): InternetSessionSnapshot => ({
+  status: "IDLE",
+  invite: null,
+  authenticationCode: null,
+  localConfirmed: false,
+  remoteConfirmed: false,
+  secure: false,
+  detail: "No Internet peer session.",
+  iceTransportPolicy: "all",
+  selectedRoute: "UNKNOWN",
+  localCandidateType: null,
+  remoteCandidateType: null,
+});
+
+export class NativeInternetPeerSession implements InternetPeerSessionController {
+  private readonly unsubscribe: () => void;
+  private snapshotValue: InternetSessionSnapshot = initialSnapshot();
+  private incomingOffer: InternetIncomingFileOffer | null = null;
+  private closed = false;
+
+  constructor(
+    private readonly bridge: NativeSessionApi,
+    private readonly callbacks: InternetPeerSessionCallbacks,
+    onEvent: P2PBridgeApi["onEvent"],
+  ) {
+    this.unsubscribe = onEvent(({ event, data }) => {
+      switch (event) {
+        case "internetStateChanged":
+          this.snapshotValue = data as unknown as InternetSessionSnapshot;
+          this.callbacks.onState(this.snapshotValue);
+          break;
+        case "internetIncomingFileOffer":
+          this.incomingOffer =
+            typeof data.transferId === "string"
+              ? (data as unknown as InternetIncomingFileOffer)
+              : null;
+          this.callbacks.onIncomingFile(this.incomingOffer);
+          break;
+        case "internetTransferProgress":
+          this.callbacks.onProgress(data as unknown as InternetTransferProgress);
+          break;
+        case "internetError":
+          this.callbacks.onError(
+            typeof data.message === "string"
+              ? data.message
+              : "The native Internet transport reported an error.",
+          );
+          break;
+        default:
+          break;
+      }
+    });
+  }
+
+  async createInvite(
+    signalingUrl: string,
+    iceTransportPolicy: IceTransportPolicyMode = "all",
+  ): Promise<string> {
+    this.assertOpen();
+    return this.bridge.createInvite({ signalingUrl, iceTransportPolicy });
+  }
+
+  async joinInvite(code: string): Promise<void> {
+    this.assertOpen();
+    await this.bridge.joinInvite(code);
+  }
+
+  async confirmSafetyCode(): Promise<InternetSessionSnapshot> {
+    this.assertOpen();
+    this.snapshotValue = await this.bridge.confirmSafetyCode();
+    this.callbacks.onState(this.snapshotValue);
+    return this.snapshotValue;
+  }
+
+  async sendFile(fileName: string): Promise<void> {
+    this.assertOpen();
+    await this.bridge.sendFile(fileName);
+  }
+
+  async acceptIncomingFile(): Promise<void> {
+    this.assertOpen();
+    const offer = this.incomingOffer;
+    if (!offer) throw new Error("There is no incoming Internet file offer.");
+    const received = await this.bridge.acceptIncomingFile(offer.fileName);
+    if (!received) return;
+    this.incomingOffer = null;
+    this.callbacks.onIncomingFile(null);
+  }
+
+  async rejectIncomingFile(): Promise<void> {
+    this.assertOpen();
+    if (!this.incomingOffer) return;
+    await this.bridge.rejectIncomingFile();
+    this.incomingOffer = null;
+    this.callbacks.onIncomingFile(null);
+  }
+
+  async cancelTransfer(): Promise<void> {
+    this.assertOpen();
+    await this.bridge.cancelTransfer();
+    this.incomingOffer = null;
+    this.callbacks.onIncomingFile(null);
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    await this.bridge.close();
+    this.closed = true;
+    this.unsubscribe();
+    this.incomingOffer = null;
+    this.callbacks.onIncomingFile(null);
+    this.snapshotValue = {
+      ...this.snapshotValue,
+      status: "CLOSED",
+      invite: null,
+      secure: false,
+      localConfirmed: false,
+      remoteConfirmed: false,
+      detail: "Internet peer session closed.",
+    };
+    this.callbacks.onState(this.snapshotValue);
+  }
+
+  snapshot(): InternetSessionSnapshot {
+    return this.snapshotValue;
+  }
+
+  private assertOpen(): void {
+    if (this.closed) throw new Error("This Internet peer session has already been closed.");
+  }
+}
