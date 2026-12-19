@@ -121,6 +121,24 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
         "628e535b0d00f3f6b63e4c0ff710fd79bdfd8dc327e8717119de98ec1b89df06"
     );
 
+    let mut received_range = Vec::new();
+    second
+        .download_file_range(
+            first.peer_id(),
+            "Report-Q4.pdf",
+            16,
+            "628e535b0d00f3f6b63e4c0ff710fd79bdfd8dc327e8717119de98ec1b89df06",
+            0,
+            16,
+            |chunk| {
+                received_range.extend_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .await
+        .expect("stream the shared file range over FILE_CHUNK frames");
+    assert_eq!(received_range, b"quarterly-report");
+
     let search = second
         .search_files(Some("REPORT"), None)
         .await
