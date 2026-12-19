@@ -1026,6 +1026,27 @@ mod tests {
     }
 
     #[test]
+    fn terminal_task_stays_active_until_worker_guard_drops() {
+        let task_id = Uuid::new_v4();
+        let (events, _) = broadcast::channel(EVENT_BUFFER);
+        let mut terminal = snapshot(task_id);
+        terminal.status = TransferStatus::Completed;
+        let running = Arc::new(AtomicBool::new(true));
+        let task = ManagedTask {
+            snapshot: terminal,
+            destination: PathBuf::from("/tmp"),
+            handle: None,
+            cancellation: watch::channel(false).0,
+            worker_running: Arc::clone(&running),
+            events,
+            created_at: Instant::now(),
+        };
+        assert!(task_is_running(&task));
+        drop(WorkerRunningGuard(Arc::clone(&running)));
+        assert!(!task_is_running(&task));
+    }
+
+    #[test]
     fn progress_callback_does_not_reopen_terminal_tasks() {
         let task_id = Uuid::new_v4();
         let mut terminal = snapshot(task_id);
