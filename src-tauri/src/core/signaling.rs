@@ -463,6 +463,6 @@ mod tests {
         let many: IceServer = serde_json::from_value(json!({"urls":["turn:turn.example.test"],"username":"u","credential":"p"})).unwrap();
         assert_eq!(one.urls, vec!["stun:stun.example.test"]);
         assert_eq!(many.urls.len(), 1);
-        assert!(validate_ice_servers(&many).is_ok());
+        assert!(validate_ice_servers(std::slice::from_ref(&many)).is_ok());
     }
 }
