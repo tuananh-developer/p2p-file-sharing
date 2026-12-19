@@ -56,6 +56,8 @@ impl Error for PeerError {}
 
 impl From<super::super::sharing::SharingError> for PeerError {
     fn from(error: super::super::sharing::SharingError) -> Self {
-        Self::with_cause(error.code(), error.message(), error)
+        let code = error.code().to_owned();
+        let message = error.message().to_owned();
+        Self::with_cause(code, message, error)
     }
 }
