@@ -349,7 +349,7 @@ impl TransferManager {
     }
 
     pub async fn cancel(&self, task_id: Uuid) -> Result<TransferSnapshot, TransferError> {
-        let (handle, cancellation) = {
+        let (handle, cancellation, worker_running) = {
             let mut tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
             let task = tasks.get_mut(&task_id)
                 .ok_or_else(|| TransferError::new("UNKNOWN_TASK", "No transfer task exists with this ID."))?;
@@ -358,11 +358,15 @@ impl TransferManager {
             }
             task.snapshot.detail = "Cancellation requested.".to_owned();
             let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
-            (task.handle.take(), task.cancellation.clone())
+            (task.handle.take(), task.cancellation.clone(), Arc::clone(&task.worker_running))
         };
         let _ = cancellation.send(true);
         if let Some(handle) = handle {
             let _ = handle.await;
+        } else {
+            while worker_running.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         }
         let current = self.snapshot(task_id)?;
         if current.status != TransferStatus::Completed && current.status != TransferStatus::Paused {
