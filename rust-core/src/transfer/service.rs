@@ -66,7 +66,10 @@ impl TransferService {
                 continue;
             }
             if let Ok(manifest) = ResumeManifestStore::load_and_verify(&entry.path()) {
-                manifests.push(manifest);
+                let target = directory.join(&manifest.target_file_name);
+                if std::fs::symlink_metadata(target).is_err() {
+                    manifests.push(manifest);
+                }
             }
         }
         manifests.sort_by_key(|manifest| manifest.task_id);
