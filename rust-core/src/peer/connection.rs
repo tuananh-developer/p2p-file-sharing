@@ -231,6 +231,26 @@ impl PeerConnection {
         offset: i64,
         length: i64,
         timeout_duration: Duration,
+        cancellation: watch::Receiver<bool>,
+        on_chunk: F,
+    ) -> Result<(), PeerError>
+    where
+        F: FnMut(&[u8]) -> Result<(), PeerError>,
+    {
+        self.download_file_range_for_transfer_with_cancel(
+            file_name, file_size, sha256, offset, length, None, timeout_duration, cancellation, on_chunk,
+        ).await
+    }
+
+    pub async fn download_file_range_for_transfer_with_cancel<F>(
+        &self,
+        file_name: &str,
+        file_size: i64,
+        sha256: &str,
+        offset: i64,
+        length: i64,
+        transfer_id: Option<Uuid>,
+        timeout_duration: Duration,
         mut cancellation: watch::Receiver<bool>,
         mut on_chunk: F,
     ) -> Result<(), PeerError>
@@ -264,13 +284,16 @@ impl PeerConnection {
         self.pending.lock().await.insert(request_id.clone(), response_tx);
         self.incoming_transfers.lock().await.insert(request_id.clone(), frame_tx);
 
-        let payload = json!({
+        let mut payload = json!({
             "fileName": file_name,
             "size": file_size,
             "sha256": sha256,
             "offset": offset,
             "length": length
         });
+        if let Some(transfer_id) = transfer_id {
+            payload["transferId"] = json!(transfer_id.to_string());
+        }
         if let Err(error) = self.writer.write_json(&PeerProtocol::request(
             &request_id, REQUEST_FILE_RANGE, Some(payload),
         )).await {
