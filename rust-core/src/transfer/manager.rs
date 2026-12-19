@@ -374,10 +374,12 @@ impl TransferManager {
             let mut ids = Vec::new();
             let mut pending = Vec::new();
             for (id, task) in tasks.iter_mut() {
-                if task.snapshot.status.is_terminal() { continue; }
+                if !task_is_running(task) { continue; }
                 ids.push(*id);
-                task.snapshot.detail = "Cancellation requested because the local peer is stopping.".to_owned();
-                let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
+                if !task.snapshot.status.is_terminal() {
+                    task.snapshot.detail = "Cancellation requested because the local peer is stopping.".to_owned();
+                    let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
+                }
                 pending.push((*id, task.handle.take(), task.cancellation.clone()));
             }
             (ids, pending)
@@ -412,13 +414,15 @@ impl TransferManager {
             let mut tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
             let mut ids = Vec::new();
             let handles = tasks.iter_mut().filter_map(|(id, task)| {
-                if task.snapshot.status.is_terminal() {
+                if !task_is_running(task) {
                     return None;
                 }
                 ids.push(*id);
-                task.snapshot.status = TransferStatus::Paused;
-                task.snapshot.detail = "Paused; verified ranges are available to resume.".to_owned();
-                let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
+                if !task.snapshot.status.is_terminal() {
+                    task.snapshot.status = TransferStatus::Paused;
+                    task.snapshot.detail = "Paused; verified ranges are available to resume.".to_owned();
+                    let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
+                }
                 Some((task.cancellation.clone(), task.handle.take()))
             }).collect::<Vec<_>>();
             (handles, ids)
@@ -436,7 +440,8 @@ impl TransferManager {
             }
         }
         for task_id in task_ids {
-            if !self.has_valid_manifest(task_id)? {
+            if self.snapshot(task_id)?.status == TransferStatus::Paused
+                && !self.has_valid_manifest(task_id)? {
                 set_status(&self.tasks, task_id, TransferStatus::Cancelled,
                     "Stopped before resumable metadata was saved.");
                 self.cleanup_task_files(task_id)?;
