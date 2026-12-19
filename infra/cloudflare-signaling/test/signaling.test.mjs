@@ -242,10 +242,11 @@ test("shortens an active room lease after one peer leaves", async () => {
   assert.equal(left.status, 200);
 
   const peerLeft = await worker.fetch(request(
-    `/v1/rooms/${room.roomId}/messages?after=0&wait=0`,
+    `/v1/rooms/${room.roomId}/messages?after=1&wait=0`,
     { headers: auth(room, A) }
   ), e);
   const body = await peerLeft.json();
+  assert.equal(body.messages.length, 1);
   assert.equal(body.messages[0].type, "peer-left");
 
   await new Promise(resolve => setTimeout(resolve, 550));
