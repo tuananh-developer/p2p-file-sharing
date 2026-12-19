@@ -15,7 +15,7 @@ use super::{
     ResumeManifestStore, TransferError,
 };
 
-const MAX_PARALLEL_RANGES: usize = 16;
+const MAX_PARALLEL_RANGES: usize = 8;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransferSource {
