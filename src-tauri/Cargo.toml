@@ -16,4 +16,7 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tokio = { version = "1", features = ["sync", "time", "rt", "macros", "net"] }
 time = { version = "0.3", features = ["formatting"] }
+sha2 = "0.10"
+hex = "0.4"
+libc = "0.2"
 uuid = { version = "1", features = ["serde", "v4"] }
