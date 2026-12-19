@@ -1,0 +1,391 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use p2p_core::model::{
+    FileSearchResponse, PeerSnapshot, RemoteFileSearchResult, RemotePeerSnapshot,
+    SecuritySnapshot, SharedDirectorySnapshot, SharedFileSnapshot, TransferSnapshot,
+    DownloadAccepted, ResumableDownloadSnapshot,
+};
+use p2p_core::peer::PeerService;
+use p2p_core::{TransferEvent, TransferManager, TransferService};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tauri::{AppHandle, Emitter, Manager, State};
+use uuid::Uuid;
+
+#[derive(Clone)]
+struct AppState {
+    peer: PeerService,
+    transfers: TransferManager,
+    config: Arc<Mutex<AppConfig>>,
+    config_path: Arc<PathBuf>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AppConfig {
+    shared_directory: Option<String>,
+    device_name: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BackendStatusSnapshot {
+    status: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BackendEvent {
+    event: String,
+    data: Value,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiscoveredPeerSnapshot {
+    peer_id: String,
+    device_name: String,
+    host: String,
+    port: i32,
+    last_seen_at: String,
+}
+
+impl AppState {
+    fn initialize(app: &tauri::App) -> Result<Self, Box<dyn std::error::Error>> {
+        let app_data = app.path().app_data_dir()?;
+        fs::create_dir_all(&app_data)?;
+        let config_path = app_data.join("app-config.json");
+        let config = read_config(&config_path);
+        let peer = PeerService::new(Uuid::new_v4(), app_data.join("security"))
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+
+        if let Some(directory) = config.shared_directory.as_deref() {
+            let _ = peer.set_shared_directory(directory);
+        }
+        if let Some(name) = config.device_name.as_deref() {
+            tauri::async_runtime::block_on(peer.set_device_name(name))
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+        }
+
+        let transfers = TransferManager::new(TransferService::new(peer.clone()));
+        Ok(Self {
+            peer,
+            transfers,
+            config: Arc::new(Mutex::new(config)),
+            config_path: Arc::new(config_path),
+        })
+    }
+
+    fn persist_config(&self) -> Result<(), String> {
+        let config = self.config.lock().map_err(|_| "App configuration lock was poisoned.".to_owned())?.clone();
+        let content = serde_json::to_vec_pretty(&config).map_err(|error| error.to_string())?;
+        let temporary = self.config_path.with_extension("json.tmp");
+        fs::write(&temporary, content).map_err(|error| error.to_string())?;
+        fs::rename(&temporary, self.config_path.as_ref()).map_err(|error| error.to_string())
+    }
+}
+
+fn read_config(path: &Path) -> AppConfig {
+    fs::read(path).ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn parse_peer_id(value: &str) -> Result<Uuid, String> {
+    Uuid::parse_str(value).map_err(|_| "Invalid peer ID.".to_owned())
+}
+
+fn parse_task_id(value: &str) -> Result<Uuid, String> {
+    Uuid::parse_str(value).map_err(|_| "Invalid transfer task ID.".to_owned())
+}
+
+fn download_directory(app: &AppHandle, requested: Option<String>) -> Result<PathBuf, String> {
+    let path = match requested {
+        Some(path) if !path.trim().is_empty() => PathBuf::from(path),
+        _ => app.path().download_dir().map_err(|error| error.to_string())?,
+    };
+    fs::create_dir_all(&path).map_err(|error| error.to_string())?;
+    fs::canonicalize(path).map_err(|error| error.to_string())
+}
+
+fn emit_peer_events(app: AppHandle, peer: PeerService) {
+    tauri::async_runtime::spawn(async move {
+        let mut events = peer.subscribe_events();
+        loop {
+            match events.recv().await {
+                Ok(event) => {
+                    let payload = BackendEvent { event: event.name, data: event.data };
+                    let _ = app.emit("p2p:event", payload);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+fn emit_transfer_events(app: AppHandle, transfers: TransferManager) {
+    tauri::async_runtime::spawn(async move {
+        let mut events = transfers.subscribe();
+        loop {
+            let event = match events.recv().await {
+                Ok(event) => event,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+            let payload = match event {
+                TransferEvent::StatusChanged(snapshot) => BackendEvent {
+                    event: "transferStatusChanged".to_owned(),
+                    data: serde_json::to_value(snapshot).unwrap_or(Value::Null),
+                },
+                TransferEvent::Progress {
+                    task_id, received_bytes, total_bytes, completed_chunks, total_chunks, percent,
+                } => BackendEvent {
+                    event: "transferProgress".to_owned(),
+                    data: json!({
+                        "taskId": task_id.to_string(),
+                        "receivedBytes": received_bytes,
+                        "totalBytes": total_bytes,
+                        "completedChunks": completed_chunks,
+                        "totalChunks": total_chunks,
+                        "percent": percent,
+                    }),
+                },
+                TransferEvent::ActivityLogged { message, level } => BackendEvent {
+                    event: "activityLogged".to_owned(),
+                    data: json!({ "message": message, "level": level }),
+                },
+            };
+            let _ = app.emit("p2p:event", payload);
+        }
+    });
+}
+
+#[tauri::command]
+fn backend_get_status() -> BackendStatusSnapshot {
+    BackendStatusSnapshot { status: "READY" }
+}
+
+#[tauri::command]
+fn backend_restart() -> BackendStatusSnapshot {
+    BackendStatusSnapshot { status: "READY" }
+}
+
+#[tauri::command(rename_all = "camelCase")]
+async fn peer_start(state: State<'_, AppState>, bind_address: Option<String>, port: i32) -> Result<PeerSnapshot, String> {
+    state.peer.start_peer(bind_address.as_deref(), port).await.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn peer_stop(state: State<'_, AppState>) -> Result<PeerSnapshot, String> {
+    state.peer.stop_peer().await.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn peer_get_status(state: State<'_, AppState>) -> PeerSnapshot {
+    state.peer.get_peer_status()
+}
+
+#[tauri::command]
+async fn peer_list(state: State<'_, AppState>) -> Vec<RemotePeerSnapshot> {
+    state.peer.list_peers().await
+}
+
+#[tauri::command]
+fn peer_discovered_list() -> Vec<DiscoveredPeerSnapshot> {
+    Vec::new()
+}
+
+#[tauri::command(rename_all = "camelCase")]
+async fn peer_connect(state: State<'_, AppState>, host: String, port: i32) -> Result<RemotePeerSnapshot, String> {
+    state.peer.connect_peer(&host, port).await.map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename_all = "camelCase")]
+async fn peer_disconnect(state: State<'_, AppState>, peer_id: String) -> Result<RemotePeerSnapshot, String> {
+    let peer_id = parse_peer_id(&peer_id)?;
+    state.peer.disconnect_peer(peer_id).await.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn peer_get_device_name(state: State<'_, AppState>) -> String {
+    state.peer.get_device_name()
+}
+
+#[tauri::command]
+async fn peer_set_device_name(state: State<'_, AppState>, name: String) -> Result<String, String> {
+    let name = state.peer.set_device_name(&name).await.map_err(|error| error.to_string())?;
+    {
+        let mut config = state.config.lock().map_err(|_| "App configuration lock was poisoned.".to_owned())?;
+        config.device_name = Some(name.clone());
+    }
+    state.persist_config()?;
+    Ok(name)
+}
+
+#[tauri::command]
+fn security_get_status(state: State<'_, AppState>) -> SecuritySnapshot {
+    state.peer.get_security_snapshot()
+}
+
+#[tauri::command]
+fn security_trust_peer(state: State<'_, AppState>, fingerprint: String) -> Result<SecuritySnapshot, String> {
+    state.peer.trust_peer_fingerprint(&fingerprint).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn security_untrust_peer(state: State<'_, AppState>, fingerprint: String) -> Result<SecuritySnapshot, String> {
+    state.peer.remove_trusted_peer_fingerprint(&fingerprint).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn share_set_directory(state: State<'_, AppState>, path: String) -> Result<SharedDirectorySnapshot, String> {
+    let snapshot = state.peer.set_shared_directory(&path).map_err(|error| error.to_string())?;
+    {
+        let mut config = state.config.lock().map_err(|_| "App configuration lock was poisoned.".to_owned())?;
+        config.shared_directory = snapshot.path.clone();
+    }
+    state.persist_config()?;
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn share_get_directory(state: State<'_, AppState>) -> SharedDirectorySnapshot {
+    state.peer.get_shared_directory()
+}
+
+#[tauri::command]
+fn share_list_local_files(state: State<'_, AppState>) -> Result<Vec<SharedFileSnapshot>, String> {
+    state.peer.list_local_shared_files().map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename_all = "camelCase")]
+async fn files_list_remote(state: State<'_, AppState>, peer_id: String) -> Result<Vec<RemoteFileSearchResult>, String> {
+    state.peer.list_remote_files(parse_peer_id(&peer_id)?).await.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn files_search(state: State<'_, AppState>, keyword: String) -> Result<FileSearchResponse, String> {
+    state.peer.search_files(Some(&keyword), None).await.map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn transfer_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    peer_id: String,
+    file_name: String,
+    destination_dir: Option<String>,
+) -> Result<DownloadAccepted, String> {
+    let directory = download_directory(&app, destination_dir)?;
+    state.transfers.download(parse_peer_id(&peer_id)?, &file_name, &directory).map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn transfer_download_multi(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    peer_ids: Vec<String>,
+    file_name: String,
+    destination_dir: Option<String>,
+) -> Result<DownloadAccepted, String> {
+    let directory = download_directory(&app, destination_dir)?;
+    let peers = peer_ids.iter().map(|peer| parse_peer_id(peer)).collect::<Result<Vec<_>, _>>()?;
+    state.transfers.download_from_peers(&peers, &file_name, &directory).map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename_all = "camelCase")]
+async fn transfer_cancel(state: State<'_, AppState>, task_id: String) -> Result<TransferSnapshot, String> {
+    state.transfers.cancel(parse_task_id(&task_id)?).await.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn transfer_list(state: State<'_, AppState>) -> Result<Vec<TransferSnapshot>, String> {
+    state.transfers.list_transfers().map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn transfer_list_resumable(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    directory: Option<String>,
+) -> Result<Vec<ResumableDownloadSnapshot>, String> {
+    let directory = download_directory(&app, directory)?;
+    state.transfers.list_resumable_downloads(&directory).map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn transfer_resume(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+    peer_ids: Vec<String>,
+    directory: Option<String>,
+) -> Result<DownloadAccepted, String> {
+    let directory = download_directory(&app, directory)?;
+    let peers = peer_ids.iter().map(|peer| parse_peer_id(peer)).collect::<Result<Vec<_>, _>>()?;
+    state.transfers.resume(parse_task_id(&task_id)?, &peers, &directory).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn upload_transfer_list(state: State<'_, AppState>) -> Vec<Value> {
+    state.peer.list_upload_transfers().await
+}
+
+#[tauri::command(rename_all = "camelCase")]
+async fn upload_transfer_cancel(
+    state: State<'_, AppState>,
+    transfer_id: String,
+    peer_id: String,
+) -> Result<Value, String> {
+    state.peer.cancel_upload_transfer(parse_peer_id(&peer_id)?, parse_task_id(&transfer_id)?)
+        .await.map_err(|error| error.to_string())
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let state = AppState::initialize(app)?;
+            let peer = state.peer.clone();
+            let transfers = state.transfers.clone();
+            app.manage(state);
+            emit_peer_events(app.handle().clone(), peer);
+            emit_transfer_events(app.handle().clone(), transfers);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            backend_get_status,
+            backend_restart,
+            peer_start,
+            peer_stop,
+            peer_get_status,
+            peer_list,
+            peer_discovered_list,
+            peer_connect,
+            peer_disconnect,
+            peer_get_device_name,
+            peer_set_device_name,
+            security_get_status,
+            security_trust_peer,
+            security_untrust_peer,
+            share_set_directory,
+            share_get_directory,
+            share_list_local_files,
+            files_list_remote,
+            files_search,
+            transfer_download,
+            transfer_download_multi,
+            transfer_cancel,
+            transfer_list,
+            transfer_list_resumable,
+            transfer_resume,
+            upload_transfer_list,
+            upload_transfer_cancel
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Tauri application");
+}
