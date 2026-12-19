@@ -287,7 +287,7 @@ impl TransferService {
         if *cancellation.borrow() {
             return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
         }
-        let target_path = destination.finalize()?;
+        let target_path = destination.finalize_with_cancel_check(|| *cancellation.borrow())?;
         let target_file_name = target_path.file_name()
             .and_then(|name| name.to_str())
             .unwrap_or(&target_file_name)
@@ -555,7 +555,7 @@ impl TransferService {
         if *cancellation.borrow() {
             return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
         }
-        let target_path = destination.finalize()?;
+        let target_path = destination.finalize_with_cancel_check(|| *cancellation.borrow())?;
         let target_file_name = target_path.file_name()
             .and_then(|name| name.to_str())
             .unwrap_or(&target_file_name)
