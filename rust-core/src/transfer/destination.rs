@@ -182,6 +182,20 @@ impl DestinationReservation {
             .map_err(|error| io_error("Could not flush downloaded bytes to disk.", error))
     }
 
+    /// Discard a newly-created partial file when its initial resume manifest
+    /// could not be persisted. Normal task drops intentionally keep partials.
+    pub fn discard(mut self) -> Result<(), TransferError> {
+        drop(self.file.take());
+        self.finalized = true;
+        let result = match fs::remove_file(&self.part_path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(io_error("Could not remove an unresumable partial download.", error)),
+        };
+        let _ = fs::remove_file(&self.reservation_path);
+        result
+    }
+
     /// Verify complete size and SHA-256, then publish atomically without replacement.
     pub fn finalize(mut self) -> Result<PathBuf, TransferError> {
         self.sync()?;
