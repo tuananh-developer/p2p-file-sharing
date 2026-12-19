@@ -239,6 +239,7 @@ export class RendezvousRoom {
         return await this.locked(async () => {
           const room = await this.room();
           await this.authorize(request, room, peer);
+          await this.renewActiveRoom(room);
           return this.send(request, room, peer);
         });
       }
