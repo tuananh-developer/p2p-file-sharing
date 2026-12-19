@@ -167,15 +167,18 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
 
     let download_directory = temp.child("downloads");
     fs::create_dir(&download_directory).unwrap();
+    fs::write(download_directory.join("large.bin"), b"pre-existing file").unwrap();
     let transfer = TransferService::new(second.clone());
     let completed = transfer
         .download_from_peers(&[first.peer_id()], "large.bin", &download_directory)
         .await
         .expect("orchestrate a verified download using peer ranges");
     assert_eq!(completed.total_bytes, large_payload.len() as u64);
+    assert_eq!(completed.target_file_name, "large (1).bin");
     assert_eq!(fs::read(&completed.target_path).unwrap(), large_payload);
-    assert!(!download_directory.join("large.bin.part").exists());
-    assert!(!download_directory.join("large.bin.part.resume").exists());
+    assert_eq!(fs::read(download_directory.join("large.bin")).unwrap(), b"pre-existing file");
+    assert!(!download_directory.join("large (1).bin.part").exists());
+    assert!(!download_directory.join("large (1).bin.part.resume").exists());
 
     // Resume with the first 4 MiB already persisted and verified.
     let resume_directory = temp.child("resume-downloads");
