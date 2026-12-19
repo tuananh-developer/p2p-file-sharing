@@ -37,7 +37,7 @@ The renderer-facing `window.p2p` contract is shared with the legacy Electron pre
 | TLS trust | Rust TLS 1.3 fingerprint/trust commands | Code path present; trust/reconnect validation pending |
 | LAN transfers | Rust transfer manager, multi-source, cancel/resume, history | Code path present; fault/restart validation pending |
 | Upload history | Rust upload-history store persists status/progress and recovers active uploads as `INTERRUPTED` | Code path and unit tests present; restart validation pending |
-| Download locations | Tauri currently asks for a destination folder; the Electron recent-folder store is not yet ported | Known parity gap |
+| Download locations | Rust persists the 12 most recent destination folders, scans saved locations for resumable downloads, and resumes from the discovered destination | Code path and unit/bridge tests present; restart validation pending |
 | Internet transfers | Renderer WebRTC signaling/DataChannel with Rust file storage/checkpoint adapter | Not a full Rust transport port; WebKitGTK runtime validation pending |
 | Desktop packaging | Tauri Linux bundle targets configured | Linux native build and Windows/macOS packaging validation pending |
 
