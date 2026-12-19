@@ -231,6 +231,8 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
     let cancelled = manager.cancel(accepted.task_id).await.expect("cancel managed download");
     assert_eq!(cancelled.status, p2p_core::model::TransferStatus::Cancelled);
     assert!(!managed_directory.join("large.bin").exists());
+    assert!(!managed_directory.join("large.bin.part").exists());
+    assert!(!managed_directory.join("large.bin.part.resume").exists());
     assert!(manager.list_transfers().unwrap().iter().any(|task| task.task_id == accepted.task_id));
 
     let pause_directory = temp.child("managed-pause");
