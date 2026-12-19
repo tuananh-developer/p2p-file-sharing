@@ -15,7 +15,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use crate::protocol::{
     FramedJsonChannel, FramedJsonReader, FramedJsonWriter, PeerProtocol, ProtocolFrame,
-    CANCEL_TRANSFER, CLOSE_ACKNOWLEDGED, CLOSE_CONNECTION, FILE_CHUNK, FILE_END, REQUEST, REQUEST_FILE_RANGE, RESPONSE,
+    CANCEL_TRANSFER, CLOSE_ACKNOWLEDGED, CLOSE_CONNECTION, FILE_CHUNK, FILE_END, REQUEST, REQUEST_FILE_INFO, REQUEST_FILE_RANGE, RESPONSE, TRANSFER_STATUS,
 };
 
 use super::error::PeerError;
