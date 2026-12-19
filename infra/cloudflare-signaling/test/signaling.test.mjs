@@ -200,13 +200,13 @@ test("keeps joined rendezvous rooms alive for long transfers but preserves the s
   ), e);
 
   // The invite expires, but the authenticated two-peer session is active.
-  await new Promise(resolve => setTimeout(resolve, 80));
+  await new Promise(resolve => setTimeout(resolve, 1100));
   assert.equal((await poll()).status, 200);
 
   // Long-lived sessions renew their lease as either peer continues polling.
-  await new Promise(resolve => setTimeout(resolve, 300));
+  await new Promise(resolve => setTimeout(resolve, 1100));
   assert.equal((await poll()).status, 200);
-  await new Promise(resolve => setTimeout(resolve, 300));
+  await new Promise(resolve => setTimeout(resolve, 1100));
   assert.equal((await poll()).status, 200);
 });
 
