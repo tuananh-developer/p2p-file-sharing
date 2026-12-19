@@ -120,6 +120,22 @@ pub async fn start_peer(
 pub async fn stop_peer(
     state: State<'_, AppState>,
 ) -> Result<crate::core::peer::PeerSnapshot, String> {
+    // A running download holds a shared PeerService read guard while it drains
+    // its workers. Signal cancellation through a second read guard first so
+    // the download command can finish and release its guard before we request
+    // the exclusive guard needed to stop the listener.
+    state.peer.read().await.cancel_active_downloads().await;
+
+    let internet_session = state.internet_session.lock()
+        .map_err(|_| "Internet session state is poisoned.".to_owned())?
+        .take();
+    if let Some(session) = internet_session {
+        session.close().await?;
+    }
+    state.internet_send_handles.lock()
+        .map_err(|_| "Internet send-handle state is poisoned.".to_owned())?
+        .clear();
+
     state.discovery.lock().await.stop().await;
     state.peer.write().await.stop().await
 }
