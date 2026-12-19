@@ -1294,9 +1294,11 @@ impl PeerService {
 
             let mut next_pending = 0_usize;
             let mut join_set = JoinSet::new();
+            let (worker_cancel_sender, worker_cancel_receiver) = watch::channel(false);
             while next_pending < pending_chunks.len() || !join_set.is_empty() {
                 if *cancel.borrow() {
-                    join_set.abort_all();
+                    let _ = worker_cancel_sender.send(true);
+                    while join_set.join_next().await.is_some() {}
                     return Err("TRANSFER_CANCELLED: The download was cancelled.".to_owned());
                 }
 
@@ -1313,6 +1315,7 @@ impl PeerService {
                             expected_sha256: expected_sha256.clone(),
                             store: Arc::clone(&output),
                             cancel: cancel.clone(),
+                            stop_cancel: worker_cancel_receiver.clone(),
                         },
                     };
 
@@ -1331,7 +1334,8 @@ impl PeerService {
                 let joined = tokio::select! {
                     changed = cancel.changed() => {
                         if changed.is_ok() && *cancel.borrow() {
-                            join_set.abort_all();
+                            let _ = worker_cancel_sender.send(true);
+                            while join_set.join_next().await.is_some() {}
                             return Err("TRANSFER_CANCELLED: The download was cancelled.".to_owned());
                         }
                         continue;
@@ -1352,11 +1356,13 @@ impl PeerService {
                         );
                     }
                     Some(Ok(Err(error))) => {
-                        join_set.abort_all();
+                        let _ = worker_cancel_sender.send(true);
+                        while join_set.join_next().await.is_some() {}
                         return Err(error);
                     }
                     Some(Err(error)) => {
-                        join_set.abort_all();
+                        let _ = worker_cancel_sender.send(true);
+                        while join_set.join_next().await.is_some() {}
                         return Err(format!("A file-range worker stopped unexpectedly: {error}"));
                     }
                     None => {}
@@ -2075,6 +2081,7 @@ struct RangeRequestContext {
     expected_sha256: String,
     store: Arc<Mutex<ResumableDownloadStore>>,
     cancel: watch::Receiver<bool>,
+    stop_cancel: watch::Receiver<bool>,
 }
 
 #[derive(Clone)]
@@ -2100,6 +2107,9 @@ async fn download_range_with_failover(
         if *context.request.cancel.borrow() {
             return Err("TRANSFER_CANCELLED: The download was cancelled.".to_owned());
         }
+        if *context.request.stop_cancel.borrow() {
+            return Err("TRANSFER_ABORTED: Another range failed; stopping this worker.".to_owned());
+        }
         match download_range_from_peer(
             Arc::clone(&source.peer),
             context.request.clone(),
@@ -2118,6 +2128,7 @@ async fn download_range_with_failover(
                 return Ok(bytes);
             },
             Err(error) if error.starts_with("TRANSFER_CANCELLED") => return Err(error),
+            Err(error) if error.starts_with("TRANSFER_ABORTED") => return Err(error),
             Err(error) => failures.push(format!("{}: {error}", source.peer_id)),
         }
     }
@@ -2135,7 +2146,14 @@ async fn download_range_from_peer(
     length: u64,
 ) -> Result<u64, String> {
     let mut cancel = context.cancel.clone();
+    let mut stop_cancel = context.stop_cancel.clone();
     let request_id = Uuid::new_v4().to_string();
+    if *cancel.borrow() {
+        return Err("TRANSFER_CANCELLED: The download was cancelled.".to_owned());
+    }
+    if *stop_cancel.borrow() {
+        return Err("TRANSFER_ABORTED: Another range failed; stopping this worker.".to_owned());
+    }
     let request = protocol::request(
         &request_id,
         REQUEST_FILE_RANGE,
@@ -2176,6 +2194,12 @@ async fn download_range_from_peer(
                     return Err("TRANSFER_CANCELLED: The download was cancelled.".to_owned());
                 }
                 return Err("The download cancellation channel closed unexpectedly.".to_owned());
+            }
+            changed = stop_cancel.changed() => {
+                if changed.is_ok() && *stop_cancel.borrow() {
+                    return Err("TRANSFER_ABORTED: Another range failed; stopping this worker.".to_owned());
+                }
+                return Err("The worker cancellation channel closed unexpectedly.".to_owned());
             }
         };
 
@@ -2226,6 +2250,12 @@ async fn download_range_from_peer(
                         return Err("TRANSFER_CANCELLED: The download was cancelled.".to_owned());
                     }
                     return Err("The download cancellation channel closed unexpectedly.".to_owned());
+                }
+                changed = stop_cancel.changed() => {
+                    if changed.is_ok() && *stop_cancel.borrow() {
+                        return Err("TRANSFER_ABORTED: Another range failed; stopping this worker.".to_owned());
+                    }
+                    return Err("The worker cancellation channel closed unexpectedly.".to_owned());
                 }
             };
 
