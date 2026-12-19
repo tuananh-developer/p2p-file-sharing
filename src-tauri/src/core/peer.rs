@@ -273,6 +273,7 @@ struct UploadTransferEntry {
     snapshot: UploadTransferSnapshot,
     cancellation: watch::Sender<bool>,
     active_requests: u32,
+    completion_requested: bool,
     failure: Option<(String, String)>,
     last_persisted_bytes: u64,
     last_persisted_at: Instant,
@@ -362,6 +363,7 @@ impl ActivePeer {
                 },
                 cancellation,
                 active_requests: 0,
+                completion_requested: false,
                 failure: None,
                 last_persisted_bytes: 0,
                 last_persisted_at: Instant::now(),
@@ -374,6 +376,7 @@ impl ActivePeer {
             let (cancellation, _) = watch::channel(false);
             entry.cancellation = cancellation;
             entry.active_requests = 0;
+            entry.completion_requested = false;
             entry.failure = None;
             entry.last_persisted_bytes = 0;
             entry.last_persisted_at = Instant::now();
@@ -424,9 +427,11 @@ impl ActivePeer {
                 if let Some((code, message)) = entry.failure.take() {
                     entry.snapshot.status = if code == "TRANSFER_CANCELLED" { "CANCELLED" } else { "FAILED" }.to_owned();
                     entry.snapshot.detail = message;
-                } else {
+                } else if entry.completion_requested {
                     entry.snapshot.status = "COMPLETED".to_owned();
-                    entry.snapshot.detail = "Finished sending the file data requested from this peer.".to_owned();
+                    entry.snapshot.detail = "The receiver verified and completed the whole file transfer.".to_owned();
+                } else {
+                    entry.snapshot.detail = "This range finished. Waiting for the receiver to confirm the complete file.".to_owned();
                 }
             }
             entry.snapshot.updated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
@@ -434,6 +439,36 @@ impl ActivePeer {
         };
         self.upload_history.upsert(snapshot.clone());
         let _ = self.upload_events.send(snapshot);
+    }
+
+    async fn complete_upload(&self, transfer_id: &str) -> Result<(), String> {
+        let snapshot = {
+            let mut transfers = self.upload_transfers.lock().await;
+            let Some(entry) = transfers.get_mut(transfer_id) else {
+                // A source may have been selected but never needed for any range.
+                return Ok(());
+            };
+            if entry.snapshot.status != "TRANSFERRING" {
+                return Ok(());
+            }
+            entry.completion_requested = true;
+            if entry.active_requests == 0 {
+                if let Some((code, message)) = entry.failure.take() {
+                    entry.snapshot.status = if code == "TRANSFER_CANCELLED" { "CANCELLED" } else { "FAILED" }.to_owned();
+                    entry.snapshot.detail = message;
+                } else {
+                    entry.snapshot.status = "COMPLETED".to_owned();
+                    entry.snapshot.detail = "The receiver verified and completed the whole file transfer.".to_owned();
+                }
+            } else {
+                entry.snapshot.detail = "The receiver verified the file; waiting for active ranges to close.".to_owned();
+            }
+            entry.snapshot.updated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+            entry.snapshot.clone()
+        };
+        self.upload_history.upsert(snapshot.clone());
+        let _ = self.upload_events.send(snapshot);
+        Ok(())
     }
 
     async fn list_uploads(&self) -> Vec<UploadTransferSnapshot> {
@@ -1365,6 +1400,18 @@ impl PeerService {
                 .into_inner();
             let published_path = store.publish()?;
 
+            // A peer may have served several disjoint ranges with idle gaps
+            // between requests. Tell every matching source that the assembled
+            // file has passed final SHA-256 verification before marking its
+            // logical upload complete.
+            let completion_requests = sources.iter().map(|source| {
+                source.peer.send_request(
+                    TRANSFER_STATUS,
+                    json!({ "transferId": task_id, "status": "COMPLETED" }),
+                )
+            });
+            let _ = futures::future::join_all(completion_requests).await;
+
             completed_bytes = expected_size;
             Ok(DownloadedFileSnapshot {
                 peer_id: sources[0].peer_id.clone(),
@@ -1819,6 +1866,25 @@ async fn process_request(
             .await;
         }
         TRANSFER_STATUS => {
+            if let Some(transfer_id) = payload.get("transferId").and_then(Value::as_str) {
+                if transfer_id.trim().is_empty() || transfer_id.len() > 128 {
+                    let _ = send_error(&connection, &request_id, "INVALID_TRANSFER", "A valid transfer ID is required.").await;
+                    return;
+                }
+                match payload.get("status").and_then(Value::as_str) {
+                    Some("COMPLETED") => {
+                        if let Err(error) = connection.complete_upload(transfer_id).await {
+                            let _ = send_error(&connection, &request_id, "TRANSFER_STATUS_FAILED", &error).await;
+                            return;
+                        }
+                    }
+                    Some(_) => {
+                        let _ = send_error(&connection, &request_id, "INVALID_TRANSFER_STATUS", "Only a completed transfer status is accepted.").await;
+                        return;
+                    }
+                    None => {}
+                }
+            }
             let response = protocol::success_response(&request_id, json!({ "accepted": true }));
             if let Ok(response) = response {
                 let _ = connection.write_value(&response).await;
@@ -1924,20 +1990,21 @@ async fn stream_shared_file(
         }
     };
 
-    if connection.write_value(&response).await.is_err() {
-        connection.finish_upload(
-            &transfer_id,
-            Some(("PEER_IO_ERROR".to_owned(), "Could not send file metadata to the peer.".to_owned())),
-        ).await;
-        return;
-    }
-
     let (cancel_tx, cancel_rx) = watch::channel(false);
     connection
         .cancelled_transfers
         .lock()
         .await
         .insert(request_id.clone(), cancel_tx);
+
+    if connection.write_value(&response).await.is_err() {
+        connection.cancelled_transfers.lock().await.remove(&request_id);
+        connection.finish_upload(
+            &transfer_id,
+            Some(("PEER_IO_ERROR".to_owned(), "Could not send file metadata to the peer.".to_owned())),
+        ).await;
+        return;
+    }
 
     let mut sent = 0_u64;
     let mut sequence = 0_u64;
@@ -2492,11 +2559,52 @@ mod tests {
         );
 
         peer.begin_upload("upload-success", "archive.zip", 10).await.unwrap();
-        peer.record_upload_progress("upload-success", 10).await;
+        peer.record_upload_progress("upload-success", 4).await;
         peer.finish_upload("upload-success", None).await;
+        let between_ranges = peer.list_uploads().await;
+        assert_eq!(between_ranges[0].status, "TRANSFERRING");
+
+        peer.begin_upload("upload-success", "archive.zip", 10).await.unwrap();
+        peer.record_upload_progress("upload-success", 6).await;
+        peer.finish_upload("upload-success", None).await;
+        let after_ranges = peer.list_uploads().await;
+        assert_eq!(after_ranges[0].status, "TRANSFERRING");
+        assert_eq!(after_ranges[0].sent_bytes, 10);
+
+        peer.complete_upload("upload-success").await.unwrap();
         let uploads = peer.list_uploads().await;
         assert_eq!(uploads[0].status, "COMPLETED");
         assert_eq!(uploads[0].sent_bytes, 10);
+    }
+
+    #[tokio::test]
+    async fn upload_completion_waits_for_all_active_ranges_to_close() {
+        let (stream, _remote) = tokio::io::duplex(1024);
+        let (_, writer) = split(Box::new(stream) as BoxedPeerStream);
+        let peer = ActivePeer::new(
+            RemotePeerSnapshot {
+                peer_id: Uuid::new_v4().to_string(),
+                host: "127.0.0.1".to_owned(),
+                port: 37611,
+                direction: "INCOMING".to_owned(),
+                status: "CONNECTED".to_owned(),
+                connected_at: Utc::now().to_rfc3339(),
+                device_name: "Test peer".to_owned(),
+            },
+            writer,
+            broadcast::channel(16).0,
+            UploadTransferHistory::open(None),
+        );
+
+        peer.begin_upload("upload-race", "archive.zip", 10).await.unwrap();
+        peer.complete_upload("upload-race").await.unwrap();
+        assert_eq!(peer.list_uploads().await[0].status, "TRANSFERRING");
+
+        peer.record_upload_progress("upload-race", 10).await;
+        peer.finish_upload("upload-race", None).await;
+        let completed = peer.list_uploads().await;
+        assert_eq!(completed[0].status, "COMPLETED");
+        assert_eq!(completed[0].sent_bytes, 10);
     }
 
     #[test]
