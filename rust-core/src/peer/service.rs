@@ -19,7 +19,7 @@ use crate::model::{
     RemotePeerSnapshot, SecuritySnapshot, SharedDirectorySnapshot, SharedFileSnapshot,
 };
 use crate::protocol::{
-    PeerProtocol, ProtocolError, REQUEST_FILE_INFO, REQUEST_FILE_LIST,
+    PeerProtocol, ProtocolError, REQUEST_FILE_INFO, REQUEST_FILE_LIST, TRANSFER_STATUS,
 };
 use crate::sharing::{SharedDirectoryService, SharedFileSource};
 
@@ -634,6 +634,29 @@ impl PeerService {
         Ok(result)
     }
 
+    /// Sends a terminal transfer status to a connected remote peer.
+    pub async fn notify_transfer_status(
+        &self,
+        peer_id: Uuid,
+        transfer_id: Uuid,
+        file_name: &str,
+        status: &str,
+        detail: &str,
+    ) -> Result<(), PeerError> {
+        let connection = self.inner.active_connections.read().await.get(&peer_id).cloned()
+            .ok_or_else(|| PeerError::new("PEER_NOT_CONNECTED", "The transfer source is no longer connected."))?;
+        connection.send_request(
+            TRANSFER_STATUS,
+            Some(json!({
+                "transferId": transfer_id.to_string(),
+                "fileName": file_name,
+                "status": status,
+                "detail": detail,
+            })),
+            Duration::from_millis(1_500),
+        ).await.map(|_| ())
+    }
+
     pub async fn request_file_info(
         &self,
         remote_peer_id: Uuid,
@@ -900,6 +923,22 @@ impl PeerServiceInner {
                         error,
                     )
                 })
+            }
+            TRANSFER_STATUS => {
+                let transfer_id = payload.get("transferId").and_then(Value::as_str)
+                    .ok_or_else(|| PeerError::new("INVALID_ARGUMENT", "A transfer ID is required."))?;
+                let file_name = payload.get("fileName").and_then(Value::as_str)
+                    .ok_or_else(|| PeerError::new("INVALID_ARGUMENT", "A file name is required."))?;
+                let status = payload.get("status").and_then(Value::as_str)
+                    .ok_or_else(|| PeerError::new("INVALID_ARGUMENT", "A transfer status is required."))?;
+                let detail = payload.get("detail").and_then(Value::as_str).unwrap_or("Transfer status updated.");
+                self.publish("transferStatusReceived", &json!({
+                    "transferId": transfer_id,
+                    "fileName": file_name,
+                    "status": status,
+                    "detail": detail,
+                }));
+                Ok(json!({}))
             }
             REQUEST_FILE_INFO => {
                 let name = payload
