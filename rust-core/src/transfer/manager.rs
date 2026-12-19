@@ -504,7 +504,7 @@ impl TransferManager {
         if tasks.values().filter(|task| task_is_running(task)).count() >= MAX_TASKS {
             return Err(TransferError::new("TRANSFER_LIMIT_REACHED", "Too many active transfer tasks."));
         }
-        tasks.insert(snapshot.task_id, ManagedTask { snapshot: snapshot.clone(), destination, handle: None, cancellation, events: self.events.clone(), created_at: Instant::now() });
+        tasks.insert(snapshot.task_id, ManagedTask { snapshot: snapshot.clone(), destination, handle: None, cancellation, worker_running, events: self.events.clone(), created_at: Instant::now() });
         let _ = self.events.send(TransferEvent::StatusChanged(snapshot.clone()));
         let _ = self.events.send(activity_event(
             format!("Download queued: {}", snapshot.target_file_name),
@@ -521,7 +521,7 @@ impl TransferManager {
         if !replacing_active && active_count >= MAX_TASKS {
             return Err(TransferError::new("TRANSFER_LIMIT_REACHED", "Too many active transfer tasks."));
         }
-        tasks.insert(snapshot.task_id, ManagedTask { snapshot: snapshot.clone(), destination, handle: None, cancellation, events: self.events.clone(), created_at: Instant::now() });
+        tasks.insert(snapshot.task_id, ManagedTask { snapshot: snapshot.clone(), destination, handle: None, cancellation, worker_running, events: self.events.clone(), created_at: Instant::now() });
         let _ = self.events.send(TransferEvent::StatusChanged(snapshot.clone()));
         let _ = self.events.send(activity_event(
             format!("Resuming download: {}", snapshot.target_file_name),
@@ -852,6 +852,7 @@ mod tests {
             destination: PathBuf::from("/tmp"),
             handle: None,
             cancellation: watch::channel(false).0,
+            worker_running: Arc::new(AtomicBool::new(false)),
             events: events.clone(),
             created_at: Instant::now(),
         });
@@ -992,6 +993,7 @@ mod tests {
             destination: PathBuf::from("/tmp"),
             handle: None,
             cancellation: watch::channel(false).0,
+            worker_running: Arc::new(AtomicBool::new(false)),
             events: broadcast::channel(EVENT_BUFFER).0,
             created_at: Instant::now(),
         });
