@@ -37,6 +37,7 @@ struct ReceiveManifest {
     size: u64,
     sha256: String,
     received_bytes: u64,
+    prefix_sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -57,7 +58,6 @@ pub struct InternetReceiveWriteResult {
 
 struct ActiveReceive {
     identity: InternetReceiveIdentity,
-    handle_id: String,
     target_path: PathBuf,
     part_path: PathBuf,
     manifest_path: PathBuf,
@@ -129,8 +129,10 @@ impl InternetReceiveStore {
         if actual_size < manifest.received_bytes {
             return Err("The saved partial file is shorter than its durable checkpoint.".to_owned());
         }
-        let actual_hash = hash_prefix(&file, manifest.received_bytes)?;
-        let _ = actual_hash;
+        let actual_hash = hash_prefix_hex(&file, manifest.received_bytes)?;
+        if !actual_hash.eq_ignore_ascii_case(&manifest.prefix_sha256) {
+            return Err("The saved Internet receive checkpoint failed its SHA-256 verification.".to_owned());
+        }
         Ok(manifest.received_bytes)
     }
 
@@ -163,6 +165,10 @@ impl InternetReceiveStore {
             if file.metadata().map_err(|error| error.to_string())?.len() < saved.received_bytes {
                 return Err("The saved partial file is shorter than its durable checkpoint.".to_owned());
             }
+            let saved_prefix = hash_prefix_hex(&file, saved.received_bytes)?;
+            if !saved_prefix.eq_ignore_ascii_case(&saved.prefix_sha256) {
+                return Err("The saved Internet receive checkpoint failed its SHA-256 verification.".to_owned());
+            }
             file.set_len(saved.received_bytes)
                 .map_err(|error| format!("Could not discard uncommitted receive data: {error}"))?;
         } else {
@@ -177,6 +183,7 @@ impl InternetReceiveStore {
                 size: identity.size,
                 sha256: identity.sha256.clone(),
                 received_bytes: 0,
+                prefix_sha256: hex_sha256(&[]),
             });
             save_manifest(&manifest_path, manifest.as_ref().expect("new manifest"))?;
         }
@@ -197,7 +204,6 @@ impl InternetReceiveStore {
         state.active_transfers.insert(identity.transfer_id.clone(), handle_id.clone());
         state.active.insert(handle_id.clone(), ActiveReceive {
             identity,
-            handle_id,
             target_path,
             part_path,
             manifest_path,
@@ -245,6 +251,7 @@ impl InternetReceiveStore {
                 size: receive.identity.size,
                 sha256: receive.identity.sha256.clone(),
                 received_bytes: receive.next_offset,
+                prefix_sha256: hex_sha256_from_digest(receive.hash.clone()),
             })?;
             receive.persisted_offset = receive.next_offset;
             receive.last_checkpoint = Instant::now();
@@ -270,6 +277,7 @@ impl InternetReceiveStore {
                 size: receive.identity.size,
                 sha256: receive.identity.sha256.clone(),
                 received_bytes: receive.next_offset,
+                prefix_sha256: hex_sha256_from_digest(receive.hash.clone()),
             })?;
             receive.persisted_offset = receive.next_offset;
         }
@@ -384,7 +392,11 @@ fn validate_manifest(manifest: &ReceiveManifest) -> Result<(), String> {
         size: manifest.size,
         sha256: manifest.sha256.clone(),
     })?;
-    if manifest.version != FORMAT_VERSION || manifest.received_bytes > manifest.size {
+    if manifest.version != FORMAT_VERSION
+        || manifest.received_bytes > manifest.size
+        || manifest.prefix_sha256.len() != 64
+        || !manifest.prefix_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
         return Err("The saved Internet receive manifest is malformed.".to_owned());
     }
     Ok(())
@@ -500,6 +512,18 @@ fn save_manifest(path: &Path, manifest: &ReceiveManifest) -> Result<(), String> 
     Ok(())
 }
 
+fn hex_sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn hex_sha256_from_digest(digest: Sha256) -> String {
+    format!("{:x}", digest.finalize())
+}
+
+fn hash_prefix_hex(file: &File, length: u64) -> Result<String, String> {
+    Ok(hex_sha256_from_digest(hash_prefix(file, length)?))
+}
+
 fn hash_prefix(file: &File, length: u64) -> Result<Sha256, String> {
     let mut reader = file.try_clone()
         .map_err(|error| format!("Could not duplicate the partial file handle: {error}"))?;
@@ -563,6 +587,7 @@ mod tests {
 
         let resumed = store.begin(identity.clone(), &target).unwrap();
         assert_eq!(resumed.offset, MAX_CHUNK_BYTES as u64);
+        assert_eq!(store.inspect(&identity).unwrap(), MAX_CHUNK_BYTES as u64);
         let mut offset = resumed.offset as usize;
         while offset < bytes.len() {
             let end = (offset + MAX_CHUNK_BYTES).min(bytes.len());
