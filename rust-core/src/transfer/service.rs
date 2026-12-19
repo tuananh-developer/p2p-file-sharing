@@ -66,6 +66,9 @@ impl TransferService {
                 continue;
             }
             if let Ok(manifest) = ResumeManifestStore::load_and_verify(&entry.path()) {
+                if manifest.chunk_bytes as u64 != DEFAULT_CHUNK_BYTES as u64 {
+                    continue;
+                }
                 let target = directory.join(&manifest.target_file_name);
                 if std::fs::symlink_metadata(target).is_err() {
                     manifests.push(manifest);
