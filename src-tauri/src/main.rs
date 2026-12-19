@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod discovery;
+mod internet_files;
 use discovery::{DiscoveredPeerSnapshot, DiscoveryService};
+use internet_files::{InternetFileStore, InternetReceiveCompleteResult, InternetReceiveHandle, InternetReceiveWriteResult, InternetSharedFileHandle};
 use p2p_core::model::{
     FileSearchResponse, PeerSnapshot, RemoteFileSearchResult, RemotePeerSnapshot,
     SecuritySnapshot, SharedDirectorySnapshot, SharedFileSnapshot, TransferSnapshot,
@@ -25,6 +27,7 @@ struct AppState {
     config_path: Arc<PathBuf>,
     peer_id: Uuid,
     discovery: Arc<DiscoveryService>,
+    internet: Arc<InternetFileStore>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -71,6 +74,7 @@ impl AppState {
             let payload = BackendEvent { event, data };
             let _ = app_handle.emit("p2p:event", payload);
         })));
+        let internet = Arc::new(InternetFileStore::new(app_data.join("internet-transfer-resume")));
         Ok(Self {
             peer,
             transfers,
@@ -78,6 +82,7 @@ impl AppState {
             config_path: Arc::new(config_path),
             peer_id,
             discovery,
+            internet,
         })
     }
 
@@ -348,6 +353,82 @@ async fn upload_transfer_list(state: State<'_, AppState>) -> Result<Vec<Value>, 
 }
 
 #[tauri::command(rename_all = "camelCase")]
+fn internet_open_shared_file(
+    state: State<'_, AppState>,
+    file_name: String,
+) -> Result<InternetSharedFileHandle, String> {
+    let shared = state.peer.get_shared_directory();
+    state.internet.open_shared_file(shared.path, &file_name)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn internet_read_shared_file_chunk(
+    state: State<'_, AppState>,
+    handle_id: String,
+    offset: u64,
+    length: usize,
+) -> Result<Vec<u8>, String> {
+    state.internet.read_shared_file_chunk(&handle_id, offset, length)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn internet_close_shared_file(state: State<'_, AppState>, handle_id: String) {
+    state.internet.close_shared_file(&handle_id);
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn internet_get_resume_offset(
+    state: State<'_, AppState>,
+    transfer_id: String,
+    file_name: String,
+    size: u64,
+    sha256: String,
+) -> Result<u64, String> {
+    state.internet.get_resume_offset(&transfer_id, &file_name, size, &sha256)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn internet_begin_receive(
+    state: State<'_, AppState>,
+    transfer_id: String,
+    file_name: String,
+    size: u64,
+    sha256: String,
+    target_path: String,
+) -> Result<InternetReceiveHandle, String> {
+    state.internet.begin_receive(&transfer_id, &file_name, size, &sha256, &target_path)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn internet_write_received_chunk(
+    state: State<'_, AppState>,
+    handle_id: String,
+    offset: u64,
+    chunk: Vec<u8>,
+) -> Result<InternetReceiveWriteResult, String> {
+    state.internet.write_received_chunk(&handle_id, offset, &chunk)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn internet_complete_receive(
+    state: State<'_, AppState>,
+    handle_id: String,
+    sha256: String,
+) -> Result<InternetReceiveCompleteResult, String> {
+    state.internet.complete_receive(&handle_id, &sha256)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn internet_abort_receive(state: State<'_, AppState>, handle_id: String) -> Result<(), String> {
+    state.internet.abort_receive(&handle_id)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn internet_suspend_receive(state: State<'_, AppState>, handle_id: String) -> Result<(), String> {
+    state.internet.suspend_receive(&handle_id)
+}
+
+#[tauri::command(rename_all = "camelCase")]
 async fn upload_transfer_cancel(
     state: State<'_, AppState>,
     transfer_id: String,
@@ -396,7 +477,16 @@ fn main() {
             transfer_list_resumable,
             transfer_resume,
             upload_transfer_list,
-            upload_transfer_cancel
+            upload_transfer_cancel,
+            internet_open_shared_file,
+            internet_read_shared_file_chunk,
+            internet_close_shared_file,
+            internet_get_resume_offset,
+            internet_begin_receive,
+            internet_write_received_chunk,
+            internet_complete_receive,
+            internet_abort_receive,
+            internet_suspend_receive
         ])
         .build(tauri::generate_context!())
         .expect("error while building Tauri application")
@@ -406,7 +496,10 @@ fn main() {
                     let transfers = state.transfers.clone();
                     let peer = state.peer.clone();
                     let discovery = state.discovery.clone();
+                    let internet = state.internet.clone();
                     tauri::async_runtime::block_on(async move {
+                        let _ = internet.suspend_all();
+                        internet.close_all_shared_files();
                         let _ = transfers.shutdown(Duration::from_secs(5)).await;
                         discovery.stop().await;
                         let _ = peer.stop_peer().await;
