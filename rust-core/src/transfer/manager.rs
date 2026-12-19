@@ -226,12 +226,13 @@ impl TransferManager {
                 .is_some_and(|task| !task.snapshot.status.is_terminal()) {
                 return None;
             }
+            let completed_bytes = manifest.completed_bytes();
             Some(ResumableDownloadSnapshot {
                 task_id: manifest.task_id,
-                file_name: manifest.file_name,
-                target_file_name: manifest.target_file_name,
+                file_name: manifest.file_name.clone(),
+                target_file_name: manifest.target_file_name.clone(),
                 total_bytes: manifest.total_bytes as i64,
-                received_bytes: manifest.completed_bytes() as i64,
+                received_bytes: completed_bytes as i64,
                 total_chunks: manifest.total_chunks() as i64,
                 completed_chunks: manifest.completed_chunks() as i64,
             })
