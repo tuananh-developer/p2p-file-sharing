@@ -88,6 +88,7 @@ struct OutgoingTransfer {
     end_sent: bool,
 }
 
+#[derive(Clone)]
 struct IncomingTransfer {
     transfer_id: String,
     file_name: String,
@@ -813,7 +814,7 @@ impl NativeInternetSession {
     async fn handle_file_end(&self, value: &Value) -> Result<(), String> {
         let transfer_id = value.get("transferId").and_then(Value::as_str).unwrap_or_default().to_owned();
         let transfer = {
-            let mut state = self.state.lock().await;
+            let state = self.state.lock().await;
             if state.pending_chunk.is_some() {
                 return Err("The remote peer ended the file while a chunk was pending.".to_owned());
             }
@@ -823,15 +824,44 @@ impl NativeInternetSession {
             if transfer.offset != transfer.size {
                 return Err("The remote peer ended the transfer before all bytes arrived.".to_owned());
             }
-            state.incoming.take().expect("incoming transfer was checked")
+            transfer.clone()
         };
-        let completed = {
+        let complete_result = {
             let store = self.receive_store.lock()
                 .map_err(|_| "Internet receive storage state is poisoned.".to_owned())?;
             store.as_ref()
                 .ok_or_else(|| "Internet receive storage is not initialized.".to_owned())?
-                .complete(&transfer.handle_id, &transfer.sha256)?
+                .complete(&transfer.handle_id, &transfer.sha256)
         };
+        let completed = match complete_result {
+            Ok(completed) => completed,
+            Err(error) => {
+                {
+                    let store = self.receive_store.lock()
+                        .map_err(|_| "Internet receive storage state is poisoned.".to_owned())?;
+                    if let Some(store) = store.as_ref() {
+                        let _ = store.abort(&transfer.handle_id);
+                    }
+                }
+                self.state.lock().await.incoming = None;
+                self.emit_transfer_progress(
+                    &transfer.transfer_id, &transfer.file_name, "RECEIVING",
+                    transfer.offset, transfer.size, "FAILED",
+                    "The completed file failed validation and was discarded.",
+                );
+                self.emit_error(&format!("Internet file verification failed: {error}"));
+                let _ = self.send_control(json!({
+                    "type": "file-cancel",
+                    "transferId": transfer.transfer_id,
+                })).await;
+                let _ = self.events.send(NativeInternetEvent {
+                    name: "internetIncomingFileOffer".to_owned(),
+                    payload: Value::Null,
+                });
+                return Ok(());
+            }
+        };
+        self.state.lock().await.incoming = None;
         self.send_control(json!({
             "type": "file-complete",
             "transferId": transfer.transfer_id,
