@@ -329,7 +329,12 @@ impl NativeInternetSession {
             while let Some(candidate) = ice_candidates.recv().await {
                 let Some(session) = weak.upgrade() else { break; };
                 if let Err(error) = session.on_local_candidate(candidate).await {
-                    session.emit_error(&error);
+                    // The local SDP deliberately omits ICE candidates. Losing
+                    // a trickled candidate can leave the peer stuck in
+                    // CONNECTING forever, so fail closed instead of merely
+                    // logging an error and silently dropping that candidate.
+                    session.fail(&format!("Could not signal a local ICE candidate: {error}")).await;
+                    break;
                 }
             }
         });
