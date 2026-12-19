@@ -3,7 +3,7 @@ use std::io::Cursor;
 use p2p_core::protocol::{FramedJsonChannel, MAX_FRAME_BYTES};
 use serde_json::json;
 use tokio::io::{
-    duplex, split, AsyncReadExt, AsyncWriteExt, BufReader,
+    duplex, split, AsyncReadExt, BufReader,
 };
 
 #[tokio::test]
@@ -141,16 +141,13 @@ async fn concurrent_writes_are_serialized_as_complete_frames() {
         writer.await.unwrap().unwrap();
     }
 
-    let mut buffer = vec![0; 8 * 128];
-    let mut total = 0;
-    while total < buffer.len() {
-        let count = server.read(&mut buffer[total..]).await.unwrap();
-        if count == 0 {
-            break;
-        }
-        total += count;
+    let mut buffer = Vec::new();
+    while buffer.iter().filter(|byte| **byte == b'\\n').count() < 8 {
+        let mut byte = [0_u8; 1];
+        server.read_exact(&mut byte).await.unwrap();
+        buffer.push(byte[0]);
     }
-    let output = String::from_utf8(buffer[..total].to_vec()).unwrap();
+    let output = String::from_utf8(buffer).unwrap();
     let lines: Vec<_> = output.lines().collect();
     assert_eq!(lines.len(), 8);
     for line in lines {
