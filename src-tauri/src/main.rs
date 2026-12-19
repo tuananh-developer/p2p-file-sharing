@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+
 mod discovery;
 mod internet_files;
 mod transfer_history;
@@ -177,15 +179,20 @@ fn emit_transfer_events(app: AppHandle, transfers: TransferManager, history: Arc
                         data,
                     }
                 },
-                TransferEvent::ActivityLogged { id, timestamp, category, message, level } => BackendEvent {
-                    event: "activityLogged".to_owned(),
-                    data: json!({
-                        "id": id.to_string(),
-                        "timestamp": timestamp,
-                        "category": category,
-                        "message": message,
-                        "level": level,
-                    }),
+                TransferEvent::ActivityLogged { message, level } => {
+                    let timestamp = OffsetDateTime::now_utc()
+                        .format(&Rfc3339)
+                        .unwrap_or_default();
+                    BackendEvent {
+                        event: "activityLogged".to_owned(),
+                        data: json!({
+                            "id": Uuid::new_v4().to_string(),
+                            "timestamp": timestamp,
+                            "category": "TRANSFER",
+                            "message": message,
+                            "level": level,
+                        }),
+                    }
                 },
             };
             let _ = app.emit("p2p:event", payload);
@@ -493,9 +500,10 @@ fn main() {
             let state = AppState::initialize(app)?;
             let peer = state.peer.clone();
             let transfers = state.transfers.clone();
+            let history = state.history.clone();
             app.manage(state);
             emit_peer_events(app.handle().clone(), peer);
-            emit_transfer_events(app.handle().clone(), transfers, state.history.clone());
+            emit_transfer_events(app.handle().clone(), transfers, history);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
