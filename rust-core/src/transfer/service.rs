@@ -197,13 +197,13 @@ impl TransferService {
             });
             if running.len() >= MAX_PARALLEL_RANGES {
                 if *cancellation.borrow() {
-                    abort_and_drain(&mut running).await;
+                    drain_cancelled_workers(&mut running).await;
                     return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
                 }
                 tokio::select! {
                     changed = cancellation.changed() => {
                         let _ = changed;
-                        abort_and_drain(&mut running).await;
+                        drain_cancelled_workers(&mut running).await;
                         return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
                     }
                     result = collect_range_result(&mut running, &mut scheduler) => result?,
@@ -212,13 +212,13 @@ impl TransferService {
         }
         while !running.is_empty() {
             if *cancellation.borrow() {
-                abort_and_drain(&mut running).await;
+                drain_cancelled_workers(&mut running).await;
                 return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
             }
             tokio::select! {
                 changed = cancellation.changed() => {
                     let _ = changed;
-                    abort_and_drain(&mut running).await;
+                    drain_cancelled_workers(&mut running).await;
                     return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
                 }
                 result = collect_range_result(&mut running, &mut scheduler) => result?,
@@ -318,6 +318,9 @@ impl TransferService {
                 Err(error) if error.code() == "TRANSFER_CANCELLED" => {
                 return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
             }
+            Err(error) if error.code() == "TRANSFER_CANCELLED" => {
+                return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
+            }
             Err(error) => last_error = Some(peer_error(error)),
             }
         }
@@ -390,13 +393,13 @@ impl TransferService {
 
             if running.len() >= MAX_PARALLEL_RANGES {
                 if *cancellation.borrow() {
-                    abort_and_drain(&mut running).await;
+                    drain_cancelled_workers(&mut running).await;
                     return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
                 }
                 tokio::select! {
                     changed = cancellation.changed() => {
                         let _ = changed;
-                        abort_and_drain(&mut running).await;
+                        drain_cancelled_workers(&mut running).await;
                         return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
                     }
                     result = collect_range_result(&mut running, &mut scheduler) => result?,
@@ -405,13 +408,13 @@ impl TransferService {
         }
         while !running.is_empty() {
             if *cancellation.borrow() {
-                abort_and_drain(&mut running).await;
+                drain_cancelled_workers(&mut running).await;
                 return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
             }
             tokio::select! {
                 changed = cancellation.changed() => {
                     let _ = changed;
-                    abort_and_drain(&mut running).await;
+                    drain_cancelled_workers(&mut running).await;
                     return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
                 }
                 result = collect_range_result(&mut running, &mut scheduler) => result?,
@@ -440,7 +443,7 @@ impl TransferService {
     }
 }
 
-async fn abort_and_drain(running: &mut JoinSet<Result<usize, TransferError>>) {
+async fn drain_cancelled_workers(running: &mut JoinSet<Result<usize, TransferError>>) {
     while running.join_next().await.is_some() {}
 }
 
@@ -466,7 +469,6 @@ async fn download_one_range(
     cancellation: watch::Receiver<bool>,
 ) -> Result<usize, TransferError> {
     let mut last_error = None;
-    let total_bytes = manifest.lock().map_err(|_| TransferError::new("TRANSFER_INTERNAL", "Resume manifest lock was poisoned."))?.total_bytes;
     for peer_id in peer_order {
         let mut bytes = Vec::with_capacity(range.length as usize);
         let (file_name, total_bytes, sha256) = {
