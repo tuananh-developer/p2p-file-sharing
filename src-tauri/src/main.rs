@@ -278,7 +278,7 @@ async fn files_search(state: State<'_, AppState>, keyword: String) -> Result<Fil
 }
 
 #[tauri::command(rename_all = "camelCase")]
-fn transfer_download(
+async fn transfer_download(
     app: AppHandle,
     state: State<'_, AppState>,
     peer_id: String,
@@ -290,7 +290,7 @@ fn transfer_download(
 }
 
 #[tauri::command(rename_all = "camelCase")]
-fn transfer_download_multi(
+async fn transfer_download_multi(
     app: AppHandle,
     state: State<'_, AppState>,
     peer_ids: Vec<String>,
@@ -323,7 +323,7 @@ fn transfer_list_resumable(
 }
 
 #[tauri::command(rename_all = "camelCase")]
-fn transfer_resume(
+async fn transfer_resume(
     app: AppHandle,
     state: State<'_, AppState>,
     task_id: String,
