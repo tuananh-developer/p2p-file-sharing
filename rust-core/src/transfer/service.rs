@@ -192,6 +192,7 @@ impl TransferService {
                 download_one_range(
                     service, range, peers_for_range, destination, manifest, manifest_path,
                     progress,
+                    cancellation.clone(),
                 ).await
             });
             if running.len() >= MAX_PARALLEL_RANGES {
@@ -314,7 +315,10 @@ impl TransferService {
                         )),
                     }
                 }
-                Err(error) => last_error = Some(peer_error(error)),
+                Err(error) if error.code() == "TRANSFER_CANCELLED" => {
+                return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
+            }
+            Err(error) => last_error = Some(peer_error(error)),
             }
         }
 
@@ -380,6 +384,7 @@ impl TransferService {
                     manifest,
                     manifest_path,
                     progress,
+                    cancellation.clone(),
                 ).await
             });
 
@@ -436,7 +441,6 @@ impl TransferService {
 }
 
 async fn abort_and_drain(running: &mut JoinSet<Result<usize, TransferError>>) {
-    running.abort_all();
     while running.join_next().await.is_some() {}
 }
 
@@ -459,6 +463,7 @@ async fn download_one_range(
     manifest: Arc<Mutex<ResumeManifest>>,
     manifest_path: PathBuf,
     on_range_completed: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
+    cancellation: watch::Receiver<bool>,
 ) -> Result<usize, TransferError> {
     let mut last_error = None;
     let total_bytes = manifest.lock().map_err(|_| TransferError::new("TRANSFER_INTERNAL", "Resume manifest lock was poisoned."))?.total_bytes;
@@ -468,13 +473,14 @@ async fn download_one_range(
             let state = manifest.lock().map_err(|_| TransferError::new("TRANSFER_INTERNAL", "Resume manifest lock was poisoned."))?;
             (state.file_name.clone(), state.total_bytes, state.sha256.clone())
         };
-        let result = service.peer.download_file_range(
+        let result = service.peer.download_file_range_with_cancel(
             peer_id,
             &file_name,
             total_bytes as i64,
             &sha256,
             range.offset as i64,
             range.length as i64,
+            cancellation.clone(),
             |chunk| {
                 bytes.extend_from_slice(chunk);
                 Ok(())
