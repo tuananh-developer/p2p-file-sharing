@@ -47,6 +47,31 @@ impl TransferService {
         Self { peer }
     }
 
+    /// Returns only crash-recoverable manifests whose partial files and saved
+    /// range hashes still validate. Invalid/stale entries are ignored.
+    pub fn list_resumable_downloads(directory: &Path) -> Result<Vec<ResumeManifest>, TransferError> {
+        let metadata = std::fs::symlink_metadata(directory)
+            .map_err(|error| TransferError::with_cause("FILE_IO_ERROR", "Could not inspect the download directory.", error))?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(TransferError::new("INVALID_DESTINATION", "The download path must be a real directory."));
+        }
+        let entries = std::fs::read_dir(directory)
+            .map_err(|error| TransferError::with_cause("FILE_IO_ERROR", "Could not list resumable downloads.", error))?;
+        let mut manifests = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| TransferError::with_cause("FILE_IO_ERROR", "Could not read a download directory entry.", error))?;
+            let name = entry.file_name();
+            if !name.to_string_lossy().ends_with(".part.resume") {
+                continue;
+            }
+            if let Ok(manifest) = ResumeManifestStore::load_and_verify(&entry.path()) {
+                manifests.push(manifest);
+            }
+        }
+        manifests.sort_by_key(|manifest| manifest.task_id);
+        Ok(manifests)
+    }
+
     /// Resumes a previously interrupted download after validating every
     /// persisted completed range against the partial file on disk.
     pub async fn resume_download(
