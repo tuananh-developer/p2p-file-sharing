@@ -111,7 +111,8 @@ impl TransferManager {
             completed_chunks: 0,
         };
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        self.insert_task(snapshot.clone(), destination.to_path_buf(), cancel_tx.clone())?;
+        let worker_running = Arc::new(AtomicBool::new(true));
+        self.insert_task(snapshot.clone(), destination.to_path_buf(), cancel_tx.clone(), Arc::clone(&worker_running))?;
 
         let tasks = Arc::clone(&self.tasks);
         let service = self.service.clone();
@@ -138,6 +139,7 @@ impl TransferManager {
             }
         });
         let handle = tokio::spawn(async move {
+            let _worker_guard = WorkerRunningGuard(worker_running);
             set_status(&tasks, task_id, TransferStatus::Connecting, "Checking source metadata.");
             match service.download_from_peers_with_task_id_and_cancel(
                 task_id, &peers, &name, &directory, progress, source_update, target_update, cancel_rx,
@@ -244,7 +246,8 @@ impl TransferManager {
             completed_chunks: 0,
         };
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        self.insert_or_replace_task(snapshot, destination, cancel_tx.clone())?;
+        let worker_running = Arc::new(AtomicBool::new(true));
+        self.insert_or_replace_task(snapshot, destination, cancel_tx.clone(), Arc::clone(&worker_running))?;
         let tasks = Arc::clone(&self.tasks);
         let service = self.service.clone();
         let peers = peer_ids.to_vec();
