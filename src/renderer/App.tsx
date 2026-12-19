@@ -157,6 +157,7 @@ function mergeInternetTransferHistory(
 function App() {
   const [backend, setBackend] = useState<BackendStatusSnapshot>({
     status: "STARTING",
+    runtime: window.__TAURI__ ? "TAURI_IN_PROCESS" : "JAVA_PROCESS",
   });
   const [activePage, setActivePage] = useState<WorkspacePage>("home");
   const [fileLayout, setFileLayout] = useState<"list" | "grid">("list");
@@ -856,7 +857,9 @@ function App() {
 
   const handleRestartBackend = () => {
     void runAction("backend-restart", async () => {
-      const status = await window.p2p.backend.restart();
+      const status = backend.runtime === "TAURI_IN_PROCESS"
+        ? await window.p2p.backend.getStatus()
+        : await window.p2p.backend.restart();
       setBackend(status);
       const backendLabel = status.runtime === "TAURI_IN_PROCESS" ? "Native Rust Core" : "Java backend";
       if (status.status !== "READY") {
@@ -2946,7 +2949,7 @@ function App() {
                     onClick={handleRestartBackend}
                     disabled={!!busy["backend-restart"]}
                   >
-                    {backend.runtime === "TAURI_IN_PROCESS" ? "Retry Rust Core" : "Restart backend"}
+                    {backend.runtime === "TAURI_IN_PROCESS" ? "Check Rust Core" : "Restart backend"}
                   </button>
                 )}
               </section>
