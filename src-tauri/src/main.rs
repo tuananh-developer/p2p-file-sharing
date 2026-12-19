@@ -11,7 +11,7 @@ use discovery::{DiscoveredPeerSnapshot, DiscoveryService};
 use internet_files::{InternetFileStore, InternetReceiveCompleteResult, InternetReceiveHandle, InternetReceiveWriteResult, InternetSharedFileHandle};
 use p2p_core::model::{
     FileSearchResponse, PeerSnapshot, RemoteFileSearchResult, RemotePeerSnapshot,
-    SecuritySnapshot, SharedDirectorySnapshot, SharedFileSnapshot,
+    SecuritySnapshot, SharedDirectorySnapshot, SharedFileSnapshot, TransferSnapshot,
     DownloadAccepted, ResumableDownloadSnapshot,
 };
 use p2p_core::peer::PeerService;
@@ -490,7 +490,7 @@ fn main() {
             let transfers = state.transfers.clone();
             app.manage(state);
             emit_peer_events(app.handle().clone(), peer);
-            emit_transfer_events(app.handle().clone(), transfers);
+            emit_transfer_events(app.handle().clone(), transfers, state.history.clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
