@@ -6,12 +6,14 @@ use std::time::Duration;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 mod discovery;
+mod download_directories;
 mod internet_files;
 mod transfer_history;
 mod upload_history;
 use transfer_history::TransferHistoryStore;
 use upload_history::UploadHistoryStore;
 use discovery::{DiscoveredPeerSnapshot, DiscoveryService};
+use download_directories::DownloadDirectoryStore;
 use internet_files::{InternetFileStore, InternetReceiveCompleteResult, InternetReceiveHandle, InternetReceiveWriteResult, InternetSharedFileHandle};
 use p2p_core::model::{
     FileSearchResponse, PeerSnapshot, RemoteFileSearchResult, RemotePeerSnapshot,
@@ -36,6 +38,7 @@ struct AppState {
     internet: Arc<InternetFileStore>,
     history: Arc<TransferHistoryStore>,
     upload_history: Arc<UploadHistoryStore>,
+    download_directories: Arc<DownloadDirectoryStore>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -88,6 +91,8 @@ impl AppState {
         let _ = history.load();
         let upload_history = Arc::new(UploadHistoryStore::new(app_data.join("upload-history.json")));
         let _ = upload_history.load();
+        let download_directories = Arc::new(DownloadDirectoryStore::new(app_data.join("download-directories.json")));
+        let _ = download_directories.load();
         Ok(Self {
             peer,
             transfers,
@@ -98,6 +103,7 @@ impl AppState {
             internet,
             history,
             upload_history,
+            download_directories,
         })
     }
 
@@ -340,6 +346,7 @@ async fn transfer_download(
     destination_dir: Option<String>,
 ) -> Result<DownloadAccepted, String> {
     let directory = download_directory(&app, destination_dir)?;
+    let directory = state.download_directories.remember(&directory)?;
     state.transfers.download(parse_peer_id(&peer_id)?, &file_name, &directory).map_err(|error| error.to_string())
 }
 
@@ -352,6 +359,7 @@ async fn transfer_download_multi(
     destination_dir: Option<String>,
 ) -> Result<DownloadAccepted, String> {
     let directory = download_directory(&app, destination_dir)?;
+    let directory = state.download_directories.remember(&directory)?;
     let peers = peer_ids.iter().map(|peer| parse_peer_id(peer)).collect::<Result<Vec<_>, _>>()?;
     state.transfers.download_from_peers(&peers, &file_name, &directory).map_err(|error| error.to_string())
 }
@@ -376,8 +384,33 @@ fn transfer_list_resumable(
     state: State<'_, AppState>,
     directory: Option<String>,
 ) -> Result<Vec<ResumableDownloadSnapshot>, String> {
-    let directory = download_directory(&app, directory)?;
-    state.transfers.list_resumable_downloads(&directory).map_err(|error| error.to_string())
+    let directories = match directory {
+        Some(requested) => {
+            let selected = download_directory(&app, Some(requested))?;
+            state.download_directories.remember(&selected)?;
+            state.download_directories.list()?
+        }
+        None => state.download_directories.list()?,
+    };
+    let mut snapshots = Vec::new();
+    for directory in directories {
+        if !directory.is_dir() {
+            continue;
+        }
+        let downloads = state.transfers.list_resumable_downloads(&directory)
+            .map_err(|error| error.to_string())?;
+        for download in downloads {
+            let mut snapshot = serde_json::to_value(download).map_err(|error| error.to_string())?;
+            if let Some(object) = snapshot.as_object_mut() {
+                object.insert(
+                    "destinationDir".to_owned(),
+                    Value::String(directory.to_string_lossy().to_string()),
+                );
+            }
+            snapshots.push(snapshot);
+        }
+    }
+    Ok(snapshots)
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -389,6 +422,7 @@ async fn transfer_resume(
     directory: Option<String>,
 ) -> Result<DownloadAccepted, String> {
     let directory = download_directory(&app, directory)?;
+    let directory = state.download_directories.remember(&directory)?;
     let peers = peer_ids.iter().map(|peer| parse_peer_id(peer)).collect::<Result<Vec<_>, _>>()?;
     state.transfers.resume(parse_task_id(&task_id)?, &peers, &directory).map_err(|error| error.to_string())
 }
