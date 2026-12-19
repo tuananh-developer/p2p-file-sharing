@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex as StdMutex;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
@@ -42,6 +43,36 @@ where
 /// The request writer is shared by all tasks; the read loop owns its reader,
 /// allowing requests and responses to proceed concurrently without holding a
 /// lock across network reads.
+
+struct UploadTransferSession {
+    transfer_id: Uuid,
+    peer_id: Uuid,
+    peer_name: String,
+    peer_host: String,
+    file_name: String,
+    total_bytes: u64,
+    started_at: String,
+    sent_bytes: AtomicU64,
+    cancelled: AtomicBool,
+    status: StdMutex<String>,
+    last_published_bytes: AtomicU64,
+    last_published_at: StdMutex<Instant>,
+}
+
+impl UploadTransferSession {
+    fn new(transfer_id: Uuid, peer_id: Uuid, peer_name: String, peer_host: String, file_name: String, total_bytes: u64) -> Self {
+        Self {
+            transfer_id, peer_id, peer_name, peer_host, file_name, total_bytes,
+            started_at: super::service::now_rfc3339(),
+            sent_bytes: AtomicU64::new(0),
+            cancelled: AtomicBool::new(false),
+            status: StdMutex::new("TRANSFERRING".to_owned()),
+            last_published_bytes: AtomicU64::new(0),
+            last_published_at: StdMutex::new(Instant::now()),
+        }
+    }
+}
+
 pub struct PeerConnection {
     pub(super) connection_id: Uuid,
     pub(super) remote: RemotePeerSnapshot,
@@ -50,6 +81,8 @@ pub struct PeerConnection {
     pending: Mutex<HashMap<String, oneshot::Sender<Result<Value, PeerError>>>>,
     incoming_transfers: Mutex<HashMap<String, mpsc::Sender<Value>>>,
     outbound_transfers: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    outbound_transfer_ids: Mutex<HashMap<String, Uuid>>,
+    upload_transfers: Mutex<HashMap<Uuid, Arc<UploadTransferSession>>>,
     closed: AtomicBool,
     close_notify: Notify,
 }
@@ -68,9 +101,42 @@ impl PeerConnection {
             pending: Mutex::new(HashMap::new()),
             incoming_transfers: Mutex::new(HashMap::new()),
             outbound_transfers: Arc::new(Mutex::new(HashMap::new())),
+            outbound_transfer_ids: Mutex::new(HashMap::new()),
+            upload_transfers: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             close_notify: Notify::new(),
         }
+    }
+
+
+    /// Cancels an active outgoing upload without closing the peer connection.
+    pub async fn cancel_upload_transfer(
+        &self,
+        transfer_id: Uuid,
+        service: &PeerServiceInner,
+    ) -> Result<Value, PeerError> {
+        let session = self.upload_transfers.lock().await.get(&transfer_id).cloned()
+            .ok_or_else(|| PeerError::new("UNKNOWN_UPLOAD", "No outgoing upload exists with this ID."))?;
+        {
+            let status = session.status.lock().map_err(|_| PeerError::new("INTERNAL_ERROR", "Upload status lock was poisoned."))?;
+            if status != "TRANSFERRING" {
+                return Err(PeerError::new("UPLOAD_ALREADY_FINISHED", "The outgoing upload is no longer active."));
+            }
+        }
+        session.cancelled.store(true, Ordering::Release);
+        let active_ids: Vec<String> = self.outbound_transfer_ids.lock().await.iter()
+            .filter_map(|(request_id, id)| (*id == transfer_id).then(|| request_id.clone()))
+            .collect();
+        let active = self.outbound_transfers.lock().await;
+        for request_id in active_ids {
+            if let Some(cancelled) = active.get(&request_id) {
+                cancelled.store(true, Ordering::Release);
+            }
+        }
+        drop(active);
+        let detail = "Upload stopped by this device. The receiver can resume from its saved ranges.";
+        self.publish_upload_status(service, &session, "CANCELLED", detail);
+        Ok(self.upload_snapshot(&session, detail))
     }
 
     pub fn remote_peer(&self) -> &RemotePeerSnapshot {
@@ -456,6 +522,136 @@ impl PeerConnection {
 
         if let Some(service) = service.upgrade() {
             service.connection_closed(self.remote.peer_id, self.connection_id).await;
+        }
+    }
+
+
+    fn begin_upload_transfer(
+        &self,
+        service: &PeerServiceInner,
+        payload: &Value,
+        response: &Value,
+    ) {
+        let Some(transfer_id) = payload.get("transferId").and_then(Value::as_str)
+            .and_then(|value| Uuid::parse_str(value).ok()) else { return; };
+        let Some(file_name) = payload.get("fileName").and_then(Value::as_str) else { return; };
+        let Some(total_bytes) = response.get("size").and_then(Value::as_u64) else { return; };
+        let session = Arc::new(UploadTransferSession::new(
+            transfer_id, self.remote.peer_id, self.remote.device_name.clone(),
+            self.remote.host.clone(), file_name.to_owned(), total_bytes,
+        ));
+        self.upload_transfers.blocking_lock().insert(transfer_id, Arc::clone(&session));
+        self.publish_upload_status(
+            service, &session, "TRANSFERRING",
+            &format!("{} ({}) requested {}.", self.remote.device_name, self.remote.host, file_name),
+        );
+    }
+
+    fn record_upload_progress(
+        &self,
+        service: &PeerServiceInner,
+        session: Option<&Arc<UploadTransferSession>>,
+        bytes: u64,
+    ) {
+        let Some(session) = session else { return; };
+        if bytes == 0 || session.status.lock().map(|status| status.as_str() != "TRANSFERRING").unwrap_or(true) {
+            return;
+        }
+        session.sent_bytes.fetch_add(bytes, Ordering::AcqRel);
+        self.publish_upload_progress(service, session, false);
+    }
+
+    fn publish_upload_progress(
+        &self,
+        service: &PeerServiceInner,
+        session: &Arc<UploadTransferSession>,
+        force: bool,
+    ) {
+        if session.status.lock().map(|status| status.as_str() != "TRANSFERRING").unwrap_or(true) {
+            return;
+        }
+        let now = Instant::now();
+        let sent = session.sent_bytes.load(Ordering::Acquire);
+        let mut last_at = match session.last_published_at.lock() {
+            Ok(value) => value,
+            Err(_) => return,
+        };
+        let last_bytes = session.last_published_bytes.load(Ordering::Acquire);
+        if !force && sent.saturating_sub(last_bytes) < 1024 * 1024
+            && now.duration_since(*last_at) < Duration::from_millis(250) {
+            return;
+        }
+        session.last_published_bytes.store(sent, Ordering::Release);
+        *last_at = now;
+        drop(last_at);
+        service.publish("uploadTransferProgress", &self.upload_snapshot(
+            session, &format!("Transferring {} to {}.", session.file_name, session.peer_name),
+        ));
+    }
+
+    fn publish_upload_status(
+        &self,
+        service: &PeerServiceInner,
+        session: &Arc<UploadTransferSession>,
+        status: &str,
+        detail: &str,
+    ) {
+        let Ok(mut current) = session.status.lock() else { return; };
+        if matches!(current.as_str(), "COMPLETED" | "FAILED" | "CANCELLED" | "PAUSED" | "INTERRUPTED") {
+            return;
+        }
+        *current = status.to_owned();
+        drop(current);
+        service.publish("uploadTransferStatusChanged", &self.upload_snapshot(session, detail));
+    }
+
+    fn apply_remote_transfer_status(
+        &self,
+        service: &PeerServiceInner,
+        payload: &Value,
+    ) {
+        let Some(transfer_id) = payload.get("transferId").and_then(Value::as_str)
+            .and_then(|value| Uuid::parse_str(value).ok()) else { return; };
+        let Some(file_name) = payload.get("fileName").and_then(Value::as_str) else { return; };
+        let Some(status) = payload.get("status").and_then(Value::as_str) else { return; };
+        if !matches!(status, "COMPLETED" | "FAILED" | "CANCELLED" | "PAUSED") { return; }
+        let detail = payload.get("detail").and_then(Value::as_str)
+            .unwrap_or("The receiving peer reported a transfer status.");
+        let session = self.upload_transfers.try_lock().ok()
+            .and_then(|sessions| sessions.get(&transfer_id).cloned());
+        if let Some(session) = session {
+            if session.file_name == file_name {
+                self.publish_upload_status(service, &session, status, detail);
+            }
+        }
+    }
+
+    fn upload_snapshot(&self, session: &UploadTransferSession, detail: &str) -> Value {
+        let status = session.status.lock().map(|value| value.clone()).unwrap_or_else(|_| "FAILED".to_owned());
+        json!({
+            "transferId": session.transfer_id.to_string(),
+            "peerId": session.peer_id.to_string(),
+            "peerName": session.peer_name,
+            "peerHost": session.peer_host,
+            "fileName": session.file_name,
+            "sentBytes": session.sent_bytes.load(Ordering::Acquire),
+            "totalBytes": session.total_bytes,
+            "status": status,
+            "detail": detail,
+            "startedAt": session.started_at,
+            "updatedAt": super::service::now_rfc3339(),
+        })
+    }
+
+    fn interrupt_uploads(&self, service: &PeerServiceInner) {
+        let sessions = self.upload_transfers.try_lock().ok()
+            .map(|sessions| sessions.values().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        for session in sessions {
+            self.publish_upload_status(
+                service, &session, "INTERRUPTED",
+                &format!("Connection to {} ({}) was interrupted.", session.peer_name, session.peer_host),
+            );
         }
     }
 
