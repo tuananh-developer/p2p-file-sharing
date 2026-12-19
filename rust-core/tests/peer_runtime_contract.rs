@@ -387,6 +387,12 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
     assert_eq!(fs::read(pause_directory.join("large (1).bin")).unwrap(), large_payload);
     assert_eq!(fs::read(pause_directory.join("large.bin")).unwrap(), b"created while transfer was paused");
 
+    assert!(pause_manager.close().await.expect("close pauses and drains active work"));
+    let closed_error = pause_manager
+        .download(first.peer_id(), "large.bin", &pause_directory)
+        .expect_err("a closed transfer manager must reject new downloads");
+    assert_eq!(closed_error.code(), "PEER_NOT_RUNNING");
+
     let search = second
         .search_files(Some("REPORT"), None)
         .await
