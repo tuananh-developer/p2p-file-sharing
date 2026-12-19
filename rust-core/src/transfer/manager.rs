@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::model::{DownloadAccepted, ResumableDownloadSnapshot, TransferSnapshot, TransferStatus};
 
-use super::{ResumeManifestStore, TransferError, TransferService};
+use super::{DEFAULT_CHUNK_BYTES, ResumeManifestStore, TransferError, TransferService};
 
 const MAX_TASKS: usize = 64;
 const EVENT_BUFFER: usize = 256;
@@ -548,6 +548,9 @@ fn progress_callback(
                     TransferStatus::Transferring
                 };
                 task.snapshot.total_bytes = total_bytes as i64;
+                task.snapshot.total_chunks = if total_bytes == 0 { 0 } else {
+                    ((total_bytes + DEFAULT_CHUNK_BYTES as u64 - 1) / DEFAULT_CHUNK_BYTES as u64) as i64
+                };
                 task.snapshot.completed_chunks = task.snapshot.completed_chunks.saturating_add(completed_chunks as i64);
                 task.snapshot.detail = "Receiving verified file ranges.".to_owned();
                 let percent = if total_bytes == 0 { 100.0 } else { (task.snapshot.received_bytes as f64 * 100.0 / total_bytes as f64).min(100.0) };
