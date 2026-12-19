@@ -301,6 +301,43 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
     assert_eq!(fs::read(resume_directory.join("large-resume.bin")).unwrap(), b"created while download was paused");
     assert!(!resume_manifest_path.exists());
 
+    // Cancel at the last completed range, immediately before finalization.
+    // The verified partial must remain resumable instead of being published.
+    let cancel_directory = temp.child("cancel-before-finalize");
+    fs::create_dir(&cancel_directory).unwrap();
+    let cancel_task_id = Uuid::new_v4();
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let progress_cancel = cancel_tx.clone();
+    let cancel_progress: Arc<dyn Fn(u64, u64, u64) + Send + Sync> = Arc::new(move |received, total, _| {
+        if received >= total {
+            let _ = progress_cancel.send(true);
+        }
+    });
+    let cancelled_result = transfer
+        .download_from_peers_with_task_id_and_cancel(
+            cancel_task_id,
+            &[first.peer_id()],
+            "large.bin",
+            &cancel_directory,
+            cancel_progress,
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+            cancel_rx,
+        )
+        .await;
+    assert_eq!(cancelled_result.unwrap_err().code(), "TRANSFER_CANCELLED");
+    let cancel_part = cancel_directory.join("large.bin.part");
+    let cancel_manifest = ResumeManifestStore::manifest_path(&cancel_part);
+    let saved = ResumeManifestStore::load_and_verify(&cancel_manifest).unwrap();
+    assert_eq!(saved.completed_bytes(), large_payload.len() as u64);
+    assert!(!cancel_directory.join("large.bin").exists());
+    let completed_after_cancel = transfer
+        .resume_download(&[first.peer_id()], &cancel_manifest)
+        .await
+        .expect("resume verified ranges after cancellation at finalization boundary");
+    assert_eq!(fs::read(&completed_after_cancel.target_path).unwrap(), large_payload);
+    assert!(!cancel_manifest.exists());
+
     // The task manager must cooperatively stop range workers and remove
     // partial state when the user cancels a queued download.
     let managed_directory = temp.child("managed-cancel");
