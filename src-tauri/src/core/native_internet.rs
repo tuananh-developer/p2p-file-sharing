@@ -10,14 +10,14 @@ use tokio::sync::{Mutex, broadcast, mpsc};
 use webrtc::{
     data_channel::{DataChannel, DataChannelEvent},
     peer_connection::{
-        PeerConnection, RTCIceCandidateInit, RTCIceServer, RTCIceTransportPolicy,
+        PeerConnection, RTCIceCandidateInit, RTCIceServer,
         RTCPeerConnectionState, RTCSessionDescription,
     },
 };
 
 use crate::core::{
     signaling::{self, InternetInvite, SignalingClient, SignalMessage},
-    webrtc_transport::{self, PeerConnectionEvents},
+    webrtc_transport,
 };
 
 const DEFAULT_STUN: &str = "stun:stun.l.google.com:19302";
