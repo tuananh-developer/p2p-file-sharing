@@ -208,3 +208,53 @@ test("Tauri bridge commands are implemented and registered by the Rust runtime",
   assert.deepEqual(missingImplementation, [], "every bridge invocation must have a #[tauri::command] Rust implementation");
   assert.equal(bridgeCommands.size, 36, "update the parity audit when the public bridge contract changes");
 });
+
+
+test("resuming a discovered download reuses its remembered destination directory", async (t) => {
+  const calls = [];
+  let dialogOpenCount = 0;
+  globalThis.window = {
+    __TAURI__: {
+      core: {
+        invoke: async (command, args) => {
+          calls.push({ command, args });
+          if (command === "transfer_list_resumable") {
+            return [{
+              taskId: "resume-task",
+              fileName: "archive.zip",
+              targetFileName: "archive.zip",
+              totalBytes: 100,
+              receivedBytes: 50,
+              totalChunks: 2,
+              completedChunks: 1,
+              destinationDir: "/tmp/remembered-downloads",
+            }];
+          }
+          if (command === "transfer_resume") {
+            return { taskId: "resume-task", targetFileName: "archive.zip", status: "QUEUED" };
+          }
+          return undefined;
+        },
+      },
+      dialog: {
+        open: async () => { dialogOpenCount += 1; return "/tmp/unexpected"; },
+        save: async () => null,
+      },
+      event: { listen: async () => () => {} },
+    },
+  };
+  t.after(() => { delete globalThis.window; });
+
+  const api = createTauriBridge();
+  const resumable = await api.transfer.listResumable(false);
+  assert.equal(resumable[0].destinationDir, "/tmp/remembered-downloads");
+
+  await api.transfer.resume("resume-task", ["peer-a"]);
+  const resumeCall = calls.find((call) => call.command === "transfer_resume");
+  assert.deepEqual(resumeCall.args, {
+    taskId: "resume-task",
+    peerIds: ["peer-a"],
+    directory: "/tmp/remembered-downloads",
+  });
+  assert.equal(dialogOpenCount, 0);
+});
