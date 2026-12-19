@@ -858,18 +858,20 @@ function App() {
     void runAction("backend-restart", async () => {
       const status = await window.p2p.backend.restart();
       setBackend(status);
+      const backendLabel = status.runtime === "TAURI_IN_PROCESS" ? "Native Rust Core" : "Java backend";
       if (status.status !== "READY") {
-        throw new Error(status.error ?? "Java backend did not become ready.");
+        throw new Error(status.error ?? backendLabel + " did not become ready.");
       }
       await refreshAll();
-      setNotice({ kind: "success", message: "Java backend is ready." });
+      setNotice({ kind: "success", message: backendLabel + " is ready." });
     });
   };
 
   const createInternetSession = (): InternetPeerSession => {
     if (!peer?.peerId) {
+      const backendLabel = backend.runtime === "TAURI_IN_PROCESS" ? "Rust Core" : "Java backend";
       throw new Error(
-        "The local peer identity is not available. Check that the Java backend is ready.",
+        "The local peer identity is not available. Check that the " + backendLabel + " is ready.",
       );
     }
     if (internetSession.current) {
@@ -2944,7 +2946,7 @@ function App() {
                     onClick={handleRestartBackend}
                     disabled={!!busy["backend-restart"]}
                   >
-                    Restart backend
+                    {backend.runtime === "TAURI_IN_PROCESS" ? "Retry Rust Core" : "Restart backend"}
                   </button>
                 )}
               </section>
@@ -2953,7 +2955,7 @@ function App() {
           <footer className="workspace-footer">
             <span>Mesh · Files move directly between your devices</span>
             <span>
-              Java 27 <i /> TCP/TLS <i /> WebRTC
+              {backend.runtime === "TAURI_IN_PROCESS" ? "Rust Core" : "Java 27"} <i /> TCP/TLS <i /> WebRTC
             </span>
           </footer>
         </main>
