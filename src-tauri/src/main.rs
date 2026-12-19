@@ -181,6 +181,11 @@ async fn peer_start(state: State<'_, AppState>, bind_address: Option<String>, po
 
 #[tauri::command]
 async fn peer_stop(state: State<'_, AppState>) -> Result<PeerSnapshot, String> {
+    let paused = state.transfers.pause_all_and_await(Duration::from_secs(5)).await
+        .map_err(|error| error.to_string())?;
+    if !paused {
+        return Err("Active transfers did not pause before peer shutdown.".to_owned());
+    }
     state.peer.stop_peer().await.map_err(|error| error.to_string())
 }
 
@@ -386,6 +391,18 @@ fn main() {
             upload_transfer_list,
             upload_transfer_cancel
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building Tauri application")
+        .run(|app_handle, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    let transfers = state.transfers.clone();
+                    let peer = state.peer.clone();
+                    tauri::async_runtime::block_on(async move {
+                        let _ = transfers.shutdown(Duration::from_secs(5)).await;
+                        let _ = peer.stop_peer().await;
+                    });
+                }
+            }
+        });
 }
