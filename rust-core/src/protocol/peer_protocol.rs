@@ -226,14 +226,13 @@ impl PeerProtocol {
     }
 
     pub fn parse_handshake_accepted(frame: &Value) -> Result<HandshakeInfo, ProtocolError> {
-        if text(frame, "type").as_deref() != Ok(HANDSHAKE_ACCEPTED) {
+        let frame_type = text(frame, "type")?;
+        if frame_type != HANDSHAKE_ACCEPTED {
             let reason = frame
                 .get("reason")
                 .and_then(json_as_text)
                 .unwrap_or_else(|| "unspecified".to_owned());
-            let message = if frame.get("type").and_then(Value::as_str)
-                == Some(HANDSHAKE_REJECTED)
-            {
+            let message = if frame_type == HANDSHAKE_REJECTED {
                 format!("Remote peer rejected the handshake: {reason}")
             } else {
                 "Remote peer returned an unexpected handshake response.".to_owned()
