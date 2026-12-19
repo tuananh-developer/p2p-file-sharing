@@ -55,19 +55,23 @@ impl DestinationReservation {
         }
         let directory = fs::canonicalize(directory)
             .map_err(|error| io_error("Could not resolve the destination directory.", error))?;
-        let target_path = directory.join(target_file_name);
         let part_path = directory.join(format!("{target_file_name}.part"));
-        let reservation_path = directory.join(format!(".{target_file_name}.reserve"));
-
-        let reservation_file = OpenOptions::new().write(true).create_new(true).open(&reservation_path)
-            .map_err(|error| {
-                if error.kind() == io::ErrorKind::AlreadyExists {
-                    TransferError::new("DESTINATION_CONFLICT", "The destination is already reserved by another transfer.")
-                } else {
-                    io_error("Could not reserve the destination filename.", error)
-                }
-            })?;
-        drop(reservation_file);
+        let (target_path, reservation_path) = if resume {
+            reserve_resume_target(&directory, target_file_name)?
+        } else {
+            let target = directory.join(target_file_name);
+            let reservation = directory.join(format!(".{target_file_name}.reserve"));
+            let reservation_file = OpenOptions::new().write(true).create_new(true).open(&reservation)
+                .map_err(|error| {
+                    if error.kind() == io::ErrorKind::AlreadyExists {
+                        TransferError::new("DESTINATION_CONFLICT", "The destination is already reserved by another transfer.")
+                    } else {
+                        io_error("Could not reserve the destination filename.", error)
+                    }
+                })?;
+            drop(reservation_file);
+            (target, reservation)
+        };
 
         let result = (|| {
             match fs::symlink_metadata(&target_path) {
@@ -239,6 +243,47 @@ impl Drop for DestinationReservation {
             }
         }
     }
+}
+
+fn reserve_resume_target(directory: &Path, original_name: &str) -> Result<(PathBuf, PathBuf), TransferError> {
+    for suffix in 0..10_000 {
+        let candidate = if suffix == 0 {
+            original_name.to_owned()
+        } else {
+            candidate_name(original_name, suffix)
+        };
+        let target = directory.join(&candidate);
+        let part = directory.join(format!("{candidate}.part"));
+        let manifest = directory.join(format!("{candidate}.part.resume"));
+        let reservation = directory.join(format!(".{candidate}.reserve"));
+
+        let occupied = if suffix == 0 {
+            path_exists(&target)? || path_exists(&reservation)?
+        } else {
+            path_exists(&target)? || path_exists(&part)? || path_exists(&manifest)? || path_exists(&reservation)?
+        };
+        if occupied {
+            continue;
+        }
+
+        match OpenOptions::new().write(true).create_new(true).open(&reservation) {
+            Ok(file) => drop(file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(io_error("Could not reserve the resume destination filename.", error)),
+        }
+
+        let appeared = if suffix == 0 {
+            path_exists(&target)?
+        } else {
+            path_exists(&target)? || path_exists(&part)? || path_exists(&manifest)?
+        };
+        if appeared {
+            let _ = fs::remove_file(&reservation);
+            continue;
+        }
+        return Ok((target, reservation));
+    }
+    Err(TransferError::new("DESTINATION_NAME_EXHAUSTED", "Could not reserve a unique destination for the resumed download."))
 }
 
 fn path_exists(path: &Path) -> Result<bool, TransferError> {
