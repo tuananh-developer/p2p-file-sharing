@@ -19,6 +19,11 @@ base64 = "0.22"
 dirs = "6"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "zeroize"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+async-trait = "0.1.89"
+bytes = "1.12.0"
+futures = "0.3.32"
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls"] }
+webrtc = "0.21.4"
 sha2 = "0.10"
 tempfile = "3"
 time = "0.3"

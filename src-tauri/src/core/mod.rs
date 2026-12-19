@@ -7,3 +7,4 @@ pub mod peer;
 pub mod preferences;
 
 pub mod resume;
+pub mod webrtc_transport;
