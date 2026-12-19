@@ -888,3 +888,66 @@ impl PeerConnection {
         let _ = self.writer.write_json(&response).await;
     }
 }
+
+#[cfg(test)]
+mod transfer_disconnect_tests {
+    use super::*;
+    use crate::model::ConnectionStatus;
+    use tokio::io::BufReader;
+
+    #[tokio::test]
+    async fn remote_disconnect_drains_pending_file_metadata_request() {
+        let (local_stream, remote_stream) = tokio::io::duplex(16 * 1024);
+        let (reader, writer) = framed_channel(local_stream).into_split();
+        let (remote_read, remote_write) = tokio::io::split(remote_stream);
+        let mut remote_reader = FramedJsonReader::new(BufReader::new(remote_read));
+
+        let remote = RemotePeerSnapshot::with_default_device_name(
+            Uuid::new_v4(),
+            "127.0.0.1",
+            37_611,
+            ConnectionDirection::Outgoing,
+            ConnectionStatus::Connected,
+            "2026-12-19T00:00:00Z",
+        );
+        let (events, _) = broadcast::channel(16);
+        let connection = Arc::new(PeerConnection::new(remote, ConnectionDirection::Outgoing, writer, events));
+
+        let run_connection = Arc::clone(&connection);
+        let run = tokio::spawn(async move {
+            run_connection.run(reader, std::sync::Weak::new()).await;
+        });
+
+        let request_connection = Arc::clone(&connection);
+        let request = tokio::spawn(async move {
+            request_connection.send_request(
+                REQUEST_FILE_INFO,
+                Some(json!({ "fileName": "source.bin", "transferId": Uuid::new_v4().to_string() })),
+                Duration::from_secs(5),
+            ).await
+        });
+
+        let frame = timeout(Duration::from_secs(2), remote_reader.read_json())
+            .await
+            .expect("metadata request is written to the transport")
+            .expect("request frame is valid")
+            .expect("request frame is present");
+        assert_eq!(frame.get("operation").and_then(Value::as_str), Some(REQUEST_FILE_INFO));
+
+        // Simulate the remote peer disappearing without sending a response.
+        // The read loop must drain its pending oneshot instead of waiting for
+        // the metadata request timeout.
+        drop(remote_write);
+        let error = timeout(Duration::from_secs(2), request)
+            .await
+            .expect("pending metadata request is released on disconnect")
+            .expect("request task does not panic")
+            .expect_err("metadata lookup must fail when the peer disconnects");
+        assert_eq!(error.code(), "CONNECTION_CLOSED");
+
+        timeout(Duration::from_secs(2), run)
+            .await
+            .expect("connection reader exits after the remote disconnect")
+            .expect("connection reader does not panic");
+    }
+}
