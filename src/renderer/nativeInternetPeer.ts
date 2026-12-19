@@ -29,6 +29,7 @@ export class NativeInternetPeerSession implements InternetPeerSessionController 
   private snapshotValue: InternetSessionSnapshot = initialSnapshot();
   private incomingOffer: InternetIncomingFileOffer | null = null;
   private closed = false;
+  private terminal = false;
 
   constructor(
     private readonly bridge: NativeSessionApi,
@@ -40,6 +41,15 @@ export class NativeInternetPeerSession implements InternetPeerSessionController 
         case "internetStateChanged":
           this.snapshotValue = data as unknown as InternetSessionSnapshot;
           this.callbacks.onState(this.snapshotValue);
+          if (
+            this.snapshotValue.status === "CLOSED" ||
+            this.snapshotValue.status === "FAILED"
+          ) {
+            this.terminal = true;
+            this.incomingOffer = null;
+            this.callbacks.onIncomingFile(null);
+            this.unsubscribe();
+          }
           break;
         case "internetIncomingFileOffer":
           this.incomingOffer =
@@ -120,21 +130,31 @@ export class NativeInternetPeerSession implements InternetPeerSessionController 
 
   async close(): Promise<void> {
     if (this.closed) return;
-    await this.bridge.close();
-    this.closed = true;
-    this.unsubscribe();
-    this.incomingOffer = null;
-    this.callbacks.onIncomingFile(null);
-    this.snapshotValue = {
-      ...this.snapshotValue,
-      status: "CLOSED",
-      invite: null,
-      secure: false,
-      localConfirmed: false,
-      remoteConfirmed: false,
-      detail: "Internet peer session closed.",
-    };
-    this.callbacks.onState(this.snapshotValue);
+    let closeError: unknown;
+    try {
+      // Even after a remote FAILED/CLOSED event the native AppState slot still
+      // needs to be released by the explicit close command.
+      await this.bridge.close();
+    } catch (error) {
+      closeError = error;
+    } finally {
+      this.closed = true;
+      this.terminal = true;
+      this.unsubscribe();
+      this.incomingOffer = null;
+      this.callbacks.onIncomingFile(null);
+      this.snapshotValue = {
+        ...this.snapshotValue,
+        status: "CLOSED",
+        invite: null,
+        secure: false,
+        localConfirmed: false,
+        remoteConfirmed: false,
+        detail: "Internet peer session closed.",
+      };
+      this.callbacks.onState(this.snapshotValue);
+    }
+    if (closeError !== undefined) throw closeError;
   }
 
   snapshot(): InternetSessionSnapshot {
@@ -153,6 +173,8 @@ export class NativeInternetPeerSession implements InternetPeerSessionController 
   }
 
   private assertOpen(): void {
-    if (this.closed) throw new Error("This Internet peer session has already been closed.");
+    if (this.closed || this.terminal) {
+      throw new Error("This Internet peer session has already been closed or has failed.");
+    }
   }
 }
