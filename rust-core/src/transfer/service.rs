@@ -385,15 +385,24 @@ impl TransferService {
         on_target_selected(target_file_name.clone());
         let part_path = destination.part_path().to_path_buf();
         let manifest_path = ResumeManifestStore::manifest_path(&part_path);
-        let manifest = ResumeManifestStore::create(
+        let manifest = match ResumeManifestStore::create(
             task_id,
             file_name,
             target_file_name.clone(),
             total_bytes,
             &sha256,
             DEFAULT_CHUNK_BYTES as u32,
-        )?;
-        ResumeManifestStore::save(&manifest_path, &manifest)?;
+        ) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                let _ = destination.discard();
+                return Err(error);
+            }
+        };
+        if let Err(error) = ResumeManifestStore::save(&manifest_path, &manifest) {
+            let _ = destination.discard();
+            return Err(error);
+        }
 
         let mut scheduler = RangeScheduler::new(
             total_bytes,
