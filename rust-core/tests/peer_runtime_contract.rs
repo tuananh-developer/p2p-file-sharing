@@ -249,6 +249,24 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
     let resumable = pause_manager.list_resumable_downloads(&pause_directory).unwrap();
     assert_eq!(resumable.len(), 1);
     assert_eq!(resumable[0].task_id, queued.task_id);
+    let paused_manifest = ResumeManifestStore::manifest_path(&pause_directory.join("large.bin.part"));
+    let resumed_task = pause_manager
+        .start_resume(&[first.peer_id()], &paused_manifest)
+        .expect("resume paused managed task");
+    assert_eq!(resumed_task.task_id, queued.task_id);
+    let completed = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let snapshot = pause_manager.list_transfers().unwrap().into_iter()
+                .find(|task| task.task_id == queued.task_id).unwrap();
+            if snapshot.status == p2p_core::model::TransferStatus::Completed
+                || snapshot.status == p2p_core::model::TransferStatus::Failed {
+                break snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.expect("resumed transfer finishes");
+    assert_eq!(completed.status, p2p_core::model::TransferStatus::Completed);
+    assert_eq!(fs::read(pause_directory.join("large.bin")).unwrap(), large_payload);
 
     let search = second
         .search_files(Some("REPORT"), None)
