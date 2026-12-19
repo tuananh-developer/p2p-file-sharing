@@ -187,17 +187,17 @@ test("Tauri bridge commands are implemented and registered by the Rust runtime",
   ]);
 
   const bridgeCommands = new Set(
-    [...bridgeSource.matchAll(/\\binvoke(?:<[^>]+>)?\\(\\s*"([a-z][a-z0-9_]*)"/g)]
+    [...bridgeSource.matchAll(/\binvoke(?:<[^>]+>)?\(\s*"([a-z][a-z0-9_]*)"/g)]
       .map((match) => match[1]),
   );
-  const handler = rustSource.match(/tauri::generate_handler!\\s*\\[([\\s\\S]*?)\\]/);
+  const handler = rustSource.match(/tauri::generate_handler!\s*\[([\s\S]*?)\]/);
   assert.ok(handler, "Rust runtime must register its Tauri command handler");
 
   const registeredCommands = new Set(
-    [...handler[1].matchAll(/\\b([a-z][a-z0-9_]*)\\b/g)].map((match) => match[1]),
+    [...handler[1].matchAll(/\b([a-z][a-z0-9_]*)\b/g)].map((match) => match[1]),
   );
   const commandImplementations = new Set(
-    [...rustSource.matchAll(/#\\[tauri::command(?:\\([^\\]]*\\))?\\]\\s*(?:async\\s+)?fn\\s+([a-z][a-z0-9_]*)/g)]
+    [...rustSource.matchAll(/#\[tauri::command(?:\([^\]]*\))?\]\s*(?:async\s+)?fn\s+([a-z][a-z0-9_]*)/g)]
       .map((match) => match[1]),
   );
 
