@@ -12,6 +12,7 @@ declare global {
       };
       dialog: {
         open(options: { title?: string; directory?: boolean; multiple?: boolean }): Promise<string | string[] | null>;
+        save(options: { title?: string; defaultPath?: string; buttonLabel?: string }): Promise<string | null>;
       };
     };
   }
