@@ -36,7 +36,7 @@ struct BackendStatusSnapshot {
     status: &'static str,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BackendEvent {
     event: String,
