@@ -353,22 +353,26 @@ async fn upload_transfer_list(state: State<'_, AppState>) -> Result<Vec<Value>, 
 }
 
 #[tauri::command(rename_all = "camelCase")]
-fn internet_open_shared_file(
+async fn internet_open_shared_file(
     state: State<'_, AppState>,
     file_name: String,
 ) -> Result<InternetSharedFileHandle, String> {
     let shared = state.peer.get_shared_directory();
-    state.internet.open_shared_file(shared.path, &file_name)
+    let store = Arc::clone(&state.internet);
+    tauri::async_runtime::spawn_blocking(move || store.open_shared_file(shared.path, &file_name))
+        .await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command(rename_all = "camelCase")]
-fn internet_read_shared_file_chunk(
+async fn internet_read_shared_file_chunk(
     state: State<'_, AppState>,
     handle_id: String,
     offset: u64,
     length: usize,
 ) -> Result<Vec<u8>, String> {
-    state.internet.read_shared_file_chunk(&handle_id, offset, length)
+    let store = Arc::clone(&state.internet);
+    tauri::async_runtime::spawn_blocking(move || store.read_shared_file_chunk(&handle_id, offset, length))
+        .await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -377,18 +381,20 @@ fn internet_close_shared_file(state: State<'_, AppState>, handle_id: String) {
 }
 
 #[tauri::command(rename_all = "camelCase")]
-fn internet_get_resume_offset(
+async fn internet_get_resume_offset(
     state: State<'_, AppState>,
     transfer_id: String,
     file_name: String,
     size: u64,
     sha256: String,
 ) -> Result<u64, String> {
-    state.internet.get_resume_offset(&transfer_id, &file_name, size, &sha256)
+    let store = Arc::clone(&state.internet);
+    tauri::async_runtime::spawn_blocking(move || store.get_resume_offset(&transfer_id, &file_name, size, &sha256))
+        .await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command(rename_all = "camelCase")]
-fn internet_begin_receive(
+async fn internet_begin_receive(
     state: State<'_, AppState>,
     transfer_id: String,
     file_name: String,
@@ -396,36 +402,46 @@ fn internet_begin_receive(
     sha256: String,
     target_path: String,
 ) -> Result<InternetReceiveHandle, String> {
-    state.internet.begin_receive(&transfer_id, &file_name, size, &sha256, &target_path)
+    let store = Arc::clone(&state.internet);
+    tauri::async_runtime::spawn_blocking(move || store.begin_receive(&transfer_id, &file_name, size, &sha256, &target_path))
+        .await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command(rename_all = "camelCase")]
-fn internet_write_received_chunk(
+async fn internet_write_received_chunk(
     state: State<'_, AppState>,
     handle_id: String,
     offset: u64,
     chunk: Vec<u8>,
 ) -> Result<InternetReceiveWriteResult, String> {
-    state.internet.write_received_chunk(&handle_id, offset, &chunk)
+    let store = Arc::clone(&state.internet);
+    tauri::async_runtime::spawn_blocking(move || store.write_received_chunk(&handle_id, offset, &chunk))
+        .await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command(rename_all = "camelCase")]
-fn internet_complete_receive(
+async fn internet_complete_receive(
     state: State<'_, AppState>,
     handle_id: String,
     sha256: String,
 ) -> Result<InternetReceiveCompleteResult, String> {
-    state.internet.complete_receive(&handle_id, &sha256)
+    let store = Arc::clone(&state.internet);
+    tauri::async_runtime::spawn_blocking(move || store.complete_receive(&handle_id, &sha256))
+        .await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command(rename_all = "camelCase")]
-fn internet_abort_receive(state: State<'_, AppState>, handle_id: String) -> Result<(), String> {
-    state.internet.abort_receive(&handle_id)
+async fn internet_abort_receive(state: State<'_, AppState>, handle_id: String) -> Result<(), String> {
+    let store = Arc::clone(&state.internet);
+    tauri::async_runtime::spawn_blocking(move || store.abort_receive(&handle_id))
+        .await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command(rename_all = "camelCase")]
-fn internet_suspend_receive(state: State<'_, AppState>, handle_id: String) -> Result<(), String> {
-    state.internet.suspend_receive(&handle_id)
+async fn internet_suspend_receive(state: State<'_, AppState>, handle_id: String) -> Result<(), String> {
+    let store = Arc::clone(&state.internet);
+    tauri::async_runtime::spawn_blocking(move || store.suspend_receive(&handle_id))
+        .await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command(rename_all = "camelCase")]
