@@ -195,8 +195,8 @@ fn peer_get_status(state: State<'_, AppState>) -> PeerSnapshot {
 }
 
 #[tauri::command]
-async fn peer_list(state: State<'_, AppState>) -> Vec<RemotePeerSnapshot> {
-    state.peer.list_peers().await
+async fn peer_list(state: State<'_, AppState>) -> Result<Vec<RemotePeerSnapshot>, String> {
+    Ok(state.peer.list_peers().await)
 }
 
 #[tauri::command]
@@ -336,8 +336,8 @@ async fn transfer_resume(
 }
 
 #[tauri::command]
-async fn upload_transfer_list(state: State<'_, AppState>) -> Vec<Value> {
-    state.peer.list_upload_transfers().await
+async fn upload_transfer_list(state: State<'_, AppState>) -> Result<Vec<Value>, String> {
+    Ok(state.peer.list_upload_transfers().await)
 }
 
 #[tauri::command(rename_all = "camelCase")]
