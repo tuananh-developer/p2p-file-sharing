@@ -8,3 +8,4 @@ pub mod model;
 pub mod peer;
 pub mod protocol;
 pub mod sharing;
+pub mod transfer;
