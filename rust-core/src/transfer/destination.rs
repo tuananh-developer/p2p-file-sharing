@@ -197,7 +197,18 @@ impl DestinationReservation {
     }
 
     /// Verify complete size and SHA-256, then publish atomically without replacement.
-    pub fn finalize(mut self) -> Result<PathBuf, TransferError> {
+    pub fn finalize(self) -> Result<PathBuf, TransferError> {
+        self.finalize_with_cancel_check(|| false)
+    }
+
+    /// Finalizes a verified partial file while checking cancellation immediately
+    /// before the atomic no-overwrite publication point. Once the hard link is
+    /// created, publication wins and the caller must report the transfer as
+    /// completed rather than attempting to roll back a visible target.
+    pub(super) fn finalize_with_cancel_check<F>(mut self, mut is_cancelled: F) -> Result<PathBuf, TransferError>
+    where
+        F: FnMut() -> bool,
+    {
         self.sync()?;
         let file = self.file.as_mut()
             .ok_or_else(|| TransferError::new("TRANSFER_INTERNAL", "The destination file is already closed."))?;
@@ -228,6 +239,12 @@ impl DestinationReservation {
             .to_owned();
         let mut suffix = 1;
         loop {
+            if is_cancelled() {
+                return Err(TransferError::new(
+                    "TRANSFER_CANCELLED",
+                    "The transfer was cancelled before the verified file could be published.",
+                ));
+            }
             match fs::hard_link(&self.part_path, &self.target_path) {
                 Ok(()) => break,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -432,6 +449,30 @@ mod tests {
         assert_eq!(published.file_name().unwrap(), "result (1).bin");
         assert_eq!(fs::read(&published).unwrap(), bytes);
         assert_eq!(fs::read(directory.join("result.bin")).unwrap(), b"new external file");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn cancellation_during_finalization_keeps_verified_partial_unpublished() {
+        let directory = temp_dir();
+        let bytes = b"verified but cancelled before publication";
+        let hash = hex::encode(Sha256::digest(bytes));
+        let mut target = DestinationReservation::create(
+            &directory,
+            "cancelled.bin",
+            bytes.len() as u64,
+            &hash,
+        ).unwrap();
+        target.write_range(0, bytes).unwrap();
+
+        // This callback runs after the full-file size/hash verification and
+        // immediately before the atomic publication operation.
+        let error = target.finalize_with_cancel_check(|| true).unwrap_err();
+
+        assert_eq!(error.code(), "TRANSFER_CANCELLED");
+        assert!(!directory.join("cancelled.bin").exists());
+        assert!(directory.join("cancelled.bin.part").exists());
+        assert!(!directory.join(".cancelled.bin.reserve").exists());
         fs::remove_dir_all(directory).unwrap();
     }
 
