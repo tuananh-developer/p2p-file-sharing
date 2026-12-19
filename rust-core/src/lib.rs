@@ -10,4 +10,4 @@ pub mod protocol;
 pub mod sharing;
 pub mod transfer;
 
-pub use transfer::{ResumeManifest, ResumeManifestStore, TransferError};
+pub use transfer::{RangeScheduler, ResumeManifest, ResumeManifestStore, TransferError, TransferRange};
