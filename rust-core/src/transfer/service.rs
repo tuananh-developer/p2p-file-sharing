@@ -49,6 +49,19 @@ impl TransferService {
         Self { peer }
     }
 
+    pub async fn notify_remote_transfer_status(
+        &self,
+        peer_id: Uuid,
+        task_id: Uuid,
+        file_name: &str,
+        status: &str,
+        detail: &str,
+    ) -> Result<(), TransferError> {
+        self.peer.notify_transfer_status(peer_id, task_id, file_name, status, detail)
+            .await
+            .map_err(peer_error)
+    }
+
     /// Returns only crash-recoverable manifests whose partial files and saved
     /// range hashes still validate. Invalid/stale entries are ignored.
     pub fn list_resumable_downloads(directory: &Path) -> Result<Vec<ResumeManifest>, TransferError> {
