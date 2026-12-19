@@ -386,7 +386,7 @@ impl TransferManager {
                     task.snapshot.detail = "Cancellation requested because the local peer is stopping.".to_owned();
                     let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
                 }
-                pending.push((*id, task.handle.take(), task.cancellation.clone()));
+                pending.push((*id, task.handle.take(), task.cancellation.clone(), Arc::clone(&task.worker_running)));
             }
             (ids, pending)
         };
@@ -429,7 +429,7 @@ impl TransferManager {
                     task.snapshot.detail = "Paused; verified ranges are available to resume.".to_owned();
                     let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
                 }
-                Some((task.cancellation.clone(), task.handle.take()))
+                Some((task.cancellation.clone(), task.handle.take(), Arc::clone(&task.worker_running)))
             }).collect::<Vec<_>>();
             (handles, ids)
         };
@@ -786,6 +786,16 @@ fn update_finished(
             let _ = task.events.send(activity_event(message, level));
         }
     }
+}
+
+async fn wait_for_worker(worker_running: Arc<AtomicBool>, deadline: Instant) -> bool {
+    while worker_running.load(Ordering::Acquire) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    true
 }
 
 fn task_is_running(task: &ManagedTask) -> bool {
