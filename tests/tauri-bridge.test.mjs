@@ -259,3 +259,36 @@ test("resuming a discovered download reuses its remembered destination directory
   });
   assert.equal(dialogOpenCount, 0);
 });
+
+
+test("resumable scan prompts by default only when no saved destination exists", async (t) => {
+  let dialogOpenCount = 0;
+  const calls = [];
+  globalThis.window = {
+    __TAURI__: {
+      core: {
+        invoke: async (command, args) => {
+          calls.push({ command, args });
+          if (command === "download_directories_list") return [];
+          if (command === "transfer_list_resumable") return [];
+          return undefined;
+        },
+      },
+      dialog: {
+        open: async () => { dialogOpenCount += 1; return "/tmp/new-downloads"; },
+        save: async () => null,
+      },
+      event: { listen: async () => () => {} },
+    },
+  };
+  t.after(() => { delete globalThis.window; });
+
+  const api = createTauriBridge();
+  assert.deepEqual(await api.transfer.listResumable(), []);
+  assert.equal(dialogOpenCount, 1);
+  assert.deepEqual(calls.map((call) => call.command), [
+    "download_directories_list",
+    "transfer_list_resumable",
+  ]);
+  assert.deepEqual(calls[1].args, { directory: "/tmp/new-downloads" });
+});
