@@ -750,29 +750,36 @@ impl PeerService {
         Ok(snapshot)
     }
 
-    pub async fn stop(&mut self) -> Result<PeerSnapshot, String> {
-        {
-            let active = self.active_downloads.lock().await;
-            for cancellation in active.values() {
-                let _ = cancellation.send(true);
-            }
+    pub async fn cancel_active_downloads(&self) {
+        let active = self.active_downloads.lock().await;
+        for cancellation in active.values() {
+            let _ = cancellation.send(true);
         }
+    }
+
+    pub async fn stop(&mut self) -> Result<PeerSnapshot, String> {
+        self.cancel_active_downloads().await;
+
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(true);
         }
-        if let Some(task) = self.accept_task.take() {
-            timeout(Duration::from_secs(5), task)
-                .await
-                .map_err(|_| "Peer listener did not stop within five seconds.".to_owned())?
-                .map_err(|error| format!("Peer listener task failed: {error}"))?;
-        }
 
+        // Close established sockets before awaiting the accept loop. Otherwise
+        // its connection tasks would either keep the JoinSet alive forever or
+        // be force-aborted before upload bookkeeping can record interruption.
         let connections = {
             let mut peers = self.connections.write().await;
             std::mem::take(&mut *peers)
         };
         for peer in connections.values() {
             peer.shutdown().await;
+        }
+
+        if let Some(task) = self.accept_task.take() {
+            timeout(Duration::from_secs(7), task)
+                .await
+                .map_err(|_| "Peer listener and incoming connection tasks did not stop within seven seconds.".to_owned())?
+                .map_err(|error| format!("Peer listener task failed: {error}"))?;
         }
 
         let mut snapshot = self.local_snapshot.clone().unwrap_or(PeerSnapshot {
@@ -1568,8 +1575,16 @@ async fn accept_loop(
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
         }
     }
-    tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
+    // Allow established handlers and their read loops to observe socket
+    // shutdown and persist interrupted upload states before force-aborting any
+    // unauthenticated or otherwise stuck handshake tasks.
+    let graceful_shutdown = timeout(Duration::from_secs(5), async {
+        while tasks.join_next().await.is_some() {}
+    }).await;
+    if graceful_shutdown.is_err() {
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+    }
 }
 
 async fn handle_incoming(
