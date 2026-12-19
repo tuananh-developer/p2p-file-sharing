@@ -1,52 +1,49 @@
-# Internet peer connectivity design
+# Internet connectivity
 
-## Decision
+## Architecture
 
-Keep the current Java TCP/TLS protocol for reachable LAN peers. Add an Internet transport based on WebRTC DataChannels:
+LAN peer connections use the Rust `p2p-core` TCP/TLS 1.3 implementation. Internet connectivity uses WebRTC DataChannels from the React renderer running inside the Tauri WebView. The renderer owns the browser WebRTC peer connection, ICE negotiation and HTTPS signaling client; Rust owns file access, receive staging and durable checkpoints.
 
-1. The desktop app joins a short-lived two-peer room on the signaling service.
-2. The peers exchange SDP offers/answers and ICE candidates through the signaling API.
-3. The invite creator selects an ICE policy. **Auto** uses `iceTransportPolicy: "all"`, allowing direct host/server-reflexive candidates and TURN relay candidates. **Force TURN Relay** uses `iceTransportPolicy: "relay"` to restrict the session to TURN candidates for testing.
-4. The selected policy is embedded in the invite, so the joining peer applies the same policy. Older invite codes without a policy default to Auto.
-5. Once connected, the app transfers bounded file chunks over a WebRTC DataChannel.
-6. The peers compare an authentication string derived from both DTLS certificate fingerprints out-of-band before accepting file transfer.
+This is separate from the LAN TCP listener. STUN discovers candidate addresses. TURN is used when direct ICE connectivity cannot succeed.
 
-This is separate from the existing Java TCP listener. STUN discovers candidate addresses; it does not open a TCP port or convert a Java `SSLSocket` into a NAT-traversal-capable transport. TURN is the fallback when direct ICE connectivity fails. coturn supports TURN over UDP/TCP/TLS and TCP relay allocations; WebRTC typically uses UDP candidates first and can use TURN/TLS when restrictive networks block UDP.
+## Signaling and transport
 
-## Current implementation status
+- The signaling service exchanges expiring room metadata, SDP offers/answers, ICE candidates and hangup messages.
+- The signaling service must not receive file bytes, local paths or private keys.
+- ICE mode is Auto or Force TURN Relay. The selected mode is carried in the invite so both peers use the same policy.
+- The renderer creates an ordered DataChannel and applies bounded chunk flow control.
+- Before file operations are enabled, both users compare and confirm the safety code derived from the DTLS certificate fingerprints.
+- Rust opens shared files through validated handles and performs bounded reads. Incoming chunks are written through the Rust receive store with durable checkpoints.
+- On completion Rust verifies the full SHA-256 and publishes the file without overwriting an existing destination.
 
-- [x] Server-side two-party room creation and join.
-- [x] Offer/answer signaling through the rendezvous API.
-- [x] Short-lived TURN REST credential issuance.
-- [x] coturn/Caddy Docker deployment examples.
-- [x] Electron renderer WebRTC ICE negotiation using gathered SDP candidates.
-- [x] Auto and Force TURN Relay ICE policies, carried by the invite so both peers use the same mode.
-- [x] Active selected candidate-pair status in the desktop UI (Direct ICE or TURN relay).
-- [x] Fail-fast feedback when Force TURN Relay is requested but no TURN server credentials are provided.
-- [x] Reliable ordered DataChannel file streaming with a four-chunk acknowledgement window.
-- [x] File offers, recipient save dialog, cancellation and final SHA-256 verification.
-- [x] DTLS fingerprint-derived eight-digit safety code; both users must confirm the same code before file operations.
-- [x] WebRTC interrupted-transfer resume using durable receiver checkpoints. The existing TCP/LAN transfer resume remains available.
-- [ ] Deploy the Cloudflare Workers signaling backend and manually validate connections across independent networks.
-- [ ] Validate direct ICE and, separately, TURN fallback on restrictive networks.
+## Current implementation
 
-## Hosted rendezvous with Cloudflare Workers
+- [x] Renderer WebRTC ICE negotiation and signaling.
+- [x] Auto and Force TURN Relay policies.
+- [x] DTLS fingerprint safety code confirmation.
+- [x] Ordered DataChannel transfer with bounded binary chunks and ACK window.
+- [x] Rust shared-file handles and bounded source reads.
+- [x] Rust receive staging, persistent checkpoints, restart recovery and SHA-256 verification.
+- [ ] Validate WebRTC behavior in packaged Tauri WebKitGTK on Fedora and Ubuntu.
+- [ ] Test Direct ICE across independent networks.
+- [ ] Test TURN/UDP and TURN/TLS fallback on restrictive networks.
+- [ ] Verify transfer cancellation and restart recovery with two real devices.
 
-The no-VPS deployment is in `infra/cloudflare-signaling/`. It uses a Cloudflare Worker as the public HTTPS API and SQLite-backed Durable Objects as short-lived room coordinators. It preserves the current desktop API, so the app can keep using its existing invite flow and long polling.
+## Running a session
 
-The Worker is only the rendezvous point: it stores room metadata and forwards small SDP/ICE control messages. It never receives file contents. After ICE establishes a viable candidate pair, file chunks flow over the WebRTC DataChannel either directly between the two peers or through a separately operated TURN relay. Neither the sender's nor receiver's computer has to run a public signaling server or stay online as a server 24/7; both devices only need to stay online during their own transfer session.
+1. Deploy a signaling service from `infra/cloudflare-signaling` or `infra/nat-traversal`.
+2. Configure the HTTPS URL using `VITE_SIGNALING_URL`; update `connect-src` in `src-tauri/tauri.conf.json` if the URL differs from the default.
+3. Both users launch the Tauri desktop app and exchange the temporary invite code over a separate trusted channel.
+4. The creator selects Auto or Force TURN Relay before creating the invite. The mode is embedded in the invite.
+5. The recipient joins the invite. Both users compare and confirm the eight-digit safety code out of band.
+6. The sender selects a file and the receiver accepts it and selects a destination.
 
-STUN helps discover usable network candidates but cannot guarantee direct connectivity through every NAT/firewall. When direct ICE fails, a separate TURN service such as coturn is required to relay traffic. Cloudflare Workers is not a TURN service. See `infra/cloudflare-signaling/README.md` for deployment and Free-plan limits.
+The invite contains a short-lived room bearer secret and must be treated like a password. The room expires after ten minutes. Internet-only sessions do not need to start the LAN TCP listener.
 
-The desktop now has the client-side WebRTC path, but public connectivity depends on deploying a signaling service at a reachable HTTPS hostname. In **Auto** mode, ICE can select a direct host/server-reflexive path when the network permits it and can use TURN relay candidates when configured. **Force TURN Relay** is intended for demonstration and validation: it restricts ICE to relay candidates and requires a reachable TURN service with valid credentials. If no TURN URLs are returned, the app rejects the relay-only session early. The sample public STUN fallback is best-effort, not a service-level guarantee.
+## Network notes
 
-To create a connection, both users run the desktop app and exchange the temporary invite code through a separate channel. The creator selects Auto or Force TURN Relay before creating the invite. The selected policy is carried inside the invite, so the recipient automatically applies the same policy rather than choosing a conflicting local setting. The Java backend provides the local peer ID; the TCP listener does not need to be started for an Internet-only session. The invite code contains a room bearer secret and must be treated like a password. The room expires after ten minutes. The recipient must accept each file and select a save location.
-
-## Security requirements for the client
-
-- Use HTTPS for signaling and request room-scoped, 10-minute TURN credentials.
-- Never send file bytes, file names, local paths, private keys, or trusted fingerprint lists to signaling.
-- Treat room IDs as identifiers and room secrets as bearer credentials.
-- Enforce a human-verifiable authentication string from the two DTLS fingerprints before file transfer. A malicious signaling service can otherwise substitute SDP and perform a man-in-the-middle attack.
-- Keep the existing Java TLS mutual-authentication trust store for the current TCP/LAN transport; do not weaken it or add a plaintext fallback.
-- Apply file-size limits, a bounded four-chunk acknowledgement window, sequential chunk offsets, cancellation, final SHA-256 checks and durable receiver checkpoints to the DataChannel transfer protocol.
+- STUN does not guarantee direct connectivity through every NAT/firewall.
+- A TURN relay must be configured and reachable for restrictive topologies.
+- Cloudflare Worker signaling is not a TURN server.
+- Do not expose the LAN TCP listener directly to the public Internet; use WebRTC and signaling/TURN for Internet peers.
+- The signaling service should only relay session setup messages and must never be trusted with file contents or private key material.
