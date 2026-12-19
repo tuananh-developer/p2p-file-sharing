@@ -164,6 +164,30 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
         .await.expect("cancel outgoing upload session");
     assert_eq!(cancelled_upload["status"], "CANCELLED");
 
+    let mut remote_cancel_events = first.subscribe_events();
+    let remote_cancelled_upload_id = Uuid::new_v4();
+    second.request_file_info_for_transfer(
+        first.peer_id(), "large.bin", Some(remote_cancelled_upload_id),
+    ).await.expect("start upload session for remote cancellation");
+    second.notify_transfer_status(
+        first.peer_id(), remote_cancelled_upload_id, "CANCELLED",
+        "Receiver cancelled this download.",
+    ).await.expect("notify uploader that receiver cancelled");
+    let remote_cancelled = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let event = remote_cancel_events.recv().await.unwrap();
+            if event.name == "uploadTransferStatusChanged"
+                && event.data["transferId"] == remote_cancelled_upload_id.to_string()
+                && event.data["status"] == "CANCELLED" {
+                break event;
+            }
+        }
+    }).await.expect("receive remote cancellation at uploader");
+    assert_eq!(remote_cancelled.data["status"], "CANCELLED");
+    let already_stopped = first.cancel_upload_transfer(second.peer_id(), remote_cancelled_upload_id)
+        .await.expect_err("a remotely cancelled upload must be terminal");
+    assert_eq!(already_stopped.code(), "UPLOAD_ALREADY_FINISHED");
+
     // Requests can be active in both directions over the same full-duplex connection.
     let (second_sees_first, first_sees_second) = tokio::join!(
         second.list_remote_files(first.peer_id()),
