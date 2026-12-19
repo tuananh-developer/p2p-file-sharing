@@ -186,7 +186,22 @@ impl InternetReceiveStore {
                 received_bytes: 0,
                 prefix_sha256: hex_sha256(&[]),
             });
-            save_manifest(&manifest_path, manifest.as_ref().expect("new manifest"))?;
+            if let Err(error) = save_manifest(
+                &manifest_path,
+                manifest.as_ref().expect("new manifest"),
+            ) {
+                drop(file);
+                let manifest_cleanup = remove_regular_file_if_present(&manifest_path);
+                let part_cleanup = remove_regular_file_if_present(&part_path);
+                let cleanup_detail = manifest_cleanup.err()
+                    .or_else(|| part_cleanup.err());
+                return Err(match cleanup_detail {
+                    Some(cleanup_error) => format!(
+                        "{error}. Could not clean up the incomplete receive staging files: {cleanup_error}"
+                    ),
+                    None => error,
+                });
+            }
         }
 
         let offset = manifest.as_ref().map(|item| item.received_bytes).unwrap_or(0);
@@ -353,8 +368,15 @@ impl InternetReceiveStore {
         let manifest_path = receive.manifest_path.clone();
         state.active.remove(handle_id);
         state.active_transfers.remove(&transfer_id);
-        remove_regular_file_if_present(&part_path)?;
-        remove_regular_file_if_present(&manifest_path)?;
+        // The destination is already atomically published. A failure to
+        // remove private staging artifacts must not turn a successful receive
+        // into a FAILED result after the user-visible file exists.
+        if let Err(error) = remove_regular_file_if_present(&part_path) {
+            eprintln!("Could not remove completed Internet receive staging file: {error}");
+        }
+        if let Err(error) = remove_regular_file_if_present(&manifest_path) {
+            eprintln!("Could not remove completed Internet receive manifest: {error}");
+        }
         Ok((file_name, size, sha256))
     }
 
