@@ -86,13 +86,13 @@ impl DiscoveryService {
             Ok(socket) => socket,
             Err(error) => {
                 let message = format!("Could not bind LAN discovery UDP port {DISCOVERY_PORT}: {error}");
-                (self.publish)("peerDiscoveryError".to_owned(), json!({ "message": message }));
+                (self.publish)("peerDiscoveryError".to_owned(), json!({ "message": message.clone() }));
                 return Err(message);
             }
         };
         if let Err(error) = socket.set_broadcast(true) {
             let message = format!("Could not enable LAN discovery broadcast: {error}");
-            (self.publish)("peerDiscoveryError".to_owned(), json!({ "message": message }));
+            (self.publish)("peerDiscoveryError".to_owned(), json!({ "message": message.clone() }));
             return Err(message);
         }
 
