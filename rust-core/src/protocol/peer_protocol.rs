@@ -287,17 +287,30 @@ fn validate_listening_port(port: i32, remote: bool) -> Result<(), ProtocolError>
 fn text(frame: &Value, field: &str) -> Result<String, ProtocolError> {
     let value = frame.get(field).and_then(Value::as_str);
     match value {
-        Some(text) if !text.trim().is_empty() => Ok(text.to_owned()),
+        Some(text) if !is_java_blank(text) => Ok(text.to_owned()),
         _ => Err(handshake_error(format!("Missing or invalid '{field}'."))),
     }
 }
 
 fn integer(frame: &Value, field: &str) -> Result<i32, ProtocolError> {
-    frame
-        .get(field)
-        .and_then(Value::as_i64)
-        .and_then(|value| i32::try_from(value).ok())
-        .ok_or_else(|| handshake_error(format!("Missing or invalid '{field}'.")))
+    let converted = frame.get(field).and_then(|value| {
+        if let Some(integer) = value.as_i64() {
+            return i32::try_from(integer).ok();
+        }
+        // Jackson JsonNode.canConvertToInt() also accepts in-range decimal
+        // numbers, and asInt() truncates their fractional part toward zero.
+        value.as_f64().and_then(|number| {
+            if number.is_finite()
+                && number >= i32::MIN as f64
+                && number <= i32::MAX as f64
+            {
+                Some(number as i32)
+            } else {
+                None
+            }
+        })
+    });
+    converted.ok_or_else(|| handshake_error(format!("Missing or invalid '{field}'.")))
 }
 
 fn optional_device_name(frame: &Value, peer_id: Uuid) -> Result<String, ProtocolError> {
@@ -343,6 +356,27 @@ fn is_valid_device_name(name: &str) -> bool {
 /// an exact replacement for this wire contract.
 fn java_trim(value: &str) -> &str {
     value.trim_matches(|character: char| (character as u32) <= 0x20)
+}
+
+/// Mirrors Character.isWhitespace(), which intentionally excludes the three
+/// non-breaking space characters even though Rust's Unicode trim includes them.
+fn is_java_whitespace(character: char) -> bool {
+    matches!(
+        character,
+        '\\u{0009}'..='\\u{000D}'
+            | '\\u{001C}'..='\\u{0020}'
+            | '\\u{1680}'
+            | '\\u{2000}'..='\\u{2006}'
+            | '\\u{2008}'..='\\u{200A}'
+            | '\\u{2028}'
+            | '\\u{2029}'
+            | '\\u{205F}'
+            | '\\u{3000}'
+    )
+}
+
+fn is_java_blank(value: &str) -> bool {
+    value.chars().all(is_java_whitespace)
 }
 
 fn is_iso_control(character: char) -> bool {
