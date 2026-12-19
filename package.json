@@ -2,7 +2,7 @@
   "name": "p2p-file-sharing-desktop",
   "version": "1.0.0",
   "private": true,
-  "description": "Electron and React desktop shell for the Java P2P file sharing core",
+  "description": "Tauri 2 and Electron desktop shells for the Rust P2P core and legacy Java backend",
   "main": "dist/electron/main.js",
   "engines": {
     "node": ">=24.0.0",
@@ -15,7 +15,10 @@
     "build:renderer": "vite build",
     "build": "pnpm run typecheck && pnpm run build:electron && pnpm run build:renderer",
     "test": "pnpm run build:electron && node --test tests/*.test.mjs",
-    "package:linux": "pnpm run build && electron-builder --linux dir"
+    "package:linux": "pnpm run build && electron-builder --linux dir",
+    "dev:renderer": "vite --host 127.0.0.1",
+    "dev:tauri": "cargo tauri dev",
+    "build:tauri": "cargo tauri build"
   },
   "dependencies": {
     "react": "19.3.1",
