@@ -418,3 +418,68 @@ fn update_finished(
 fn internal_error(message: &str) -> TransferError {
     TransferError::new("TRANSFER_INTERNAL", message)
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(task_id: Uuid) -> TransferSnapshot {
+        TransferSnapshot {
+            task_id,
+            peer_id: Uuid::new_v4(),
+            file_name: "archive.bin".to_owned(),
+            target_file_name: "archive.bin".to_owned(),
+            status: TransferStatus::Queued,
+            received_bytes: 0,
+            total_bytes: 0,
+            detail: "queued".to_owned(),
+            source_peer_ids: Vec::new(),
+            total_chunks: 0,
+            completed_chunks: 0,
+        }
+    }
+
+    #[test]
+    fn progress_callback_tracks_bytes_and_chunks() {
+        let task_id = Uuid::new_v4();
+        let mut tasks = HashMap::new();
+        tasks.insert(task_id, ManagedTask {
+            snapshot: snapshot(task_id),
+            destination: PathBuf::from("/tmp"),
+            handle: None,
+            created_at: Instant::now(),
+        });
+        let tasks = Arc::new(Mutex::new(tasks));
+        let callback = progress_callback(Arc::clone(&tasks), task_id);
+        callback(4 * 1024 * 1024, 10 * 1024 * 1024, 1);
+        callback(2 * 1024 * 1024, 10 * 1024 * 1024, 1);
+        let registry = tasks.lock().unwrap();
+        let current = &registry.get(&task_id).unwrap().snapshot;
+        assert_eq!(current.status, TransferStatus::Transferring);
+        assert_eq!(current.received_bytes, 6 * 1024 * 1024);
+        assert_eq!(current.total_bytes, 10 * 1024 * 1024);
+        assert_eq!(current.completed_chunks, 2);
+    }
+
+    #[test]
+    fn progress_callback_does_not_reopen_terminal_tasks() {
+        let task_id = Uuid::new_v4();
+        let mut terminal = snapshot(task_id);
+        terminal.status = TransferStatus::Cancelled;
+        let mut tasks = HashMap::new();
+        tasks.insert(task_id, ManagedTask {
+            snapshot: terminal,
+            destination: PathBuf::from("/tmp"),
+            handle: None,
+            created_at: Instant::now(),
+        });
+        let tasks = Arc::new(Mutex::new(tasks));
+        let callback = progress_callback(Arc::clone(&tasks), task_id);
+        callback(1024, 4096, 1);
+        let registry = tasks.lock().unwrap();
+        let current = &registry.get(&task_id).unwrap().snapshot;
+        assert_eq!(current.status, TransferStatus::Cancelled);
+        assert_eq!(current.received_bytes, 0);
+    }
+}
