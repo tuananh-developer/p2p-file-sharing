@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use p2p_core::model::ConnectionStatus;
@@ -320,7 +321,10 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
     let cancel_task_id = Uuid::new_v4();
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
     let progress_cancel = cancel_tx.clone();
-    let cancel_progress: Arc<dyn Fn(u64, u64, u64) + Send + Sync> = Arc::new(move |received, total, _| {
+    let progress_received = Arc::new(AtomicU64::new(0));
+    let progress_counter = Arc::clone(&progress_received);
+    let cancel_progress: Arc<dyn Fn(u64, u64, u64) + Send + Sync> = Arc::new(move |range_bytes, total, _| {
+        let received = progress_counter.fetch_add(range_bytes, Ordering::AcqRel) + range_bytes;
         if received >= total {
             let _ = progress_cancel.send(true);
         }
