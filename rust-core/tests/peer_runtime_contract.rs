@@ -235,6 +235,20 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
     assert!(!managed_directory.join("large.bin.part.resume").exists());
     assert!(manager.list_transfers().unwrap().iter().any(|task| task.task_id == accepted.task_id));
 
+    let bulk_directory = temp.child("managed-bulk-cancel");
+    fs::create_dir(&bulk_directory).unwrap();
+    let bulk_manager = TransferManager::new(transfer.clone());
+    let bulk_task = bulk_manager
+        .download(first.peer_id(), "large.bin", &bulk_directory)
+        .expect("queue task for cancel-all");
+    assert!(bulk_manager
+        .cancel_all_and_await(Duration::from_secs(5))
+        .await
+        .expect("cancel all active tasks"));
+    let bulk_snapshot = bulk_manager.list_transfers().unwrap().into_iter()
+        .find(|task| task.task_id == bulk_task.task_id).unwrap();
+    assert_eq!(bulk_snapshot.status, p2p_core::model::TransferStatus::Cancelled);
+
     let pause_directory = temp.child("managed-pause");
     fs::create_dir(&pause_directory).unwrap();
     let pause_manager = TransferManager::new(transfer.clone());
