@@ -270,6 +270,18 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
     assert!(!download_directory.join("large (1).bin.part").exists());
     assert!(!download_directory.join("large (1).bin.part.resume").exists());
 
+    // An unavailable candidate must not prevent a healthy peer from serving
+    // the same file during metadata grouping.
+    let metadata_failover_directory = temp.child("metadata-failover");
+    fs::create_dir(&metadata_failover_directory).unwrap();
+    let missing_peer_id = Uuid::new_v4();
+    let metadata_failover = transfer
+        .download_from_peers(&[missing_peer_id, first.peer_id()], "large.bin", &metadata_failover_directory)
+        .await
+        .expect("continue metadata selection after one candidate is disconnected");
+    assert_eq!(metadata_failover.source_peer_ids, vec![first.peer_id()]);
+    assert_eq!(fs::read(&metadata_failover.target_path).unwrap(), large_payload);
+
     // Resume with the first 4 MiB already persisted and verified.
     let resume_directory = temp.child("resume-downloads");
     fs::create_dir(&resume_directory).unwrap();
