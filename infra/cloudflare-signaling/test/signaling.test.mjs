@@ -230,6 +230,32 @@ test("does not let an unauthenticated request renew an active room lease", async
   assert.equal(expired.status, 404);
 });
 
+test("shortens an active room lease after one peer leaves", async () => {
+  const e = env({ ROOM_TTL_MS: "500", ACTIVE_ROOM_TTL_MS: "5000" });
+  const room = await createRoom(e);
+  assert.equal((await joinRoom(e, room)).status, 200);
+
+  const left = await worker.fetch(request(`/v1/rooms/${room.roomId}/leave`, {
+    method: "POST",
+    headers: auth(room, B)
+  }), e);
+  assert.equal(left.status, 200);
+
+  const peerLeft = await worker.fetch(request(
+    `/v1/rooms/${room.roomId}/messages?after=0&wait=0`,
+    { headers: auth(room, A) }
+  ), e);
+  const body = await peerLeft.json();
+  assert.equal(body.messages[0].type, "peer-left");
+
+  await new Promise(resolve => setTimeout(resolve, 550));
+  const expired = await worker.fetch(request(
+    `/v1/rooms/${room.roomId}/messages?after=1&wait=0`,
+    { headers: auth(room, A) }
+  ), e);
+  assert.equal(expired.status, 404);
+});
+
 test("limits room creation per client IP and expires rooms", async () => {
   const e = env();
   for (let i = 0; i < 10; i++) await createRoom(e, A, "198.51.100.24");
