@@ -937,6 +937,7 @@ mod transfer_disconnect_tests {
         // Simulate the remote peer disappearing without sending a response.
         // The read loop must drain its pending oneshot instead of waiting for
         // the metadata request timeout.
+        drop(remote_reader);
         drop(remote_write);
         let error = timeout(Duration::from_secs(2), request)
             .await
