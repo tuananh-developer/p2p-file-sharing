@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use rcgen::{
-    date_time_ymd, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
     KeyUsagePurpose, RsaKeySize, PKCS_RSA_SHA256,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
@@ -283,8 +283,9 @@ fn generate_identity() -> Result<(Vec<u8>, Vec<u8>), PeerError> {
         )
     })?;
     let mut parameters = CertificateParams::default();
-    parameters.not_before = date_time_ymd(2020, 1, 1);
-    parameters.not_after = date_time_ymd(2036, 1, 1);
+    let now = time::OffsetDateTime::now_utc();
+    parameters.not_before = now - time::Duration::minutes(5);
+    parameters.not_after = now + time::Duration::days(3650);
     parameters.distinguished_name.push(DnType::CommonName, "P2P File Sharing Peer");
     parameters.is_ca = IsCa::NoCa;
     parameters.key_usages = vec![KeyUsagePurpose::DigitalSignature, KeyUsagePurpose::KeyEncipherment];
@@ -374,11 +375,16 @@ impl ServerCertVerifier for PinnedServerVerifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
+        intermediates: &[CertificateDer<'_>],
         _server_name: &rustls::pki_types::ServerName<'_>,
         _ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
+        if !intermediates.is_empty() {
+            return Err(rustls::Error::General(
+                "Expected exactly one pinned peer certificate.".into(),
+            ));
+        }
         verify_pinned_certificate(end_entity.as_ref(), &self.trusted, now)?;
         Ok(ServerCertVerified::assertion())
     }

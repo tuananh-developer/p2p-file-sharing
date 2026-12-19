@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use tokio::net::{TcpListener, TcpStream, lookup_host};
 use tokio::sync::{Mutex, RwLock, broadcast};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at};
 use tokio_rustls::rustls::pki_types::ServerName;
 use uuid::Uuid;
 
@@ -285,8 +285,11 @@ impl PeerService {
             }
         }
 
-        let remote_socket = timeout(
-            CONNECT_TIMEOUT,
+        // Java uses one 5-second deadline across TCP connect, TLS and
+        // protocol handshake rather than restarting the clock at each stage.
+        let connect_deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+        let remote_socket = timeout_at(
+            connect_deadline,
             TcpStream::connect((normalized_host.as_str(), port as u16)),
         )
         .await
@@ -325,15 +328,15 @@ impl PeerService {
             .unwrap_or_else(|_| normalized_host.clone());
         let connector = self.inner.security.tls_connector()?;
         let server_name = server_name(&normalized_host)?;
-        let tls_stream = timeout(
-            HANDSHAKE_TIMEOUT,
+        let tls_stream = timeout_at(
+            connect_deadline,
             connector.connect(server_name, remote_socket),
         )
         .await
         .map_err(|error| {
             PeerError::with_cause(
                 "CONNECT_TIMEOUT",
-                "TLS or protocol handshake timed out after 5 seconds.",
+                "Connection or handshake timed out after 5 seconds.",
                 error,
             )
         })?
@@ -360,10 +363,14 @@ impl PeerService {
             PeerError::with_cause("HANDSHAKE_FAILED", "Could not send peer handshake.", error)
         })?;
 
-        let response = timeout(HANDSHAKE_TIMEOUT, channel.read_json())
+        let response = timeout_at(connect_deadline, channel.read_json())
             .await
             .map_err(|error| {
-                PeerError::with_cause("CONNECT_TIMEOUT", "Peer handshake timed out.", error)
+                PeerError::with_cause(
+                    "CONNECT_TIMEOUT",
+                    "Connection or handshake timed out after 5 seconds.",
+                    error,
+                )
             })?
             .map_err(|error| {
                 PeerError::with_cause("HANDSHAKE_FAILED", "Could not read peer handshake.", error)
