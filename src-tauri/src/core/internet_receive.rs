@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 const FORMAT_VERSION: u32 = 1;
 const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024 * 1024;
-const MAX_CHUNK_BYTES: usize = 48 * 1024;
+const MAX_CHUNK_BYTES: usize = 16 * 1024;
 const CHECKPOINT_BYTES: u64 = 1024 * 1024;
 const CHECKPOINT_INTERVAL_SECS: u64 = 1;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;

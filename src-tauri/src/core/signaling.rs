@@ -312,7 +312,7 @@ fn normalize_server_url(value: &str) -> Result<String, String> {
     let url = Url::parse(value.trim())
         .map_err(|_| "Signaling URL must be a valid HTTPS URL.".to_owned())?;
     let local_http = url.scheme() == "http"
-        && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "::1" | "[::1]"));
     if url.scheme() != "https" && !local_http {
         return Err("Signaling URL must use HTTPS (HTTP is allowed only for localhost testing).".to_owned());
     }
@@ -323,8 +323,10 @@ fn normalize_server_url(value: &str) -> Result<String, String> {
     if host.is_empty() {
         return Err("Signaling URL must include a hostname.".to_owned());
     }
-    let mut normalized = format!("{}://{}{}", url.scheme(), url.authority(), url.path().trim_end_matches('/'));
-    if normalized.ends_with("://") { return Err("Signaling URL is invalid.".to_owned()); }
+    let origin = url.origin().ascii_serialization();
+    let path = url.path().trim_end_matches('/');
+    let normalized = format!("{origin}{path}");
+    if normalized.is_empty() { return Err("Signaling URL is invalid.".to_owned()); }
     if normalized.contains("/../") || normalized.ends_with("/..") {
         return Err("Signaling URL path traversal is not allowed.".to_owned());
     }
@@ -448,7 +450,11 @@ mod tests {
         assert!(normalize_server_url("https://user:pass@example.test").is_err());
         assert!(normalize_server_url("https://example.test?token=x").is_err());
         assert!(normalize_server_url("https://example.test/#fragment").is_err());
-        assert!(normalize_server_url("http://localhost:8787").is_ok());
+        assert_eq!(normalize_server_url("https://example.test/").unwrap(), "https://example.test");
+        assert_eq!(normalize_server_url("https://example.test:8443/signaling///").unwrap(), "https://example.test:8443/signaling");
+        assert!(normalize_server_url("http://127.0.0.1:8787").is_ok());
+        assert!(normalize_server_url("http://[::1]:8787").is_ok());
+        assert!(normalize_server_url("http://example.test").is_err());
     }
 
     #[test]

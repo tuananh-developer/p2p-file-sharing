@@ -4,7 +4,8 @@ import type {
 } from "../../electron/shared/contracts";
 
 const PREFIX = "p2pfs1.";
-const CHUNK_BYTES = 48 * 1024;
+// Native WebRTC DataChannel currently accepts messages up to 16 KiB.
+const CHUNK_BYTES = 16 * 1024;
 const WINDOW_BYTES = CHUNK_BYTES * 4;
 const MAX_FILE_BYTES = 50 * 1024 * 1024 * 1024;
 
