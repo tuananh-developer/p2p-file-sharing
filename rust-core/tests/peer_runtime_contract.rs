@@ -98,6 +98,18 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
 
     wait_for_peer_status(&first, second.peer_id(), ConnectionStatus::Connected).await;
 
+    let mut remote_events = second.subscribe_events();
+    let status_task_id = Uuid::new_v4();
+    first.notify_transfer_status(
+        second.peer_id(), status_task_id, "large.bin", "COMPLETED",
+        "Transfer status notification contract test.",
+    ).await.expect("notify remote peer about transfer status");
+    let remote_status = tokio::time::timeout(Duration::from_secs(2), remote_events.recv())
+        .await.expect("receive remote transfer status event").expect("event channel remains open");
+    assert_eq!(remote_status.name, "transferStatusReceived");
+    assert_eq!(remote_status.data["transferId"], status_task_id.to_string());
+    assert_eq!(remote_status.data["status"], "COMPLETED");
+
     // Requests can be active in both directions over the same full-duplex connection.
     let (second_sees_first, first_sees_second) = tokio::join!(
         second.list_remote_files(first.peer_id()),
