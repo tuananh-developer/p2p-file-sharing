@@ -415,6 +415,7 @@ impl PeerService {
             snapshot.clone(),
             ConnectionDirection::Outgoing,
             writer,
+            self.inner.events.clone(),
         ));
 
         if !self.inner.register_connection(Arc::clone(&connection)).await {
@@ -1167,6 +1168,7 @@ async fn handle_incoming(
         snapshot,
         ConnectionDirection::Incoming,
         writer,
+        inner.events.clone(),
     ));
 
     if !inner.register_connection(Arc::clone(&connection)).await {
