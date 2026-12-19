@@ -50,6 +50,8 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
     fs::create_dir(&first_share).unwrap();
     fs::write(first_share.join("Report-Q4.pdf"), b"quarterly-report").unwrap();
     fs::write(first_share.join("photo.png"), b"png-data").unwrap();
+    let large_payload: Vec<u8> = (0..70 * 1024).map(|index| (index % 251) as u8).collect();
+    fs::write(first_share.join("large.bin"), &large_payload).unwrap();
     let nested = first_share.join("nested");
     fs::create_dir(&nested).unwrap();
     fs::write(nested.join("hidden.txt"), b"not-shared").unwrap();
@@ -138,6 +140,28 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
         .await
         .expect("stream the shared file range over FILE_CHUNK frames");
     assert_eq!(received_range, b"quarterly-report");
+
+    let large_metadata = second
+        .request_file_info(first.peer_id(), "large.bin")
+        .await
+        .expect("request metadata for multi-frame file");
+    let mut received_large_range = Vec::new();
+    second
+        .download_file_range(
+            first.peer_id(),
+            "large.bin",
+            large_metadata["size"].as_i64().unwrap(),
+            large_metadata["sha256"].as_str().unwrap(),
+            7_123,
+            61 * 1024,
+            |chunk| {
+                received_large_range.extend_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .await
+        .expect("stream a range spanning multiple file chunks");
+    assert_eq!(received_large_range, large_payload[7_123..7_123 + 61 * 1024]);
 
     let search = second
         .search_files(Some("REPORT"), None)
