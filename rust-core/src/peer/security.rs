@@ -84,7 +84,13 @@ impl PeerSecurityContext {
             )
         } else {
             let (key, certificate) = generate_identity()?;
-            write_identity_file(&key_path, &key)?;
+            write_identity_file(&key_path, &key).map_err(|error| {
+                PeerError::with_cause(
+                    "TLS_INITIALIZATION_FAILED",
+                    "Could not persist the local peer private key.",
+                    error,
+                )
+            })?;
             if let Err(error) = write_identity_file(&certificate_path, &certificate) {
                 let _ = fs::remove_file(&key_path);
                 return Err(PeerError::with_cause(

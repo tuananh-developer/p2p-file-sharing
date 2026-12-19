@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::io;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex;
@@ -133,8 +134,13 @@ where
         self.reader.read_json().await
     }
 
-    pub async fn write_json(&self, value: &ProtocolFrame) -> io::Result<()> {
-        self.writer.write_json(value).await
+    /// Returns a future borrowing only the writer half. The reader may remain
+    /// non-Sync while this future is sent to Tokio's multi-threaded executor.
+    pub fn write_json<'a>(
+        &'a self,
+        value: &'a ProtocolFrame,
+    ) -> impl Future<Output = io::Result<()>> + 'a {
+        self.writer.write_json(value)
     }
 
     pub fn into_split(self) -> (FramedJsonReader<R>, FramedJsonWriter<W>) {

@@ -19,7 +19,7 @@ use crate::model::{
     RemotePeerSnapshot, SecuritySnapshot, SharedDirectorySnapshot, SharedFileSnapshot,
 };
 use crate::protocol::{
-    FramedJsonChannel, PeerProtocol, ProtocolError, REQUEST_FILE_INFO, REQUEST_FILE_LIST,
+    PeerProtocol, ProtocolError, REQUEST_FILE_INFO, REQUEST_FILE_LIST,
 };
 use crate::sharing::{SharedDirectoryService, SharedFileSource};
 
