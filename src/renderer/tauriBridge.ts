@@ -29,6 +29,7 @@ async function chooseDirectory(title: string): Promise<string | null> {
 }
 
 export function createTauriBridge(): P2PBridgeApi {
+  const resumableDirectories = new Map<string, string>();
   const api: P2PBridgeApi = {
     backend: {
       getStatus: () => invoke<BackendStatusSnapshot>("backend_get_status"),
@@ -83,12 +84,24 @@ export function createTauriBridge(): P2PBridgeApi {
           if (!selected) return null;
           directory = selected;
         }
-        return invoke("transfer_list_resumable", { directory });
+        const snapshots = await invoke<ResumableDownloadSnapshot[]>("transfer_list_resumable", { directory });
+        resumableDirectories.clear();
+        for (const snapshot of snapshots ?? []) {
+          if (typeof snapshot.destinationDir === "string" && snapshot.destinationDir.trim()) {
+            resumableDirectories.set(snapshot.taskId, snapshot.destinationDir);
+          }
+        }
+        return snapshots ?? [];
       },
       resume: async (taskId, peerIds) => {
-        const directory = await chooseDirectory("Choose the folder containing the interrupted download");
-        if (!directory) throw new Error("Resume cancelled because no destination folder was selected.");
-        return invoke("transfer_resume", { taskId, peerIds, directory });
+        let directory = resumableDirectories.get(taskId) ?? null;
+        if (!directory) {
+          directory = await chooseDirectory("Choose the folder containing the interrupted download");
+          if (!directory) throw new Error("Resume cancelled because no destination folder was selected.");
+        }
+        const accepted = await invoke("transfer_resume", { taskId, peerIds, directory });
+        resumableDirectories.delete(taskId);
+        return accepted;
       },
     },
     uploadTransfers: {
