@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use p2p_core::model::ConnectionStatus;
 use p2p_core::peer::{PeerSecurityContext, PeerService};
-use p2p_core::transfer::TransferService;
+use p2p_core::transfer::{ResumeManifestStore, TransferService, DEFAULT_CHUNK_BYTES};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 struct TestDirectory(PathBuf);
@@ -51,7 +52,7 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
     fs::create_dir(&first_share).unwrap();
     fs::write(first_share.join("Report-Q4.pdf"), b"quarterly-report").unwrap();
     fs::write(first_share.join("photo.png"), b"png-data").unwrap();
-    let large_payload: Vec<u8> = (0..70 * 1024).map(|index| (index % 251) as u8).collect();
+    let large_payload: Vec<u8> = (0..5 * 1024 * 1024 + 70 * 1024).map(|index| (index % 251) as u8).collect();
     fs::write(first_share.join("large.bin"), &large_payload).unwrap();
     let nested = first_share.join("nested");
     fs::create_dir(&nested).unwrap();
@@ -175,6 +176,31 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
     assert_eq!(fs::read(&completed.target_path).unwrap(), large_payload);
     assert!(!download_directory.join("large.bin.part").exists());
     assert!(!download_directory.join("large.bin.part.resume").exists());
+
+    // Resume with the first 4 MiB already persisted and verified.
+    let resume_directory = temp.child("resume-downloads");
+    fs::create_dir(&resume_directory).unwrap();
+    let resume_part = resume_directory.join("large-resume.bin.part");
+    let chunk_bytes = DEFAULT_CHUNK_BYTES as usize;
+    fs::write(&resume_part, &large_payload[..chunk_bytes]).unwrap();
+    let resume_manifest_path = ResumeManifestStore::manifest_path(&resume_part);
+    let whole_hash = hex::encode(Sha256::digest(&large_payload));
+    let mut resume_manifest = ResumeManifestStore::create(
+        Uuid::new_v4(),
+        "large.bin",
+        "large-resume.bin",
+        large_payload.len() as u64,
+        whole_hash,
+        DEFAULT_CHUNK_BYTES as u32,
+    ).unwrap();
+    resume_manifest.chunk_hashes[0] = Some(hex::encode(Sha256::digest(&large_payload[..chunk_bytes])));
+    ResumeManifestStore::save(&resume_manifest_path, &resume_manifest).unwrap();
+    let resumed = transfer
+        .resume_download(&[first.peer_id()], &resume_manifest_path)
+        .await
+        .expect("resume a download after verifying its completed range");
+    assert_eq!(fs::read(&resumed.target_path).unwrap(), large_payload);
+    assert!(!resume_manifest_path.exists());
 
     let search = second
         .search_files(Some("REPORT"), None)
