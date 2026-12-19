@@ -1332,11 +1332,14 @@ impl NativeInternetSession {
                 .ok_or_else(|| "The secure data channel is not open yet.".to_owned())?;
             (channel, code)
         };
-        channel.send_text(&json!({
-            "type": "security-confirm",
-            "authenticationCode": code,
-        }).to_string()).await
-            .map_err(|error| format!("Could not send the local safety confirmation: {error}"))?;
+        {
+            let _send_guard = self.send_lock.lock().await;
+            channel.send_text(&json!({
+                "type": "security-confirm",
+                "authenticationCode": code,
+            }).to_string()).await
+                .map_err(|error| format!("Could not send the local safety confirmation: {error}"))?;
+        }
         {
             let mut state = self.state.lock().await;
             state.snapshot.local_confirmed = true;
@@ -1405,11 +1408,16 @@ impl NativeInternetSession {
                 payload: Value::Null,
             });
         }
-        if let (Some(remote), Some(channel)) = (remote.as_deref(), channel.as_ref()) {
-            let _ = channel.send_text(r#"{"type":"hangup"}"#).await;
-            let _ = signaling.send_message(remote, "hangup", json!({})).await;
+        {
+            let _send_guard = self.send_lock.lock().await;
+            if let (Some(remote), Some(channel)) = (remote.as_deref(), channel.as_ref()) {
+                let _ = channel.send_text(r#"{"type":"hangup"}"#).await;
+                let _ = signaling.send_message(remote, "hangup", json!({})).await;
+            } else if let Some(remote) = remote.as_deref() {
+                let _ = signaling.send_message(remote, "hangup", json!({})).await;
+            }
+            if let Some(channel) = channel.as_ref() { let _ = channel.close().await; }
         }
-        if let Some(channel) = channel { let _ = channel.close().await; }
         let _ = peer.close().await;
         let _ = signaling.leave().await;
         self.emit_state().await;
@@ -1417,14 +1425,23 @@ impl NativeInternetSession {
     }
 
     async fn fail(&self, message: &str) {
-        let (outgoing, incoming, offer) = {
+        let (signaling, peer, channel, remote, outgoing, incoming, offer) = {
             let mut state = self.state.lock().await;
             if state.closed { return; }
+            state.closed = true;
             state.snapshot.status = "FAILED".to_owned();
             state.snapshot.secure = false;
             state.snapshot.detail = message.to_owned();
             state.pending_chunk = None;
-            (state.outgoing.take(), state.incoming.take(), state.incoming_offer.take())
+            (
+                state.signaling.clone(),
+                Arc::clone(&state.peer_connection),
+                state.channel.clone(),
+                state.remote_peer_id.clone(),
+                state.outgoing.take(),
+                state.incoming.take(),
+                state.incoming_offer.take(),
+            )
         };
         if let Some(transfer) = outgoing {
             self.emit_transfer_progress(
@@ -1456,6 +1473,20 @@ impl NativeInternetSession {
                 payload: Value::Null,
             });
         }
+        {
+            let _send_guard = self.send_lock.lock().await;
+            if let (Some(remote), Some(channel)) = (remote.as_deref(), channel.as_ref()) {
+                let _ = channel.send_text(r#"{"type":"hangup"}"#).await;
+                let _ = signaling.send_message(remote, "hangup", json!({})).await;
+            } else if let Some(remote) = remote.as_deref() {
+                let _ = signaling.send_message(remote, "hangup", json!({})).await;
+            }
+            if let Some(channel) = channel.as_ref() {
+                let _ = channel.close().await;
+            }
+        }
+        let _ = peer.close().await;
+        let _ = signaling.leave().await;
         self.emit_error(message);
         self.emit_state().await;
     }
