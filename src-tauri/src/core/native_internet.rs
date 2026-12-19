@@ -24,7 +24,7 @@ const DEFAULT_STUN: &str = "stun:stun.l.google.com:19302";
 const SIGNAL_RETRY_DELAY: Duration = Duration::from_secs(2);
 const GATHER_TIMEOUT: Duration = Duration::from_secs(25);
 const INTERNET_CHUNK_BYTES: usize = 16 * 1024;
-const INTERNET_WINDOW_BYTES: u64 = (INTERNET_CHUNK_BYTES * 4) as u64;
+const INTERNET_WINDOW_BYTES: u64 = 1024 * 1024;
 const MAX_INTERNET_FILE_BYTES: u64 = 50 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -545,7 +545,7 @@ impl NativeInternetSession {
 
     async fn handle_data_message(&self, text: &str) -> Result<(), String> {
         let value: Value = serde_json::from_str(text)
-            .map_err(|_| "The remote peer sent a malformed data-channel message.".to_owned())?;
+            .map_err(|_| "The remote peer sent malformed data-channel JSON.".to_owned())?;
         let message_type = value.get("type").and_then(Value::as_str)
             .ok_or_else(|| "The remote data-channel message has no type.".to_owned())?;
         match message_type {
@@ -569,18 +569,680 @@ impl NativeInternetSession {
                 drop(state);
                 self.emit_state().await;
             }
-            "file-offer" | "file-accept" | "file-reject" | "file-chunk" | "file-ack" | "file-end" | "file-complete" | "file-cancel" => {
-                self.emit_error("Internet file protocol arrived before native file transfer handlers were initialized.");
-                return Err("Native Internet file transfer is not yet initialized for this session.".to_owned());
-            }
+            "file-offer" => self.handle_file_offer(&value).await?,
+            "file-accept" => self.handle_file_accept(&value).await?,
+            "file-reject" => self.handle_file_reject(&value).await?,
+            "file-chunk" => self.handle_file_chunk_header(&value).await?,
+            "file-ack" => self.handle_file_ack(&value).await?,
+            "file-end" => self.handle_file_end(&value).await?,
+            "file-complete" => self.handle_file_complete(&value).await?,
+            "file-cancel" => self.handle_file_cancel(&value).await?,
+            "hangup" => self.fail("The remote device ended the Internet transfer session.").await,
             other => return Err(format!("Unsupported Internet data-channel message: {other}")),
         }
         Ok(())
     }
 
-    async fn handle_binary_message(&self, _bytes: Vec<u8>) -> Result<(), String> {
-        Err("Unexpected binary data arrived before a file transfer was accepted.".to_owned())
+    async fn handle_binary_message(&self, bytes: Vec<u8>) -> Result<(), String> {
+        let pending = {
+            let mut state = self.state.lock().await;
+            state.pending_chunk.take()
+                .ok_or_else(|| "File bytes arrived without a chunk header.".to_owned())?
+        };
+        let transfer = {
+            let state = self.state.lock().await;
+            let incoming = state.incoming.as_ref()
+                .filter(|item| item.transfer_id == pending.transfer_id)
+                .ok_or_else(|| "File bytes arrived without an accepted incoming transfer.".to_owned())?;
+            if bytes.len() != pending.length || pending.offset != incoming.offset {
+                return Err("The received file chunk is truncated or out of order.".to_owned());
+            }
+            IncomingTransfer {
+                transfer_id: incoming.transfer_id.clone(),
+                file_name: incoming.file_name.clone(),
+                size: incoming.size,
+                sha256: incoming.sha256.clone(),
+                handle_id: incoming.handle_id.clone(),
+                offset: incoming.offset,
+                acknowledged_offset: incoming.acknowledged_offset,
+            }
+        };
+        let write = {
+            let store = self.receive_store.lock()
+                .map_err(|_| "Internet receive storage state is poisoned.".to_owned())?;
+            store.as_ref()
+                .ok_or_else(|| "Internet receive storage is not initialized.".to_owned())?
+                .write(&transfer.handle_id, pending.offset, &bytes)?
+        };
+        let should_ack = write.next_offset.saturating_sub(transfer.acknowledged_offset) >= INTERNET_WINDOW_BYTES
+            || write.next_offset == transfer.size;
+        {
+            let mut state = self.state.lock().await;
+            let active = state.incoming.as_mut()
+                .filter(|item| item.transfer_id == transfer.transfer_id)
+                .ok_or_else(|| "The incoming transfer was cancelled while receiving data.".to_owned())?;
+            active.offset = write.next_offset;
+            if should_ack {
+                active.acknowledged_offset = write.next_offset;
+            }
+        }
+        self.emit_transfer_progress(
+            &transfer.transfer_id, &transfer.file_name, "RECEIVING",
+            write.next_offset, transfer.size, "TRANSFERRING",
+            "Receiving file from the remote peer.",
+        );
+        if should_ack {
+            self.send_control(json!({
+                "type": "file-ack",
+                "transferId": transfer.transfer_id,
+                "nextOffset": write.next_offset,
+            })).await?;
+        }
+        Ok(())
     }
+
+    async fn handle_file_offer(&self, value: &Value) -> Result<(), String> {
+        if !self.is_secure().await {
+            return Err("Remote peer attempted file transfer before safety-code verification.".to_owned());
+        }
+        let transfer_id = value.get("transferId").and_then(Value::as_str).unwrap_or_default();
+        let file_name = value.get("fileName").and_then(Value::as_str).unwrap_or_default();
+        let Some(size) = value.get("size").and_then(Value::as_u64) else {
+            self.send_control(json!({ "type": "file-reject", "transferId": transfer_id })).await?;
+            self.emit_error("Rejected an Internet file offer with an invalid size.");
+            return Ok(());
+        };
+        let sha256 = value.get("sha256").and_then(Value::as_str).unwrap_or_default().to_ascii_lowercase();
+        if Uuid::parse_str(transfer_id).is_err()
+            || !crate::core::shared_directory::is_safe_file_name(file_name)
+            || size > MAX_INTERNET_FILE_BYTES
+            || sha256.len() != 64
+            || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            self.send_control(json!({ "type": "file-reject", "transferId": transfer_id })).await?;
+            self.emit_error("Rejected an Internet file offer with invalid metadata.");
+            return Ok(());
+        }
+        {
+            let state = self.state.lock().await;
+            if state.incoming.is_some() || state.incoming_offer.is_some() || state.outgoing.is_some() {
+                drop(state);
+                self.send_control(json!({ "type": "file-reject", "transferId": transfer_id })).await?;
+                return Ok(());
+            }
+        }
+        let identity = crate::core::internet_receive::InternetReceiveIdentity {
+            transfer_id: transfer_id.to_owned(),
+            file_name: file_name.to_owned(),
+            size,
+            sha256: sha256.clone(),
+        };
+        let resume_offset = {
+            let store = self.receive_store.lock()
+                .map_err(|_| "Internet receive storage state is poisoned.".to_owned())?;
+            match store.as_ref()
+                .ok_or_else(|| "Internet receive storage is not initialized.".to_owned())?
+                .inspect(&identity)
+            {
+                Ok(offset) => offset,
+                Err(error) => {
+                    drop(store);
+                    self.send_control(json!({ "type": "file-reject", "transferId": transfer_id })).await?;
+                    self.emit_error(&format!("The saved partial download could not be resumed: {error}"));
+                    return Ok(());
+                }
+            }
+        };
+        if resume_offset > size
+            || (resume_offset != size && resume_offset % INTERNET_CHUNK_BYTES as u64 != 0)
+        {
+            self.send_control(json!({ "type": "file-reject", "transferId": transfer_id })).await?;
+            self.emit_error("The saved Internet receive checkpoint has an invalid offset.");
+            return Ok(());
+        }
+        let offer = IncomingFileOffer {
+            transfer_id: transfer_id.to_owned(),
+            file_name: file_name.to_owned(),
+            size,
+            sha256,
+            resume_offset,
+        };
+        self.state.lock().await.incoming_offer = Some(offer.clone());
+        let _ = self.events.send(NativeInternetEvent {
+            name: "internetIncomingFileOffer".to_owned(),
+            payload: json!(offer),
+        });
+        self.emit_transfer_progress(
+            transfer_id, file_name, "RECEIVING", resume_offset, size, "OFFERED",
+            if resume_offset > 0 { "A saved partial transfer is available to resume." } else { "Waiting for you to accept the incoming file." },
+        );
+        Ok(())
+    }
+
+    async fn handle_file_accept(&self, value: &Value) -> Result<(), String> {
+        let transfer_id = value.get("transferId").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let next_offset = value.get("nextOffset").and_then(Value::as_u64)
+            .ok_or_else(|| "The recipient sent an invalid resume offset.".to_owned())?;
+        let (file_name, size) = {
+            let mut state = self.state.lock().await;
+            let transfer = state.outgoing.as_mut()
+                .filter(|item| item.transfer_id == transfer_id)
+                .ok_or_else(|| "The peer accepted an unknown outgoing file offer.".to_owned())?;
+            if next_offset < transfer.acknowledged_offset
+                || next_offset > transfer.size
+                || (next_offset != transfer.size && next_offset % INTERNET_CHUNK_BYTES as u64 != 0)
+                || (transfer.offset > 0 && next_offset > transfer.offset)
+            {
+                return Err("The recipient requested an invalid resume offset.".to_owned());
+            }
+            transfer.offset = transfer.offset.max(next_offset);
+            transfer.acknowledged_offset = transfer.acknowledged_offset.max(next_offset);
+            (transfer.file_name.clone(), transfer.size)
+        };
+        self.emit_transfer_progress(
+            &transfer_id, &file_name, "SENDING", next_offset, size,
+            "TRANSFERRING", "Sending file to the remote peer.",
+        );
+        self.pump_outgoing().await
+    }
+
+    async fn handle_file_reject(&self, value: &Value) -> Result<(), String> {
+        let transfer_id = value.get("transferId").and_then(Value::as_str).unwrap_or_default();
+        let transfer = {
+            let mut state = self.state.lock().await;
+            if state.outgoing.as_ref().is_some_and(|item| item.transfer_id == transfer_id) {
+                state.outgoing.take()
+            } else {
+                None
+            }
+        };
+        if let Some(transfer) = transfer {
+            self.emit_transfer_progress(
+                &transfer.transfer_id, &transfer.file_name, "SENDING",
+                transfer.acknowledged_offset, transfer.size, "FAILED",
+                "The recipient declined the file.",
+            );
+        }
+        Ok(())
+    }
+
+    async fn handle_file_chunk_header(&self, value: &Value) -> Result<(), String> {
+        let transfer_id = value.get("transferId").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let offset = value.get("offset").and_then(Value::as_u64)
+            .ok_or_else(|| "The remote peer sent an invalid file chunk offset.".to_owned())?;
+        let length = value.get("length").and_then(Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok())
+            .filter(|length| *length > 0 && *length <= INTERNET_CHUNK_BYTES)
+            .ok_or_else(|| "The remote peer sent an invalid file chunk length.".to_owned())?;
+        let mut state = self.state.lock().await;
+        let transfer = state.incoming.as_ref()
+            .filter(|item| item.transfer_id == transfer_id)
+            .ok_or_else(|| "The remote peer sent file bytes for an unaccepted transfer.".to_owned())?;
+        if state.pending_chunk.is_some()
+            || offset != transfer.offset
+            || offset.checked_add(length as u64).is_none_or(|end| end > transfer.size)
+        {
+            return Err("The remote peer sent an invalid or out-of-order file chunk header.".to_owned());
+        }
+        state.pending_chunk = Some(PendingChunk { transfer_id, offset, length });
+        Ok(())
+    }
+
+    async fn handle_file_ack(&self, value: &Value) -> Result<(), String> {
+        let transfer_id = value.get("transferId").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let next_offset = value.get("nextOffset").and_then(Value::as_u64)
+            .ok_or_else(|| "The remote peer sent an invalid file acknowledgement.".to_owned())?;
+        let (file_name, size) = {
+            let mut state = self.state.lock().await;
+            let transfer = state.outgoing.as_mut()
+                .filter(|item| item.transfer_id == transfer_id)
+                .ok_or_else(|| "The remote peer acknowledged an unknown transfer.".to_owned())?;
+            if next_offset < transfer.acknowledged_offset || next_offset > transfer.offset {
+                return Err("The remote peer acknowledged bytes that were not sent.".to_owned());
+            }
+            transfer.acknowledged_offset = next_offset;
+            (transfer.file_name.clone(), transfer.size)
+        };
+        self.emit_transfer_progress(
+            &transfer_id, &file_name, "SENDING", next_offset, size,
+            "TRANSFERRING", "Sending file to the remote peer.",
+        );
+        self.pump_outgoing().await
+    }
+
+    async fn handle_file_end(&self, value: &Value) -> Result<(), String> {
+        let transfer_id = value.get("transferId").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let transfer = {
+            let mut state = self.state.lock().await;
+            if state.pending_chunk.is_some() {
+                return Err("The remote peer ended the file while a chunk was pending.".to_owned());
+            }
+            let transfer = state.incoming.as_ref()
+                .filter(|item| item.transfer_id == transfer_id)
+                .ok_or_else(|| "The remote peer ended an unknown incoming transfer.".to_owned())?;
+            if transfer.offset != transfer.size {
+                return Err("The remote peer ended the transfer before all bytes arrived.".to_owned());
+            }
+            state.incoming.take().expect("incoming transfer was checked")
+        };
+        let completed = {
+            let store = self.receive_store.lock()
+                .map_err(|_| "Internet receive storage state is poisoned.".to_owned())?;
+            store.as_ref()
+                .ok_or_else(|| "Internet receive storage is not initialized.".to_owned())?
+                .complete(&transfer.handle_id, &transfer.sha256)?
+        };
+        self.send_control(json!({
+            "type": "file-complete",
+            "transferId": transfer.transfer_id,
+        })).await?;
+        self.emit_transfer_progress(
+            &transfer.transfer_id, &completed.0, "RECEIVING",
+            completed.1, completed.1, "COMPLETED",
+            "File received and SHA-256 verified.",
+        );
+        let _ = self.events.send(NativeInternetEvent {
+            name: "internetIncomingFileOffer".to_owned(),
+            payload: Value::Null,
+        });
+        Ok(())
+    }
+
+    async fn handle_file_complete(&self, value: &Value) -> Result<(), String> {
+        let transfer_id = value.get("transferId").and_then(Value::as_str).unwrap_or_default();
+        let transfer = {
+            let mut state = self.state.lock().await;
+            let transfer = state.outgoing.as_ref()
+                .filter(|item| item.transfer_id == transfer_id)
+                .ok_or_else(|| "The remote peer completed an unknown outgoing transfer.".to_owned())?;
+            if transfer.acknowledged_offset != transfer.size {
+                return Err("The remote peer reported completion before all bytes were acknowledged.".to_owned());
+            }
+            state.outgoing.take().expect("outgoing transfer was checked")
+        };
+        self.emit_transfer_progress(
+            &transfer.transfer_id, &transfer.file_name, "SENDING",
+            transfer.size, transfer.size, "COMPLETED",
+            "Recipient verified the file SHA-256.",
+        );
+        Ok(())
+    }
+
+    async fn handle_file_cancel(&self, value: &Value) -> Result<(), String> {
+        let transfer_id = value.get("transferId").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let (outgoing, incoming, offer) = {
+            let mut state = self.state.lock().await;
+            let outgoing = if state.outgoing.as_ref().is_some_and(|item| item.transfer_id == transfer_id) {
+                state.outgoing.take()
+            } else { None };
+            let incoming = if state.incoming.as_ref().is_some_and(|item| item.transfer_id == transfer_id) {
+                state.incoming.take()
+            } else { None };
+            let offer = if state.incoming_offer.as_ref().is_some_and(|item| item.transfer_id == transfer_id) {
+                state.incoming_offer.take()
+            } else { None };
+            state.pending_chunk = None;
+            (outgoing, incoming, offer)
+        };
+        if let Some(transfer) = outgoing {
+            self.emit_transfer_progress(
+                &transfer.transfer_id, &transfer.file_name, "SENDING",
+                transfer.acknowledged_offset, transfer.size, "CANCELLED",
+                "The remote peer cancelled the transfer.",
+            );
+        }
+        if let Some(transfer) = incoming {
+            let store = self.receive_store.lock()
+                .map_err(|_| "Internet receive storage state is poisoned.".to_owned())?;
+            if let Some(store) = store.as_ref() { store.abort(&transfer.handle_id)?; }
+            self.emit_transfer_progress(
+                &transfer.transfer_id, &transfer.file_name, "RECEIVING",
+                transfer.offset, transfer.size, "CANCELLED",
+                "The remote peer cancelled the transfer.",
+            );
+        }
+        if let Some(offer) = offer {
+            self.emit_transfer_progress(
+                &offer.transfer_id, &offer.file_name, "RECEIVING",
+                offer.resume_offset, offer.size, "CANCELLED",
+                "The remote peer cancelled the incoming offer.",
+            );
+        }
+        let _ = self.events.send(NativeInternetEvent {
+            name: "internetIncomingFileOffer".to_owned(),
+            payload: Value::Null,
+        });
+        Ok(())
+    }
+
+    async fn pump_outgoing(&self) -> Result<(), String> {
+        {
+            let mut state = self.state.lock().await;
+            if !state.snapshot.secure || state.closed {
+                return Err("The Internet session is not securely connected.".to_owned());
+            }
+            let transfer = state.outgoing.as_mut()
+                .ok_or_else(|| "There is no outgoing Internet transfer.".to_owned())?;
+            if transfer.pumping { return Ok(()); }
+            transfer.pumping = true;
+        }
+
+        loop {
+            enum PumpAction {
+                Chunk { id: String, name: String, size: u64, offset: u64, channel: Arc<dyn DataChannel> },
+                End { id: String, channel: Arc<dyn DataChannel> },
+                Stop,
+            }
+            let action = {
+                let mut state = self.state.lock().await;
+                let Some(channel) = state.channel.clone() else {
+                    if let Some(transfer) = state.outgoing.as_mut() { transfer.pumping = false; }
+                    return Err("The WebRTC data channel is not open.".to_owned());
+                };
+                let Some(transfer) = state.outgoing.as_mut() else { return Ok(()); };
+                if transfer.offset.saturating_sub(transfer.acknowledged_offset) >= INTERNET_WINDOW_BYTES {
+                    transfer.pumping = false;
+                    PumpAction::Stop
+                } else if transfer.offset == transfer.size {
+                    if transfer.acknowledged_offset == transfer.size && !transfer.end_sent {
+                        transfer.end_sent = true;
+                        transfer.pumping = false;
+                        PumpAction::End { id: transfer.transfer_id.clone(), channel }
+                    } else {
+                        transfer.pumping = false;
+                        PumpAction::Stop
+                    }
+                } else {
+                    PumpAction::Chunk {
+                        id: transfer.transfer_id.clone(),
+                        name: transfer.file_name.clone(),
+                        size: transfer.size,
+                        offset: transfer.offset,
+                        channel,
+                    }
+                }
+            };
+            match action {
+                PumpAction::Stop => return Ok(()),
+                PumpAction::End { id, channel } => {
+                    channel.send_text(&json!({ "type": "file-end", "transferId": id }).to_string()).await
+                        .map_err(|error| format!("Could not finish the outgoing Internet transfer: {error}"))?;
+                    return Ok(());
+                }
+                PumpAction::Chunk { id, name, size, offset, channel } => {
+                    let length = (size - offset).min(INTERNET_CHUNK_BYTES as u64) as usize;
+                    let chunk = match self.shared_directory.read().await.read_file_range(&name, offset, length) {
+                        Ok(bytes) if bytes.len() == length => bytes,
+                        Ok(_) => {
+                            if let Some(transfer) = self.state.lock().await.outgoing.as_mut() { transfer.pumping = false; }
+                            return Err("The shared file returned a short chunk during Internet transfer.".to_owned());
+                        }
+                        Err(error) => {
+                            if let Some(transfer) = self.state.lock().await.outgoing.as_mut() { transfer.pumping = false; }
+                            return Err(error);
+                        }
+                    };
+                    let header = json!({
+                        "type": "file-chunk",
+                        "transferId": id,
+                        "offset": offset,
+                        "length": length,
+                    });
+                    if let Err(error) = channel.send_text(&header.to_string()).await {
+                        if let Some(transfer) = self.state.lock().await.outgoing.as_mut() { transfer.pumping = false; }
+                        return Err(format!("Could not send the Internet file chunk header: {error}"));
+                    }
+                    if let Err(error) = channel.send(BytesMut::from(chunk.as_slice())).await {
+                        if let Some(transfer) = self.state.lock().await.outgoing.as_mut() { transfer.pumping = false; }
+                        return Err(format!("Could not send Internet file bytes: {error}"));
+                    }
+                    let mut state = self.state.lock().await;
+                    match state.outgoing.as_mut().filter(|transfer| transfer.transfer_id == id && transfer.offset == offset) {
+                        Some(transfer) => transfer.offset = transfer.offset.saturating_add(length as u64),
+                        None => return Ok(()),
+                    }
+                    drop(state);
+                    self.emit_transfer_progress(
+                        &id, &name, "SENDING", offset + length as u64,
+                        size, "TRANSFERRING", "Sending file to the remote peer.",
+                    );
+                }
+            }
+        }
+    }
+
+    async fn send_control(&self, message: Value) -> Result<(), String> {
+        let channel = {
+            let state = self.state.lock().await;
+            if !state.snapshot.secure {
+                return Err("Both devices must confirm the matching DTLS safety code first.".to_owned());
+            }
+            state.channel.clone()
+                .ok_or_else(|| "The secure WebRTC data channel is not open.".to_owned())?
+        };
+        channel.send_text(&message.to_string()).await
+            .map_err(|error| format!("Could not send Internet transfer control data: {error}"))
+    }
+
+    async fn is_secure(&self) -> bool {
+        self.state.lock().await.snapshot.secure
+    }
+
+    fn emit_transfer_progress(
+        &self,
+        transfer_id: &str,
+        file_name: &str,
+        direction: &str,
+        transferred_bytes: u64,
+        total_bytes: u64,
+        status: &str,
+        detail: &str,
+    ) {
+        let _ = self.events.send(NativeInternetEvent {
+            name: "internetTransferProgress".to_owned(),
+            payload: json!({
+                "transferId": transfer_id,
+                "fileName": file_name,
+                "direction": direction,
+                "transferredBytes": transferred_bytes,
+                "totalBytes": total_bytes,
+                "status": status,
+                "detail": detail,
+            }),
+        });
+    }
+
+    pub async fn send_file(&self, file_name: &str) -> Result<(), String> {
+        if !self.is_secure().await {
+            return Err("Both devices must confirm the matching safety code first.".to_owned());
+        }
+        {
+            let state = self.state.lock().await;
+            if state.outgoing.is_some() || state.incoming.is_some() || state.incoming_offer.is_some() {
+                return Err("Finish the current Internet transfer first.".to_owned());
+            }
+        }
+        let metadata = self.shared_directory.read().await.file_metadata(file_name)?;
+        if metadata.size > MAX_INTERNET_FILE_BYTES {
+            return Err("The selected file exceeds the 50 GiB Internet transfer limit.".to_owned());
+        }
+        let identity = format!(
+            "p2p-file-sharing-internet-resume-v1\\0{}\\0{}\\0{}",
+            metadata.file_name, metadata.size, metadata.sha256.to_ascii_lowercase()
+        );
+        let digest = Sha256::digest(identity.as_bytes());
+        let mut uuid_bytes = [0_u8; 16];
+        uuid_bytes.copy_from_slice(&digest[..16]);
+        uuid_bytes[6] = (uuid_bytes[6] & 0x0f) | 0x40;
+        uuid_bytes[8] = (uuid_bytes[8] & 0x3f) | 0x80;
+        let transfer_id = Uuid::from_bytes(uuid_bytes).to_string();
+        {
+            let mut state = self.state.lock().await;
+            if state.outgoing.is_some() || state.incoming.is_some() || state.incoming_offer.is_some() {
+                return Err("Another Internet transfer was started concurrently.".to_owned());
+            }
+            state.outgoing = Some(OutgoingTransfer {
+                transfer_id: transfer_id.clone(),
+                file_name: metadata.file_name.clone(),
+                size: metadata.size,
+                offset: 0,
+                acknowledged_offset: 0,
+                pumping: false,
+                end_sent: false,
+            });
+        }
+        self.emit_transfer_progress(
+            &transfer_id, &metadata.file_name, "SENDING", 0,
+            metadata.size, "OFFERED", "Waiting for the recipient to accept.",
+        );
+        if let Err(error) = self.send_control(json!({
+            "type": "file-offer",
+            "transferId": transfer_id,
+            "fileName": metadata.file_name,
+            "size": metadata.size,
+            "sha256": metadata.sha256,
+        })).await {
+            self.state.lock().await.outgoing = None;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub async fn accept_incoming_file(&self, target_path: &str) -> Result<crate::core::internet_receive::InternetReceiveHandle, String> {
+        if !self.is_secure().await {
+            return Err("Both devices must confirm the matching safety code first.".to_owned());
+        }
+        let offer = self.state.lock().await.incoming_offer.clone()
+            .ok_or_else(|| "There is no incoming Internet file offer to accept.".to_owned())?;
+        let identity = crate::core::internet_receive::InternetReceiveIdentity {
+            transfer_id: offer.transfer_id.clone(),
+            file_name: offer.file_name.clone(),
+            size: offer.size,
+            sha256: offer.sha256.clone(),
+        };
+        let handle = {
+            let store = self.receive_store.lock()
+                .map_err(|_| "Internet receive storage state is poisoned.".to_owned())?;
+            store.as_ref()
+                .ok_or_else(|| "Internet receive storage is not initialized.".to_owned())?
+                .begin(identity, target_path)?
+        };
+        {
+            let mut state = self.state.lock().await;
+            if state.incoming_offer.as_ref().is_none_or(|current| current.transfer_id != offer.transfer_id) {
+                drop(state);
+                let store = self.receive_store.lock()
+                    .map_err(|_| "Internet receive storage state is poisoned.".to_owned())?;
+                if let Some(store) = store.as_ref() { store.suspend(&handle.handle_id)?; }
+                return Err("The incoming file offer changed before it could be accepted.".to_owned());
+            }
+            state.incoming_offer = None;
+            state.incoming = Some(IncomingTransfer {
+                transfer_id: offer.transfer_id.clone(),
+                file_name: handle.file_name.clone(),
+                size: offer.size,
+                sha256: offer.sha256.clone(),
+                handle_id: handle.handle_id.clone(),
+                offset: handle.offset,
+                acknowledged_offset: handle.offset,
+            });
+        }
+        let _ = self.events.send(NativeInternetEvent {
+            name: "internetIncomingFileOffer".to_owned(),
+            payload: Value::Null,
+        });
+        self.emit_transfer_progress(
+            &offer.transfer_id, &handle.file_name, "RECEIVING",
+            handle.offset, offer.size, "TRANSFERRING",
+            if handle.offset > 0 { "Resuming from a durable checkpoint saved by an earlier session." } else { "Receiving file from the remote peer." },
+        );
+        if let Err(error) = self.send_control(json!({
+            "type": "file-accept",
+            "transferId": offer.transfer_id,
+            "nextOffset": handle.offset,
+        })).await {
+            let _ = self.receive_store.lock().map_err(|_| "Internet receive storage state is poisoned.".to_owned())?
+                .as_ref().ok_or_else(|| "Internet receive storage is not initialized.".to_owned())?
+                .suspend(&handle.handle_id);
+            self.state.lock().await.incoming = None;
+            return Err(error);
+        }
+        Ok(handle)
+    }
+
+    pub async fn reject_incoming_file(&self) -> Result<(), String> {
+        let offer = self.state.lock().await.incoming_offer.take();
+        if let Some(offer) = offer {
+            self.send_control(json!({
+                "type": "file-reject",
+                "transferId": offer.transfer_id,
+            })).await?;
+            self.emit_transfer_progress(
+                &offer.transfer_id, &offer.file_name, "RECEIVING",
+                offer.resume_offset, offer.size, "CANCELLED",
+                "Incoming file offer declined.",
+            );
+            let _ = self.events.send(NativeInternetEvent {
+                name: "internetIncomingFileOffer".to_owned(),
+                payload: Value::Null,
+            });
+        }
+        Ok(())
+    }
+
+    pub async fn cancel_transfer(&self) -> Result<(), String> {
+        let (outgoing, incoming, offer) = {
+            let mut state = self.state.lock().await;
+            (state.outgoing.take(), state.incoming.take(), state.incoming_offer.take())
+        };
+        if let Some(transfer) = outgoing {
+            let _ = self.send_control(json!({
+                "type": "file-cancel",
+                "transferId": transfer.transfer_id,
+            })).await;
+            self.emit_transfer_progress(
+                &transfer.transfer_id, &transfer.file_name, "SENDING",
+                transfer.acknowledged_offset, transfer.size, "CANCELLED",
+                "Outgoing transfer cancelled.",
+            );
+            return Ok(());
+        }
+        if let Some(transfer) = incoming {
+            {
+                let store = self.receive_store.lock()
+                    .map_err(|_| "Internet receive storage state is poisoned.".to_owned())?;
+                if let Some(store) = store.as_ref() { store.abort(&transfer.handle_id)?; }
+            }
+            let _ = self.send_control(json!({
+                "type": "file-cancel",
+                "transferId": transfer.transfer_id,
+            })).await;
+            self.emit_transfer_progress(
+                &transfer.transfer_id, &transfer.file_name, "RECEIVING",
+                transfer.offset, transfer.size, "CANCELLED",
+                "Incoming transfer cancelled.",
+            );
+            return Ok(());
+        }
+        if let Some(offer) = offer {
+            self.send_control(json!({
+                "type": "file-reject",
+                "transferId": offer.transfer_id,
+            })).await?;
+            self.emit_transfer_progress(
+                &offer.transfer_id, &offer.file_name, "RECEIVING",
+                offer.resume_offset, offer.size, "CANCELLED",
+                "Incoming file offer declined.",
+            );
+            let _ = self.events.send(NativeInternetEvent {
+                name: "internetIncomingFileOffer".to_owned(),
+                payload: Value::Null,
+            });
+        }
+        Ok(())
+    }
+
+
 
     async fn on_connection_state(&self, connection_state: RTCPeerConnectionState) {
         match connection_state {
