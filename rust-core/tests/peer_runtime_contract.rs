@@ -1,0 +1,151 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use p2p_core::model::ConnectionStatus;
+use p2p_core::peer::{PeerSecurityContext, PeerService};
+use uuid::Uuid;
+
+struct TestDirectory(PathBuf);
+
+impl TestDirectory {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("p2p-peer-runtime-{}", Uuid::new_v4()));
+        fs::create_dir_all(&path).expect("create temporary test directory");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn child(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
+    let temp = TestDirectory::new();
+    let first_security = Arc::new(
+        PeerSecurityContext::new(temp.child("first-security"))
+            .expect("create first persistent peer identity"),
+    );
+    let second_security = Arc::new(
+        PeerSecurityContext::new(temp.child("second-security"))
+            .expect("create second persistent peer identity"),
+    );
+
+    let first = PeerService::with_security(Uuid::new_v4(), Arc::clone(&first_security));
+    let second = PeerService::with_security(Uuid::new_v4(), Arc::clone(&second_security));
+
+    first
+        .trust_peer_fingerprint(second.get_security_snapshot().local_fingerprint.as_str())
+        .expect("first peer trusts second certificate");
+    second
+        .trust_peer_fingerprint(first.get_security_snapshot().local_fingerprint.as_str())
+        .expect("second peer trusts first certificate");
+
+    let first_share = temp.child("first-share");
+    fs::create_dir(&first_share).unwrap();
+    fs::write(first_share.join("Report-Q4.pdf"), b"quarterly-report").unwrap();
+    fs::write(first_share.join("photo.png"), b"png-data").unwrap();
+    let nested = first_share.join("nested");
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join("hidden.txt"), b"not-shared").unwrap();
+
+    let first_started = first
+        .start_peer(Some("127.0.0.1"), 0)
+        .await
+        .expect("start first peer on an ephemeral port");
+    second
+        .start_peer(Some("127.0.0.1"), 0)
+        .await
+        .expect("start second peer on an ephemeral port");
+    first
+        .set_shared_directory(first_share.to_str().unwrap())
+        .expect("configure first peer shared directory");
+
+    let remote = second
+        .connect_peer("127.0.0.1", first_started.port)
+        .await
+        .expect("perform TCP, TLS 1.3 and protocol-v1 handshake");
+    assert_eq!(remote.peer_id, first.peer_id());
+    assert_eq!(remote.status, ConnectionStatus::Connected);
+
+    wait_for_peer_status(&first, second.peer_id(), ConnectionStatus::Connected).await;
+
+    let files = second
+        .list_remote_files(first.peer_id())
+        .await
+        .expect("request remote file list");
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().any(|file| file.file_name == "Report-Q4.pdf"));
+    assert!(!files.iter().any(|file| file.file_name == "hidden.txt"));
+
+    let metadata = second
+        .request_file_info(first.peer_id(), "Report-Q4.pdf")
+        .await
+        .expect("request full-file metadata");
+    assert_eq!(metadata["fileName"], "Report-Q4.pdf");
+    assert_eq!(metadata["size"], 16);
+    assert_eq!(
+        metadata["sha256"],
+        "628e535b0d00f3f6b63e4c0ff710fd79bdfd8dc327e8717119de98ec1b89df06"
+    );
+
+    let search = second
+        .search_files(Some("REPORT"), None)
+        .await
+        .expect("search all connected peers");
+    assert_eq!(search.results.len(), 1);
+    assert_eq!(search.results[0].file_name, "Report-Q4.pdf");
+    assert!(search.errors.is_empty());
+
+    second
+        .disconnect_peer(first.peer_id())
+        .await
+        .expect("disconnect remote peer");
+    wait_for_peer_status(&first, second.peer_id(), ConnectionStatus::Disconnected).await;
+
+    second.close().await.unwrap();
+    first.close().await.unwrap();
+}
+
+async fn wait_for_peer_status(
+    service: &PeerService,
+    peer_id: Uuid,
+    expected: ConnectionStatus,
+) {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if service
+                .list_peers()
+                .await
+                .iter()
+                .any(|peer| peer.peer_id == peer_id && peer.status == expected)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("remote peer did not reach the expected connection state");
+}
+
+#[test]
+fn fingerprint_normalization_accepts_java_compatible_separators() {
+    let raw = "aa-bb".to_owned() + &"cc".repeat(29) + "dd";
+    let normalized = PeerSecurityContext::normalize_fingerprint(&raw).unwrap();
+    assert_eq!(normalized.len(), 95);
+    assert!(normalized.starts_with("AA:BB:CC:CC"));
+    assert!(PeerSecurityContext::normalize_fingerprint("not-a-fingerprint").is_err());
+}

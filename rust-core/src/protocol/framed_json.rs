@@ -7,26 +7,22 @@ use super::ProtocolFrame;
 /// Maximum encoded JSON frame size, excluding the terminating LF byte.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 
-/// Asynchronous newline-delimited JSON channel.
-///
-/// The reader is buffered independently from the writer so the peer runtime can
-/// run one read loop while multiple tasks share serialized writes through the
-/// internal mutex.
-pub struct FramedJsonChannel<R, W> {
+/// Read half of an asynchronous newline-delimited JSON channel.
+pub struct FramedJsonReader<R> {
     reader: R,
+}
+
+/// Write half of an asynchronous newline-delimited JSON channel.
+pub struct FramedJsonWriter<W> {
     writer: Mutex<W>,
 }
 
-impl<R, W> FramedJsonChannel<R, W>
+impl<R> FramedJsonReader<R>
 where
     R: AsyncBufRead + Unpin,
-    W: AsyncWrite + Unpin,
 {
-    pub fn new(reader: R, writer: W) -> Self {
-        Self {
-            reader,
-            writer: Mutex::new(writer),
-        }
+    pub fn new(reader: R) -> Self {
+        Self { reader }
     }
 
     /// Reads one complete JSON object. Returns None only when EOF occurs
@@ -45,24 +41,6 @@ where
             ));
         }
         Ok(Some(value))
-    }
-
-    /// Writes one JSON value followed by LF and flushes it atomically with
-    /// respect to other concurrent writers on this channel.
-    pub async fn write_json(&self, value: &ProtocolFrame) -> io::Result<()> {
-        let bytes = serde_json::to_vec(value)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        if bytes.len() > MAX_FRAME_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Protocol frame exceeds {MAX_FRAME_BYTES} bytes."),
-            ));
-        }
-
-        let mut writer = self.writer.lock().await;
-        writer.write_all(&bytes).await?;
-        writer.write_all(b"\n").await?;
-        writer.flush().await
     }
 
     async fn read_frame(&mut self) -> io::Result<Option<String>> {
@@ -98,6 +76,69 @@ where
             bytes.extend_from_slice(buffer);
             self.reader.consume(consumed);
         }
+    }
+}
+
+impl<W> FramedJsonWriter<W>
+where
+    W: AsyncWrite + Unpin,
+{
+    pub fn new(writer: W) -> Self {
+        Self {
+            writer: Mutex::new(writer),
+        }
+    }
+
+    /// Writes one JSON value followed by LF and flushes it atomically with
+    /// respect to other concurrent writers on this channel.
+    pub async fn write_json(&self, value: &ProtocolFrame) -> io::Result<()> {
+        let bytes = serde_json::to_vec(value)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        if bytes.len() > MAX_FRAME_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Protocol frame exceeds {MAX_FRAME_BYTES} bytes."),
+            ));
+        }
+
+        let mut writer = self.writer.lock().await;
+        writer.write_all(&bytes).await?;
+        writer.write_all(b"\n").await?;
+        writer.flush().await
+    }
+}
+
+/// Asynchronous newline-delimited JSON channel.
+///
+/// The reader and writer can be split after a handshake: one task owns the
+/// reader while any number of tasks share serialized writes.
+pub struct FramedJsonChannel<R, W> {
+    reader: FramedJsonReader<R>,
+    writer: FramedJsonWriter<W>,
+}
+
+impl<R, W> FramedJsonChannel<R, W>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    pub fn new(reader: R, writer: W) -> Self {
+        Self {
+            reader: FramedJsonReader::new(reader),
+            writer: FramedJsonWriter::new(writer),
+        }
+    }
+
+    pub async fn read_json(&mut self) -> io::Result<Option<ProtocolFrame>> {
+        self.reader.read_json().await
+    }
+
+    pub async fn write_json(&self, value: &ProtocolFrame) -> io::Result<()> {
+        self.writer.write_json(value).await
+    }
+
+    pub fn into_split(self) -> (FramedJsonReader<R>, FramedJsonWriter<W>) {
+        (self.reader, self.writer)
     }
 }
 

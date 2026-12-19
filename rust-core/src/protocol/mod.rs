@@ -5,7 +5,9 @@ mod framed_json;
 mod peer_protocol;
 
 pub use error::ProtocolError;
-pub use framed_json::{FramedJsonChannel, MAX_FRAME_BYTES};
+pub use framed_json::{
+    FramedJsonChannel, FramedJsonReader, FramedJsonWriter, MAX_FRAME_BYTES,
+};
 pub use peer_protocol::{
     CANCEL_TRANSFER, CLOSE_ACKNOWLEDGED, CLOSE_CONNECTION, FILE_CHUNK, FILE_END,
     HANDSHAKE, HANDSHAKE_ACCEPTED, HANDSHAKE_REJECTED, HandshakeInfo, PeerProtocol,
