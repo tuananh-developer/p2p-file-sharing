@@ -400,6 +400,16 @@ export class RendezvousRoom {
     room.members = room.members.filter(member => member.peerId !== peer);
     const remaining = room.members[0]?.peerId;
     if (remaining) {
+      // Once a member leaves, there is no active two-peer transfer to renew.
+      // Keep the room briefly so the remaining peer can receive peer-left,
+      // but do not retain an otherwise dead room for the full active lease.
+      const configuredTtl = Number(this.env.ROOM_TTL_MS ?? ROOM_TTL);
+      const inviteTtl = Number.isSafeInteger(configuredTtl) && configuredTtl > 0
+        ? configuredTtl
+        : ROOM_TTL;
+      room.expiresAt = Math.min(room.expiresAt, Date.now() + inviteTtl);
+      await this.storage.put("room", room);
+      await this.storage.setAlarm(room.expiresAt);
       await this.append(room, { fromPeerId: peer, toPeerId: remaining, type: "peer-left", payload: {} });
     } else {
       await this.expire();
