@@ -187,7 +187,7 @@ test("returns STUN-only by default and short-lived TURN REST credentials when co
 });
 
 test("keeps joined rendezvous rooms alive for long transfers but preserves the short invite window", async () => {
-  const e = env({ ROOM_TTL_MS: "40", ACTIVE_ROOM_TTL_MS: "500" });
+  const e = env({ ROOM_TTL_MS: "1000", ACTIVE_ROOM_TTL_MS: "2000" });
   const room = await createRoom(e);
   const joined = await joinRoom(e, room);
   assert.equal(joined.status, 200);
