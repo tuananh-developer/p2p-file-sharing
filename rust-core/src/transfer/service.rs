@@ -83,14 +83,14 @@ impl TransferService {
         candidate_peer_ids: &[Uuid],
         manifest_path: &Path,
     ) -> Result<TransferResult, TransferError> {
-        self.resume_download_with_progress(candidate_peer_ids, manifest_path, Arc::new(|_| {})).await
+        self.resume_download_with_progress(candidate_peer_ids, manifest_path, Arc::new(|_, _, _| {})).await
     }
 
     pub async fn resume_download_with_progress(
         &self,
         candidate_peer_ids: &[Uuid],
         manifest_path: &Path,
-        on_range_completed: Arc<dyn Fn(u64) + Send + Sync>,
+        on_range_completed: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
     ) -> Result<TransferResult, TransferError> {
         if candidate_peer_ids.is_empty() || candidate_peer_ids.len() > 16 {
             return Err(TransferError::new("INVALID_ARGUMENT", "Between 1 and 16 source peers are required."));
@@ -133,7 +133,7 @@ impl TransferService {
         )?;
         let completed_bytes = manifest.completed_bytes();
         if completed_bytes > 0 {
-            on_range_completed(completed_bytes);
+            on_range_completed(completed_bytes, manifest.total_bytes, manifest.completed_chunks());
         }
         let completed: Vec<usize> = manifest.chunk_hashes.iter().enumerate()
             .filter_map(|(index, hash)| hash.as_ref().map(|_| index))
@@ -213,7 +213,7 @@ impl TransferService {
         candidate_peer_ids: &[Uuid],
         file_name: &str,
         destination_directory: &Path,
-        on_range_completed: Arc<dyn Fn(u64) + Send + Sync>,
+        on_range_completed: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
     ) -> Result<TransferResult, TransferError> {
         if candidate_peer_ids.is_empty() || candidate_peer_ids.len() > 16 || !safe_name(file_name) {
             return Err(TransferError::new(
@@ -359,9 +359,10 @@ async fn download_one_range(
     destination: Arc<Mutex<DestinationReservation>>,
     manifest: Arc<Mutex<ResumeManifest>>,
     manifest_path: PathBuf,
-    on_range_completed: Arc<dyn Fn(u64) + Send + Sync>,
+    on_range_completed: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
 ) -> Result<usize, TransferError> {
     let mut last_error = None;
+    let total_bytes = manifest.lock().map_err(|_| TransferError::new("TRANSFER_INTERNAL", "Resume manifest lock was poisoned."))?.total_bytes;
     for peer_id in peer_order {
         let mut bytes = Vec::with_capacity(range.length as usize);
         let (file_name, total_bytes, sha256) = {
@@ -396,7 +397,7 @@ async fn download_one_range(
                     state.chunk_hashes[range.index] = Some(hash);
                     ResumeManifestStore::save(&manifest_path, &state)?;
                 }
-                on_range_completed(range.length);
+                on_range_completed(range.length, total_bytes, 1);
                 return Ok(range.index);
             }
             Ok(()) => last_error = Some(TransferError::new(
