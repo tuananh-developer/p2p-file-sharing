@@ -188,11 +188,12 @@ impl TransferService {
             let manifest = Arc::clone(&manifest);
             let peers_for_range = rotate_peers(&matching, range.peer_id);
             let manifest_path = manifest_path.to_path_buf();
+            let range_cancellation = cancellation.clone();
             running.spawn(async move {
                 download_one_range(
                     service, range, peers_for_range, destination, manifest, manifest_path,
                     progress,
-                    cancellation.clone(),
+                    range_cancellation,
                 ).await
             });
             if running.len() >= MAX_PARALLEL_RANGES {
@@ -378,6 +379,7 @@ impl TransferService {
             let manifest = Arc::clone(&manifest);
             let peers_for_range = rotate_peers(&source_peers, range.peer_id);
             let manifest_path = manifest_path.clone();
+            let range_cancellation = cancellation.clone();
             running.spawn(async move {
                 download_one_range(
                     service,
