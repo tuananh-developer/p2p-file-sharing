@@ -83,6 +83,15 @@ impl TransferService {
         candidate_peer_ids: &[Uuid],
         manifest_path: &Path,
     ) -> Result<TransferResult, TransferError> {
+        self.resume_download_with_progress(candidate_peer_ids, manifest_path, Arc::new(|_| {})).await
+    }
+
+    pub async fn resume_download_with_progress(
+        &self,
+        candidate_peer_ids: &[Uuid],
+        manifest_path: &Path,
+        on_range_completed: Arc<dyn Fn(u64) + Send + Sync>,
+    ) -> Result<TransferResult, TransferError> {
         if candidate_peer_ids.is_empty() || candidate_peer_ids.len() > 16 {
             return Err(TransferError::new("INVALID_ARGUMENT", "Between 1 and 16 source peers are required."));
         }
@@ -122,6 +131,10 @@ impl TransferService {
             manifest.total_bytes,
             &manifest.sha256,
         )?;
+        let completed_bytes = manifest.completed_bytes();
+        if completed_bytes > 0 {
+            on_range_completed(completed_bytes);
+        }
         let completed: Vec<usize> = manifest.chunk_hashes.iter().enumerate()
             .filter_map(|(index, hash)| hash.as_ref().map(|_| index))
             .collect();
@@ -147,7 +160,10 @@ impl TransferService {
             let peers_for_range = rotate_peers(&matching, range.peer_id);
             let manifest_path = manifest_path.to_path_buf();
             running.spawn(async move {
-                download_one_range(service, range, peers_for_range, destination, manifest, manifest_path).await
+                download_one_range(
+                    service, range, peers_for_range, destination, manifest, manifest_path,
+                    Arc::clone(&on_range_completed),
+                ).await
             });
             if running.len() >= MAX_PARALLEL_RANGES {
                 collect_range_result(&mut running, &mut scheduler).await?;
