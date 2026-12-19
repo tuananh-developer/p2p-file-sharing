@@ -637,7 +637,7 @@ function scheduleIceDiagnostics(
 export class InternetPeerSession implements InternetPeerSessionController {
   private readonly peerId: string;
   private readonly files: FileAdapter;
-  private readonly callbacks: Callbacks;
+  private readonly callbacks: InternetPeerSessionCallbacks;
   private serverUrl = "";
   private roomId = "";
   private roomSecret = "";

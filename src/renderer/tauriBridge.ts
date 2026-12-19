@@ -17,6 +17,7 @@ import type {
   InternetSessionSnapshot,
   InternetTransferProgress,
   InternetIncomingFileOffer,
+  InternetReceiveHandle,
 } from "../../electron/shared/contracts";
 
 interface DownloadedFileSnapshot {
