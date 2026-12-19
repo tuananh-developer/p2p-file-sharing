@@ -369,10 +369,12 @@ async fn internet_read_shared_file_chunk(
     handle_id: String,
     offset: u64,
     length: usize,
-) -> Result<Vec<u8>, String> {
+) -> Result<String, String> {
+    use base64::Engine;
     let store = Arc::clone(&state.internet);
-    tauri::async_runtime::spawn_blocking(move || store.read_shared_file_chunk(&handle_id, offset, length))
-        .await.map_err(|error| error.to_string())?
+    let bytes = tauri::async_runtime::spawn_blocking(move || store.read_shared_file_chunk(&handle_id, offset, length))
+        .await.map_err(|error| error.to_string())??;
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -412,8 +414,11 @@ async fn internet_write_received_chunk(
     state: State<'_, AppState>,
     handle_id: String,
     offset: u64,
-    chunk: Vec<u8>,
+    chunk_base64: String,
 ) -> Result<InternetReceiveWriteResult, String> {
+    use base64::Engine;
+    let chunk = base64::engine::general_purpose::STANDARD.decode(chunk_base64)
+        .map_err(|_| "The incoming file chunk is not valid base64.".to_owned())?;
     let store = Arc::clone(&state.internet);
     tauri::async_runtime::spawn_blocking(move || store.write_received_chunk(&handle_id, offset, &chunk))
         .await.map_err(|error| error.to_string())?
