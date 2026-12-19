@@ -244,7 +244,7 @@ pub fn get_internet_receive_resume_offset(
     sha256: String,
     state: State<'_, AppState>,
 ) -> Result<u64, String> {
-    let identity = core::internet_receive::InternetReceiveIdentity {
+    let identity = crate::core::internet_receive::InternetReceiveIdentity {
         transfer_id, file_name, size, sha256,
     };
     let guard = state.internet_receive.lock()
@@ -262,8 +262,8 @@ pub fn begin_internet_receive(
     sha256: String,
     target_path: String,
     state: State<'_, AppState>,
-) -> Result<core::internet_receive::InternetReceiveHandle, String> {
-    let identity = core::internet_receive::InternetReceiveIdentity {
+) -> Result<crate::core::internet_receive::InternetReceiveHandle, String> {
+    let identity = crate::core::internet_receive::InternetReceiveIdentity {
         transfer_id, file_name, size, sha256,
     };
     let guard = state.internet_receive.lock()
@@ -279,7 +279,7 @@ pub fn write_internet_receive_chunk(
     offset: u64,
     chunk: Vec<u8>,
     state: State<'_, AppState>,
-) -> Result<core::internet_receive::InternetReceiveWriteResult, String> {
+) -> Result<crate::core::internet_receive::InternetReceiveWriteResult, String> {
     let guard = state.internet_receive.lock()
         .map_err(|_| "Internet receive store state is poisoned.".to_owned())?;
     guard.as_ref()
