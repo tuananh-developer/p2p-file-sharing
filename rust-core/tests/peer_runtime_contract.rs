@@ -251,10 +251,9 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
     let resumable = pause_manager.list_resumable_downloads(&pause_directory).unwrap();
     assert_eq!(resumable.len(), 1);
     assert_eq!(resumable[0].task_id, queued.task_id);
-    let paused_manifest = ResumeManifestStore::manifest_path(&pause_directory.join("large.bin.part"));
     let resumed_task = pause_manager
-        .start_resume(&[first.peer_id()], &paused_manifest)
-        .expect("resume paused managed task");
+        .resume(queued.task_id, &[first.peer_id()], &pause_directory)
+        .expect("resume paused managed task by task ID");
     assert_eq!(resumed_task.task_id, queued.task_id);
     let completed = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
