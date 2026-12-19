@@ -98,7 +98,7 @@ impl TransferService {
                 "No connected source provides the requested file.",
             )));
         };
-        if candidates.get(1).is_some_and(|second| second.1.len() == source_peers.len()) {
+        if total_bytes > i64::MAX as u64 {\n            return Err(TransferError::new("FILE_TOO_LARGE", "The source file exceeds the supported protocol size."));\n        }\n        if candidates.get(1).is_some_and(|second| second.1.len() == source_peers.len()) {
             return Err(TransferError::new(
                 "SOURCE_CONFLICT",
                 "Connected peers disagree about the file and no source group has a clear majority.",
