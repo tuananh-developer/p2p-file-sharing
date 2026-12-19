@@ -8,7 +8,8 @@ const MAX_MESSAGES = 512;
 const MAX_SIGNAL_BYTES = 6 * 1024 * 1024;
 const MAX_MESSAGES_PER_MINUTE = 240;
 const MAX_ROOMS_PER_MINUTE = 10;
-const ROOM_TTL = 10 * 60 * 1000;
+const ROOM_TTL = 10 * 60 * 1000; // Unjoined invite window.
+const ACTIVE_ROOM_TTL = 24 * 60 * 60 * 1000; // Renewed while both peers poll.
 const MAX_POLL = 20_000;
 const encoder = new TextEncoder();
 
@@ -265,11 +266,13 @@ export class RendezvousRoom {
     if (typeof body.roomSecret !== "string" || !SECRET.test(body.roomSecret)) throw new HttpError(400, "INVALID_ROOM_SECRET", "A valid generated room secret is required.");
     const now = Date.now();
     const ttl = Number(this.env.ROOM_TTL_MS ?? ROOM_TTL);
+    const inviteExpiresAt = now + (Number.isSafeInteger(ttl) && ttl > 0 ? ttl : ROOM_TTL);
     const room = {
       roomId: body.roomId,
       secretHash: await hash(body.roomSecret),
       createdAt: now,
-      expiresAt: now + (Number.isSafeInteger(ttl) && ttl > 0 ? ttl : ROOM_TTL),
+      inviteExpiresAt,
+      expiresAt: inviteExpiresAt,
       members: [{ peerId: peer, joinedAt: now }],
       messages: [],
       messageBytes: 0,
@@ -278,7 +281,7 @@ export class RendezvousRoom {
     };
     await this.storage.put("room", room);
     await this.storage.setAlarm(room.expiresAt);
-    return json(201, { roomId: room.roomId, roomSecret: body.roomSecret, peerId: peer, expiresAt: room.expiresAt });
+    return json(201, { roomId: room.roomId, roomSecret: body.roomSecret, peerId: peer, expiresAt: room.inviteExpiresAt });
   }
 
   async room() {
@@ -286,6 +289,22 @@ export class RendezvousRoom {
     if (!room || room.expiresAt <= Date.now()) {
       if (room) await this.expire();
       throw new HttpError(404, "ROOM_NOT_FOUND", "Rendezvous room does not exist or has expired.");
+    }
+
+    // The bearer invite is intentionally short-lived, but an established
+    // DataChannel may carry a large file for hours. Once both peers have
+    // joined, their authenticated long-polls renew the rendezvous lease.
+    // A room with only its creator never gets this extension.
+    if (room.members.length === 2) {
+      const activeTtl = Number(this.env.ACTIVE_ROOM_TTL_MS ?? ACTIVE_ROOM_TTL);
+      const ttl = Number.isSafeInteger(activeTtl) && activeTtl > 0
+        ? activeTtl
+        : ACTIVE_ROOM_TTL;
+      if (room.expiresAt < Date.now() + ttl / 2) {
+        room.expiresAt = Date.now() + ttl;
+        await this.storage.put("room", room);
+        await this.storage.setAlarm(room.expiresAt);
+      }
     }
     return room;
   }
@@ -299,10 +318,17 @@ export class RendezvousRoom {
     const body = await readJson(request);
     const peer = peerId(body.peerId);
     if (!equal(await hash(bearer(request)), room.secretHash)) throw new HttpError(401, "UNAUTHORIZED", "Room token is invalid.");
+    if ((room.inviteExpiresAt ?? room.expiresAt) <= Date.now()) {
+      throw new HttpError(410, "INVITE_EXPIRED", "This invite is no longer valid.");
+    }
     const host = room.members[0]?.peerId;
     if (room.members.some(member => member.peerId === peer)) throw new HttpError(409, "PEER_ALREADY_JOINED", "This peer is already a room member.");
     if (room.members.length >= 2) throw new HttpError(409, "ROOM_FULL", "Rendezvous rooms support exactly two peers.");
     room.members.push({ peerId: peer, joinedAt: Date.now() });
+    const activeTtl = Number(this.env.ACTIVE_ROOM_TTL_MS ?? ACTIVE_ROOM_TTL);
+    room.expiresAt = Date.now() + (Number.isSafeInteger(activeTtl) && activeTtl > 0 ? activeTtl : ACTIVE_ROOM_TTL);
+    await this.storage.put("room", room);
+    await this.storage.setAlarm(room.expiresAt);
     await this.append(room, { fromPeerId: peer, toPeerId: host, type: "peer-joined", payload: {} });
     return json(200, { roomId: room.roomId, peerId: peer, otherPeerId: host, expiresAt: room.expiresAt });
   }
