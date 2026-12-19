@@ -209,6 +209,27 @@ impl ResumeManifestStore {
         }
         Ok(repaired)
     }
+
+    /// Read only the task identity from a manifest file. This is intentionally
+    /// less strict than load_and_verify and is used only to clean up a cancelled
+    /// task's own corrupt resume metadata and partial file.
+    pub fn task_id_from_file(path: &Path) -> Result<Uuid, TransferError> {
+        let metadata = fs::symlink_metadata(path)
+            .map_err(|error| TransferError::with_cause("RESUME_METADATA_INVALID", "Resume manifest is unavailable.", error))?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(TransferError::new("RESUME_METADATA_INVALID", "Resume manifest is not a regular file."));
+        }
+        let mut text = String::new();
+        File::open(path)
+            .and_then(|mut file| file.read_to_string(&mut text))
+            .map_err(|error| TransferError::with_cause("RESUME_METADATA_INVALID", "Could not read resume metadata.", error))?;
+        let properties = parse_properties(&text)?;
+        let task_id = properties.get("taskId")
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| TransferError::new("RESUME_METADATA_INVALID", "Resume manifest has no task ID."))?;
+        Uuid::parse_str(task_id)
+            .map_err(|error| TransferError::with_cause("RESUME_METADATA_INVALID", "Invalid resume task ID.", error))
+    }
 }
 
 fn validate_manifest(manifest: &ResumeManifest) -> Result<(), TransferError> {
