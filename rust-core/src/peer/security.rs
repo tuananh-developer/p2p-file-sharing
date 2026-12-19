@@ -18,6 +18,7 @@ use rustls::{
 use sha2::{Digest, Sha256};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use x509_parser::prelude::*;
+use ::time::{Duration as TimeDuration, OffsetDateTime};
 
 use super::PeerError;
 
@@ -283,9 +284,9 @@ fn generate_identity() -> Result<(Vec<u8>, Vec<u8>), PeerError> {
         )
     })?;
     let mut parameters = CertificateParams::default();
-    let now = time::OffsetDateTime::now_utc();
-    parameters.not_before = now - time::Duration::minutes(5);
-    parameters.not_after = now + time::Duration::days(3650);
+    let now = OffsetDateTime::now_utc();
+    parameters.not_before = now - TimeDuration::minutes(5);
+    parameters.not_after = now + TimeDuration::days(3650);
     parameters.distinguished_name.push(DnType::CommonName, "P2P File Sharing Peer");
     parameters.is_ca = IsCa::NoCa;
     parameters.key_usages = vec![KeyUsagePurpose::DigitalSignature, KeyUsagePurpose::KeyEncipherment];
