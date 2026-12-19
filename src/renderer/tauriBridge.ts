@@ -127,12 +127,6 @@ function updateTransfer(snapshot: TransferSnapshot): void {
   publish("transferStatusChanged", snapshot as unknown as Record<string, unknown>);
 }
 
-function unsupported<T>(feature: string): Promise<T> {
-  return Promise.reject(
-    new Error(feature + " has not been migrated to the Rust Core yet."),
-  );
-}
-
 async function pickDirectory(title: string): Promise<string | null> {
   const selected = await window.__TAURI__.dialog.open({
     title,
