@@ -361,20 +361,20 @@ fn java_trim(value: &str) -> &str {
 /// Mirrors Character.isWhitespace(), which intentionally excludes the three
 /// non-breaking space characters even though Rust's Unicode trim includes them.
 fn is_java_whitespace(character: char) -> bool {
+    let code = character as u32;
     matches!(
-        character,
-        '\\u{0009}'..='\\u{000D}'
-            | '\\u{001C}'..='\\u{0020}'
-            | '\\u{1680}'
-            | '\\u{2000}'..='\\u{2006}'
-            | '\\u{2008}'..='\\u{200A}'
-            | '\\u{2028}'
-            | '\\u{2029}'
-            | '\\u{205F}'
-            | '\\u{3000}'
+        code,
+        0x0009..=0x000D
+            | 0x001C..=0x0020
+            | 0x1680
+            | 0x2000..=0x2006
+            | 0x2008..=0x200A
+            | 0x2028
+            | 0x2029
+            | 0x205F
+            | 0x3000
     )
 }
-
 fn is_java_blank(value: &str) -> bool {
     value.chars().all(is_java_whitespace)
 }
