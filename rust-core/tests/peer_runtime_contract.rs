@@ -255,6 +255,12 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
     let queued = pause_manager
         .start_download(&[first.peer_id()], "large.bin", &pause_directory)
         .expect("queue download to pause");
+    let pause_manifest_path = ResumeManifestStore::manifest_path(&pause_directory.join("large.bin.part"));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !pause_manifest_path.exists() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }).await.expect("download reaches resumable state before pause");
     assert!(pause_manager
         .pause_all_and_await(Duration::from_secs(5))
         .await
