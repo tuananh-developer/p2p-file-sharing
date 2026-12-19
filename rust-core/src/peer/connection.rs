@@ -114,6 +114,18 @@ impl PeerConnection {
     }
 
 
+    pub async fn list_upload_transfers(&self) -> Vec<Value> {
+        let sessions = self.upload_transfers.lock().await.values().cloned().collect::<Vec<_>>();
+        let mut snapshots = sessions.iter()
+            .map(|session| self.upload_snapshot(session, "Outgoing upload session."))
+            .collect::<Vec<_>>();
+        snapshots.sort_by(|left, right| {
+            left.get("startedAt").and_then(Value::as_str)
+                .cmp(&right.get("startedAt").and_then(Value::as_str))
+        });
+        snapshots
+    }
+
     /// Cancels an active outgoing upload without closing the peer connection.
     pub async fn cancel_upload_transfer(
         &self,
