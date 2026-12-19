@@ -84,10 +84,10 @@ The implementation is not declared release-ready until all of these gates pass:
 3. Tauri Linux, Windows and macOS bundle generation with the committed source icon.
 4. Two-device LAN testing: discovery, trust prompt, multi-source download,
    upload progress/cancel, interrupted resume and no-overwrite behavior.
-6. Internet testing across independent networks in both Auto and relay-only
+5. Internet testing across independent networks in both Auto and relay-only
    modes, including wrong safety code, transfer cancellation, hash mismatch,
    session loss and resume after restart.
-7. A final audit of the compatibility adapter so no required Electron API is
+6. A final audit of the compatibility adapter so no required Electron API is
    left unsupported by the Tauri path.
 
 A green CI run cannot prove NAT traversal through every router or firewall.
