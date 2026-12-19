@@ -26,6 +26,11 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["appimage", "deb", "rpm"]
+    "targets": [
+      "appimage",
+      "deb",
+      "rpm"
+    ],
+    "icon": []
   }
 }
