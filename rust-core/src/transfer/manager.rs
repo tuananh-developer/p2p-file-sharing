@@ -87,7 +87,7 @@ impl TransferManager {
                         "Download completed and SHA-256 verified.");
                 }
                 Err(error) => {
-                    set_status(&tasks, task_id, TransferStatus::Failed, &error.to_string());
+                    set_stopped_or_failed(&tasks, task_id, &error);
                 }
             }
         });
@@ -196,16 +196,21 @@ impl TransferManager {
             if task.snapshot.status.is_terminal() {
                 return Err(TransferError::new("TASK_ALREADY_FINISHED", "The transfer task has already finished."));
             }
-            task.snapshot.status = TransferStatus::Cancelled;
-            task.snapshot.detail = "Cancelled by user.".to_owned();
+            task.snapshot.detail = "Cancellation requested.".to_owned();
             (task.handle.take(), task.cancellation.clone())
         };
         let _ = cancellation.send(true);
         if let Some(handle) = handle {
             let _ = handle.await;
         }
-        self.cleanup_task_files(task_id)?;
-        self.snapshot(task_id)
+        let current = self.snapshot(task_id)?;
+        if current.status == TransferStatus::Cancelled {
+            self.cleanup_task_files(task_id)?;
+        } else if !current.status.is_terminal() {
+            set_status(&self.tasks, task_id, TransferStatus::Cancelled, "Cancelled by user.");
+            self.cleanup_task_files(task_id)?;
+        }
+        self.snapshot(task_id)?
     }
 
     pub async fn cancel_all_and_await(&self, timeout: Duration) -> Result<bool, TransferError> {
@@ -389,6 +394,28 @@ fn progress_callback(
     })
 }
 
+
+fn set_stopped_or_failed(
+    tasks: &Arc<Mutex<HashMap<Uuid, ManagedTask>>>,
+    task_id: Uuid,
+    error: &TransferError,
+) {
+    if let Ok(mut registry) = tasks.lock() {
+        if let Some(task) = registry.get_mut(&task_id) {
+            if task.snapshot.status == TransferStatus::Paused && error.code() == "TRANSFER_CANCELLED" {
+                return;
+            }
+            if task.snapshot.status.is_terminal() { return; }
+            task.snapshot.status = if error.code() == "TRANSFER_CANCELLED" {
+                TransferStatus::Cancelled
+            } else {
+                TransferStatus::Failed
+            };
+            task.snapshot.detail = error.to_string();
+        }
+    }
+}
+
 fn set_status(
     tasks: &Arc<Mutex<HashMap<Uuid, ManagedTask>>>,
     task_id: Uuid,
@@ -418,7 +445,10 @@ fn update_finished(
 ) {
     if let Ok(mut tasks) = tasks.lock() {
         if let Some(task) = tasks.get_mut(&task_id) {
-            if task.snapshot.status.is_terminal() { return; }
+            if task.snapshot.status.is_terminal()
+                && !(task.snapshot.status == TransferStatus::Paused && status == TransferStatus::Completed) {
+                return;
+            }
             task.snapshot.status = status;
             task.snapshot.received_bytes = received as i64;
             task.snapshot.total_bytes = total as i64;
@@ -486,6 +516,7 @@ mod tests {
             snapshot: terminal,
             destination: PathBuf::from("/tmp"),
             handle: None,
+            cancellation: watch::channel(false).0,
             created_at: Instant::now(),
         });
         let tasks = Arc::new(Mutex::new(tasks));
