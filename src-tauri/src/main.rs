@@ -8,7 +8,9 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 mod discovery;
 mod internet_files;
 mod transfer_history;
+mod upload_history;
 use transfer_history::TransferHistoryStore;
+use upload_history::UploadHistoryStore;
 use discovery::{DiscoveredPeerSnapshot, DiscoveryService};
 use internet_files::{InternetFileStore, InternetReceiveCompleteResult, InternetReceiveHandle, InternetReceiveWriteResult, InternetSharedFileHandle};
 use p2p_core::model::{
@@ -33,6 +35,7 @@ struct AppState {
     discovery: Arc<DiscoveryService>,
     internet: Arc<InternetFileStore>,
     history: Arc<TransferHistoryStore>,
+    upload_history: Arc<UploadHistoryStore>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -83,6 +86,8 @@ impl AppState {
         let internet = Arc::new(InternetFileStore::new(app_data.join("internet-transfer-resume")));
         let history = Arc::new(TransferHistoryStore::new(app_data.join("transfer-history.json")));
         let _ = history.load();
+        let upload_history = Arc::new(UploadHistoryStore::new(app_data.join("upload-history.json")));
+        let _ = upload_history.load();
         Ok(Self {
             peer,
             transfers,
@@ -92,6 +97,7 @@ impl AppState {
             discovery,
             internet,
             history,
+            upload_history,
         })
     }
 
@@ -125,12 +131,17 @@ fn download_directory(app: &AppHandle, requested: Option<String>) -> Result<Path
     fs::canonicalize(path).map_err(|error| error.to_string())
 }
 
-fn emit_peer_events(app: AppHandle, peer: PeerService) {
+fn emit_peer_events(app: AppHandle, peer: PeerService, upload_history: Arc<UploadHistoryStore>) {
     tauri::async_runtime::spawn(async move {
         let mut events = peer.subscribe_events();
         loop {
             match events.recv().await {
                 Ok(event) => {
+                    if event.name == "uploadTransferStatusChanged" || event.name == "uploadTransferProgress" {
+                        let history = Arc::clone(&upload_history);
+                        let snapshot = event.data.clone();
+                        let _ = tauri::async_runtime::spawn_blocking(move || history.upsert(snapshot)).await;
+                    }
                     let payload = BackendEvent { event: event.name, data: event.data };
                     let _ = app.emit("p2p:event", payload);
                 }
@@ -384,7 +395,7 @@ async fn transfer_resume(
 
 #[tauri::command]
 async fn upload_transfer_list(state: State<'_, AppState>) -> Result<Vec<Value>, String> {
-    Ok(state.peer.list_upload_transfers().await)
+    state.upload_history.list(state.peer.list_upload_transfers().await)
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -490,8 +501,10 @@ async fn upload_transfer_cancel(
     transfer_id: String,
     peer_id: String,
 ) -> Result<Value, String> {
-    state.peer.cancel_upload_transfer(parse_peer_id(&peer_id)?, parse_task_id(&transfer_id)?)
-        .await.map_err(|error| error.to_string())
+    let snapshot = state.peer.cancel_upload_transfer(parse_peer_id(&peer_id)?, parse_task_id(&transfer_id)?)
+        .await.map_err(|error| error.to_string())?;
+    state.upload_history.upsert(snapshot.clone())?;
+    Ok(snapshot)
 }
 
 fn main() {
@@ -502,8 +515,9 @@ fn main() {
             let peer = state.peer.clone();
             let transfers = state.transfers.clone();
             let history = state.history.clone();
+            let upload_history = state.upload_history.clone();
             app.manage(state);
-            emit_peer_events(app.handle().clone(), peer);
+            emit_peer_events(app.handle().clone(), peer, upload_history);
             emit_transfer_events(app.handle().clone(), transfers, history);
             Ok(())
         })
@@ -555,6 +569,7 @@ fn main() {
                     let discovery = state.discovery.clone();
                     let internet = state.internet.clone();
                     let history = state.history.clone();
+                    let upload_history = state.upload_history.clone();
                     tauri::async_runtime::block_on(async move {
                         let _ = internet.suspend_all();
                         internet.close_all_shared_files();
@@ -566,7 +581,8 @@ fn main() {
                             .collect::<Vec<_>>();
                         let _ = tauri::async_runtime::spawn_blocking(move || {
                             let _ = history.list(snapshots);
-                            history.flush()
+                            let _ = history.flush();
+                            upload_history.flush()
                         }).await;
                     });
                 }
