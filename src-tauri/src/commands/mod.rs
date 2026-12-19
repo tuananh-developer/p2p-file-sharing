@@ -406,6 +406,8 @@ pub async fn create_native_internet_session(
         &peer_id,
         &signaling_url,
         &ice_transport_policy,
+        state.shared_directory.clone(),
+        state.internet_receive.clone(),
         state.internet_events.clone(),
     ).await?;
     let previous = {
@@ -429,6 +431,8 @@ pub async fn join_native_internet_session(
     let session = crate::core::native_internet::NativeInternetSession::join(
         &peer_id,
         &invite_code,
+        state.shared_directory.clone(),
+        state.internet_receive.clone(),
         state.internet_events.clone(),
     ).await?;
     let previous = {
@@ -473,6 +477,52 @@ pub async fn close_native_internet_session(
         .take();
     if let Some(session) = session { session.close().await?; }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn send_native_internet_file(
+    file_name: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let session = state.internet_session.lock()
+        .map_err(|_| "Internet session state is poisoned.".to_owned())?
+        .clone()
+        .ok_or_else(|| "There is no active Internet session.".to_owned())?;
+    session.send_file(&file_name).await
+}
+
+#[tauri::command]
+pub async fn accept_native_internet_file(
+    target_path: String,
+    state: State<'_, AppState>,
+) -> Result<crate::core::internet_receive::InternetReceiveHandle, String> {
+    let session = state.internet_session.lock()
+        .map_err(|_| "Internet session state is poisoned.".to_owned())?
+        .clone()
+        .ok_or_else(|| "There is no active Internet session.".to_owned())?;
+    session.accept_incoming_file(&target_path).await
+}
+
+#[tauri::command]
+pub async fn reject_native_internet_file(
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let session = state.internet_session.lock()
+        .map_err(|_| "Internet session state is poisoned.".to_owned())?
+        .clone()
+        .ok_or_else(|| "There is no active Internet session.".to_owned())?;
+    session.reject_incoming_file().await
+}
+
+#[tauri::command]
+pub async fn cancel_native_internet_transfer(
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let session = state.internet_session.lock()
+        .map_err(|_| "Internet session state is poisoned.".to_owned())?
+        .clone()
+        .ok_or_else(|| "There is no active Internet session.".to_owned())?;
+    session.cancel_transfer().await
 }
 
 #[tauri::command]
