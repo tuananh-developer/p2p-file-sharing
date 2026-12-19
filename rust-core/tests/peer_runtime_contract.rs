@@ -101,14 +101,14 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
         second.list_remote_files(first.peer_id()),
         first.list_remote_files(second.peer_id())
     );
-    assert_eq!(second_sees_first.unwrap().len(), 2);
+    assert_eq!(second_sees_first.unwrap().len(), 3);
     assert!(first_sees_second.unwrap().is_empty());
 
     let files = second
         .list_remote_files(first.peer_id())
         .await
         .expect("request remote file list");
-    assert_eq!(files.len(), 2);
+    assert_eq!(files.len(), 3);
     assert!(files.iter().any(|file| file.file_name == "Report-Q4.pdf"));
     assert!(!files.iter().any(|file| file.file_name == "hidden.txt"));
 
