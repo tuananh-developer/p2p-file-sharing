@@ -72,6 +72,12 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2.0.0" --locked
+
+      - name: Generate platform icons required by Tauri context
+        run: cargo tauri icon src-tauri/icons/app-icon.svg --output src-tauri/icons
+
       - name: Format Rust workspace
         run: cargo fmt --manifest-path src-tauri/Cargo.toml
 
@@ -83,9 +89,6 @@ jobs:
 
       - name: Run Rust Clippy
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --all-features -- -D warnings
-
-      - name: Install Tauri CLI
-        run: cargo install tauri-cli --version "^2.0.0" --locked
 
       - name: Build and bundle the Tauri Linux desktop app
         run: cargo tauri build
