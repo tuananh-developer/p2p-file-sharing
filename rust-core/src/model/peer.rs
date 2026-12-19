@@ -11,6 +11,7 @@ pub struct NetworkAddressSnapshot {
     pub interface_name: String,
     pub display_name: String,
     pub category: String,
+    #[serde(rename = "virtual")]
     pub virtual_interface: bool,
 }
 
