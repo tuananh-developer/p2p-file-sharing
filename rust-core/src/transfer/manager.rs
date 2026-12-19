@@ -621,8 +621,13 @@ fn set_stopped_or_failed(
         .is_some_and(|directory| has_valid_manifest_in_directory(directory, task_id));
     let next_status = if error.code() == "TRANSFER_CANCELLED" {
         TransferStatus::Cancelled
-    } else if ["INTEGRITY_CHECK_FAILED", "FILE_IO_ERROR", "TRANSFER_SIZE_MISMATCH"]
-        .contains(&error.code()) || !resumable {
+    } else if [
+        "INTEGRITY_CHECK_FAILED",
+        "FILE_IO_ERROR",
+        "TRANSFER_SIZE_MISMATCH",
+        "FILE_SIZE_MISMATCH",
+        "FILE_HASH_MISMATCH",
+    ].contains(&error.code()) || !resumable {
         TransferStatus::Failed
     } else {
         TransferStatus::Paused
@@ -817,6 +822,57 @@ mod tests {
         assert_eq!(value["data"]["receivedBytes"], 10);
         assert_eq!(value["data"]["totalChunks"], 2);
         assert!(value["data"].get("received_bytes").is_none());
+    }
+
+    #[test]
+    fn whole_file_hash_mismatch_is_failed_and_not_resumable() {
+        use sha2::{Digest, Sha256};
+
+        let directory = std::env::temp_dir().join(format!("p2p-transfer-integrity-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let task_id = Uuid::new_v4();
+        let part = directory.join("archive.bin.part");
+        let manifest_path = ResumeManifestStore::manifest_path(&part);
+        let bad_bytes = b"evil";
+        std::fs::write(&part, bad_bytes).unwrap();
+        let mut manifest = ResumeManifestStore::create(
+            task_id,
+            "archive.bin",
+            "archive.bin",
+            bad_bytes.len() as u64,
+            hex::encode(Sha256::digest(b"good")),
+            bad_bytes.len() as u32,
+        ).unwrap();
+        // The completed range is internally valid, but the whole-file digest
+        // disagrees with the expected source digest.
+        manifest.chunk_hashes[0] = Some(hex::encode(Sha256::digest(bad_bytes)));
+        ResumeManifestStore::save(&manifest_path, &manifest).unwrap();
+
+        let (events, _) = broadcast::channel(EVENT_BUFFER);
+        let mut task_snapshot = snapshot(task_id);
+        task_snapshot.status = TransferStatus::Verifying;
+        let mut registry = HashMap::new();
+        registry.insert(task_id, ManagedTask {
+            snapshot: task_snapshot,
+            destination: directory.clone(),
+            handle: None,
+            cancellation: watch::channel(false).0,
+            events,
+            created_at: Instant::now(),
+        });
+        let tasks = Arc::new(Mutex::new(registry));
+
+        set_stopped_or_failed(
+            &tasks,
+            task_id,
+            &TransferError::new("FILE_HASH_MISMATCH", "Whole-file SHA-256 did not match."),
+        );
+
+        let current = tasks.lock().unwrap().get(&task_id).unwrap().snapshot.clone();
+        assert_eq!(current.status, TransferStatus::Failed);
+        assert!(!part.exists());
+        assert!(!manifest_path.exists());
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
