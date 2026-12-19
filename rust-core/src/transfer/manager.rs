@@ -18,8 +18,11 @@ const MAX_HISTORY: usize = 100;
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 #[serde(tag = "type", content = "data", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum TransferEvent {
+    #[serde(rename = "transferStatusChanged")]
     StatusChanged(TransferSnapshot),
+    #[serde(rename = "transferProgress")]
     Progress { task_id: Uuid, received_bytes: i64, total_bytes: i64, completed_chunks: i64, total_chunks: i64, percent: f64 },
+    #[serde(rename = "activityLogged")]
     ActivityLogged { id: Uuid, timestamp: String, category: String, message: String, level: String },
 }
 
@@ -826,10 +829,17 @@ mod tests {
             percent: 50.0,
         };
         let value = serde_json::to_value(event).unwrap();
-        assert_eq!(value["type"], "progress");
+        assert_eq!(value["type"], "transferProgress");
         assert_eq!(value["data"]["receivedBytes"], 10);
         assert_eq!(value["data"]["totalChunks"], 2);
         assert!(value["data"].get("received_bytes").is_none());
+
+        let activity = serde_json::to_value(activity_event("Download queued: archive.bin".to_owned(), "INFO")).unwrap();
+        assert_eq!(activity["type"], "activityLogged");
+        assert_eq!(activity["data"]["category"], "TRANSFER");
+        assert_eq!(activity["data"]["level"], "INFO");
+        assert!(!activity["data"]["id"].as_str().unwrap().is_empty());
+        assert!(!activity["data"]["timestamp"].as_str().unwrap().is_empty());
     }
 
     #[test]
