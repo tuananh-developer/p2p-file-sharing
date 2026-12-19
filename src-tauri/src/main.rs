@@ -378,6 +378,13 @@ fn transfer_list(state: State<'_, AppState>) -> Result<Vec<Value>, String> {
     state.history.list(live)
 }
 
+#[tauri::command]
+fn download_directories_list(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    Ok(state.download_directories.list()?.into_iter()
+        .map(|path| path.to_string_lossy().to_string())
+        .collect())
+}
+
 #[tauri::command(rename_all = "camelCase")]
 fn transfer_list_resumable(
     app: AppHandle,
@@ -579,6 +586,7 @@ fn main() {
             transfer_download_multi,
             transfer_cancel,
             transfer_list,
+            download_directories_list,
             transfer_list_resumable,
             transfer_resume,
             upload_transfer_list,
