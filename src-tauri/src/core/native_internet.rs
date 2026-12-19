@@ -183,7 +183,11 @@ impl NativeInternetSession {
             events,
         });
 
-        session.start_peer_event_tasks(peer_events);
+        session.start_peer_event_tasks(
+            peer_events.ice_candidates,
+            peer_events.remote_data_channels,
+            peer_events.connection_states,
+        );
         if is_host {
             let channel = peer_connection.create_data_channel("p2p-file-transfer", None).await
                 .map_err(|error| format!("Could not create the secure file-transfer channel: {error}"))?;
@@ -194,10 +198,15 @@ impl NativeInternetSession {
         Ok(session)
     }
 
-    fn start_peer_event_tasks(self: &Arc<Self>, mut peer_events: PeerConnectionEvents) {
+    fn start_peer_event_tasks(
+        self: &Arc<Self>,
+        mut ice_candidates: mpsc::UnboundedReceiver<Option<RTCIceCandidateInit>>,
+        mut remote_data_channels: mpsc::UnboundedReceiver<Arc<dyn DataChannel>>,
+        mut connection_states: mpsc::UnboundedReceiver<RTCPeerConnectionState>,
+    ) {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
-            while let Some(candidate) = peer_events.ice_candidates.recv().await {
+            while let Some(candidate) = ice_candidates.recv().await {
                 let Some(session) = weak.upgrade() else { break; };
                 if let Err(error) = session.on_local_candidate(candidate).await {
                     session.emit_error(&error);
@@ -207,7 +216,7 @@ impl NativeInternetSession {
 
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
-            while let Some(channel) = peer_events.remote_data_channels.recv().await {
+            while let Some(channel) = remote_data_channels.recv().await {
                 let Some(session) = weak.upgrade() else { break; };
                 session.attach_data_channel(channel).await;
             }
@@ -215,7 +224,7 @@ impl NativeInternetSession {
 
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
-            while let Some(connection_state) = peer_events.connection_states.recv().await {
+            while let Some(connection_state) = connection_states.recv().await {
                 let Some(session) = weak.upgrade() else { break; };
                 session.on_connection_state(connection_state).await;
             }
@@ -387,7 +396,7 @@ impl NativeInternetSession {
             let mut state = self.state.lock().await;
             if state.closed { return Ok(()); }
             if !state.local_description_sent || state.remote_peer_id.is_none() {
-                state.pending_candidates.push(candidate);
+                state.pending_candidates.push(candidate.clone());
                 false
             } else {
                 true
@@ -577,7 +586,7 @@ impl NativeInternetSession {
             };
         }
         self.emit_state().await;
-        self.snapshot().await
+        Ok(self.snapshot().await)
     }
 
     pub async fn snapshot(&self) -> InternetSessionSnapshot {
@@ -599,9 +608,9 @@ impl NativeInternetSession {
                 state.remote_peer_id.clone(),
             )
         };
-        if let (Some(remote), Some(channel)) = (remote, channel) {
+        if let (Some(remote), Some(channel)) = (remote.as_deref(), channel.as_ref()) {
             let _ = channel.send_text(r#"{"type":"hangup"}"#).await;
-            let _ = signaling.send_message(&remote, "hangup", json!({})).await;
+            let _ = signaling.send_message(remote, "hangup", json!({})).await;
         }
         if let Some(channel) = channel { let _ = channel.close().await; }
         let _ = peer.close().await;
