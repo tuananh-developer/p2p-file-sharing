@@ -5,7 +5,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
@@ -776,7 +776,7 @@ impl PeerService {
             }
 
             let mut matching_groups: Vec<((u64, String), Vec<RangeSource>)> = groups.into_iter().collect();
-            matching_groups.sort_by(|left, right| right.1.len().cmp(&left.1.len()));
+            matching_groups.sort_by_key(|group| std::cmp::Reverse(group.1.len()));
             if matching_groups.len() > 1
                 && matching_groups[0].1.len() == matching_groups[1].1.len()
             {
@@ -813,7 +813,7 @@ impl PeerService {
                 }
             }
 
-            let mut temporary = tempfile::NamedTempFile::new_in(&destination)
+            let temporary = tempfile::NamedTempFile::new_in(&destination)
                 .map_err(|error| format!("Could not create a temporary download file: {error}"))?;
             temporary
                 .as_file()
@@ -854,24 +854,24 @@ impl PeerService {
                 while next_chunk < total_chunks && join_set.len() < MAX_PARALLEL_FILE_RANGES {
                     let offset = next_chunk * MAX_FILE_RANGE_BYTES;
                     let length = (expected_size - offset).min(MAX_FILE_RANGE_BYTES);
-                    let range_sources = sources.clone();
-                    let output_file = Arc::clone(&output);
-                    let range_cancel = cancel.clone();
-                    let range_file_name = file_name.clone();
-                    let range_sha256 = expected_sha256.clone();
+                    let range_context = RangeDownloadContext {
+                        sources: sources.clone(),
+                        request: RangeRequestContext {
+                            file_name: file_name.clone(),
+                            expected_size,
+                            expected_sha256: expected_sha256.clone(),
+                            output: Arc::clone(&output),
+                            cancel: cancel.clone(),
+                        },
+                    };
                     let chunk_index = next_chunk;
 
                     join_set.spawn(async move {
                         download_range_with_failover(
-                            range_sources,
-                            range_file_name,
-                            expected_size,
-                            range_sha256,
+                            range_context,
                             offset,
                             length,
                             chunk_index,
-                            output_file,
-                            range_cancel,
                         )
                         .await
                     });
@@ -1546,37 +1546,43 @@ struct RangeSource {
     peer: Arc<ActivePeer>,
 }
 
-async fn download_range_with_failover(
-    sources: Vec<RangeSource>,
+#[derive(Clone)]
+struct RangeRequestContext {
     file_name: String,
     expected_size: u64,
     expected_sha256: String,
+    output: Arc<Mutex<fs::File>>,
+    cancel: watch::Receiver<bool>,
+}
+
+#[derive(Clone)]
+struct RangeDownloadContext {
+    sources: Vec<RangeSource>,
+    request: RangeRequestContext,
+}
+
+async fn download_range_with_failover(
+    context: RangeDownloadContext,
     offset: u64,
     length: u64,
     chunk_index: u64,
-    output: Arc<Mutex<fs::File>>,
-    cancel: watch::Receiver<bool>,
 ) -> Result<u64, String> {
-    if sources.is_empty() {
+    if context.sources.is_empty() {
         return Err("No verified peer source is available for this range.".to_owned());
     }
-    let start_index = (chunk_index as usize) % sources.len();
+    let start_index = (chunk_index as usize) % context.sources.len();
     let mut failures = Vec::new();
 
-    for attempt in 0..sources.len() {
-        let source = &sources[(start_index + attempt) % sources.len()];
-        if *cancel.borrow() {
+    for attempt in 0..context.sources.len() {
+        let source = &context.sources[(start_index + attempt) % context.sources.len()];
+        if *context.request.cancel.borrow() {
             return Err("TRANSFER_CANCELLED: The download was cancelled.".to_owned());
         }
         match download_range_from_peer(
             Arc::clone(&source.peer),
-            file_name.clone(),
-            expected_size,
-            expected_sha256.clone(),
+            context.request.clone(),
             offset,
             length,
-            Arc::clone(&output),
-            cancel.clone(),
         )
         .await
         {
@@ -1594,22 +1600,19 @@ async fn download_range_with_failover(
 
 async fn download_range_from_peer(
     peer: Arc<ActivePeer>,
-    file_name: String,
-    expected_size: u64,
-    expected_sha256: String,
+    context: RangeRequestContext,
     offset: u64,
     length: u64,
-    output: Arc<Mutex<fs::File>>,
-    mut cancel: watch::Receiver<bool>,
 ) -> Result<u64, String> {
+    let mut cancel = context.cancel.clone();
     let request_id = Uuid::new_v4().to_string();
     let request = protocol::request(
         &request_id,
         REQUEST_FILE_RANGE,
         json!({
-            "fileName": file_name,
-            "size": expected_size,
-            "sha256": expected_sha256,
+            "fileName": context.file_name,
+            "size": context.expected_size,
+            "sha256": context.expected_sha256,
             "offset": offset,
             "length": length,
         }),
@@ -1665,10 +1668,10 @@ async fn download_range_from_peer(
             .get("data")
             .filter(|value| value.is_object())
             .ok_or_else(|| "Peer returned malformed file-range metadata.".to_owned())?;
-        if data.get("fileName").and_then(Value::as_str) != Some(file_name.as_str())
-            || data.get("size").and_then(Value::as_u64) != Some(expected_size)
+        if data.get("fileName").and_then(Value::as_str) != Some(context.file_name.as_str())
+            || data.get("size").and_then(Value::as_u64) != Some(context.expected_size)
             || data.get("sha256").and_then(Value::as_str)
-                != Some(expected_sha256.as_str())
+                != Some(context.expected_sha256.as_str())
             || data.get("offset").and_then(Value::as_u64) != Some(offset)
             || data.get("length").and_then(Value::as_u64) != Some(length)
         {
@@ -1722,7 +1725,7 @@ async fn download_range_from_peer(
                         return Err("Peer sent an empty, oversized or out-of-range chunk.".to_owned());
                     }
                     {
-                        let mut file = output.lock().await;
+                        let mut file = context.output.lock().await;
                         file.seek(SeekFrom::Start(offset + received))
                             .map_err(|error| format!("Could not seek in the temporary download: {error}"))?;
                         file.write_all(&bytes)
