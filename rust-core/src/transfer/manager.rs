@@ -119,7 +119,7 @@ impl TransferManager {
             ).await {
                 Ok(result) => {
                     update_finished(&tasks, task_id, result.total_bytes, result.total_bytes,
-                        result.target_file_name, TransferStatus::Completed,
+                        result.target_file_name, result.source_peer_ids.clone(), TransferStatus::Completed,
                         "Download completed and SHA-256 verified.");
                     for peer_id in &peers {
                         let (status, detail) = if result.source_peer_ids.contains(peer_id) {
@@ -225,7 +225,7 @@ impl TransferManager {
             match service.resume_download_with_progress_and_cancel(&peers, &path, progress, cancel_rx).await {
                 Ok(result) => {
                     update_finished(&tasks, task_id, result.total_bytes, result.total_bytes,
-                        result.target_file_name, TransferStatus::Completed,
+                        result.target_file_name, result.source_peer_ids.clone(), TransferStatus::Completed,
                         "Resumed download completed and SHA-256 verified.");
                     for peer_id in &peers {
                         let (status, detail) = if result.source_peer_ids.contains(peer_id) {
@@ -662,6 +662,7 @@ fn update_finished(
     received: u64,
     total: u64,
     target_name: String,
+    source_peer_ids: Vec<Uuid>,
     status: TransferStatus,
     detail: &str,
 ) {
@@ -675,6 +676,7 @@ fn update_finished(
             task.snapshot.received_bytes = received as i64;
             task.snapshot.total_bytes = total as i64;
             task.snapshot.target_file_name = target_name;
+            task.snapshot.source_peer_ids = source_peer_ids;
             task.snapshot.detail = detail.to_owned();
             let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
             let (message, level) = match status {
