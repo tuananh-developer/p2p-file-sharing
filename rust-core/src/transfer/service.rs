@@ -166,7 +166,8 @@ impl TransferService {
         Ok(TransferResult {
             task_id,
             source_peer_ids: matching,
-            file_name: target_file_name,
+            file_name,
+            target_file_name,
             target_path,
             total_bytes,
             sha256,
