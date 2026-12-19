@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -17,6 +18,7 @@ struct ManagedTask {
     snapshot: TransferSnapshot,
     destination: PathBuf,
     handle: Option<JoinHandle<()>>,
+    cancellation: watch::Sender<bool>,
     created_at: Instant,
 }
 
@@ -65,7 +67,8 @@ impl TransferManager {
             total_chunks: 0,
             completed_chunks: 0,
         };
-        self.insert_task(snapshot.clone(), destination.to_path_buf())?;
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.insert_task(snapshot.clone(), destination.to_path_buf(), cancel_tx.clone())?;
 
         let tasks = Arc::clone(&self.tasks);
         let service = self.service.clone();
@@ -75,8 +78,8 @@ impl TransferManager {
         let progress = progress_callback(Arc::clone(&tasks), task_id);
         let handle = tokio::spawn(async move {
             set_status(&tasks, task_id, TransferStatus::Connecting, "Checking source metadata.");
-            match service.download_from_peers_with_task_id(
-                task_id, &peers, &name, &directory, progress,
+            match service.download_from_peers_with_task_id_and_cancel(
+                task_id, &peers, &name, &directory, progress, cancel_rx,
             ).await {
                 Ok(result) => {
                     update_finished(&tasks, task_id, result.total_bytes, result.total_bytes,
@@ -127,7 +130,8 @@ impl TransferManager {
             total_chunks: manifest.total_chunks() as i64,
             completed_chunks: 0,
         };
-        self.insert_or_replace_task(snapshot, destination)?;
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.insert_or_replace_task(snapshot, destination, cancel_tx.clone())?;
         let tasks = Arc::clone(&self.tasks);
         let service = self.service.clone();
         let peers = peer_ids.to_vec();
@@ -135,7 +139,7 @@ impl TransferManager {
         let progress = progress_callback(Arc::clone(&tasks), task_id);
         let handle = tokio::spawn(async move {
             set_status(&tasks, task_id, TransferStatus::Connecting, "Revalidating source metadata.");
-            match service.resume_download_with_progress(&peers, &path, progress).await {
+            match service.resume_download_with_progress_and_cancel(&peers, &path, progress, cancel_rx).await {
                 Ok(result) => {
                     update_finished(&tasks, task_id, result.total_bytes, result.total_bytes,
                         result.target_file_name, TransferStatus::Completed,
@@ -185,7 +189,7 @@ impl TransferManager {
     }
 
     pub async fn cancel(&self, task_id: Uuid) -> Result<TransferSnapshot, TransferError> {
-        let handle = {
+        let (handle, cancellation) = {
             let mut tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
             let task = tasks.get_mut(&task_id)
                 .ok_or_else(|| TransferError::new("UNKNOWN_TASK", "No transfer task exists with this ID."))?;
@@ -194,10 +198,10 @@ impl TransferManager {
             }
             task.snapshot.status = TransferStatus::Cancelled;
             task.snapshot.detail = "Cancelled by user.".to_owned();
-            task.handle.take()
+            (task.handle.take(), task.cancellation.clone())
         };
+        let _ = cancellation.send(true);
         if let Some(handle) = handle {
-            handle.abort();
             let _ = handle.await;
         }
         self.cleanup_task_files(task_id)?;
@@ -233,16 +237,18 @@ impl TransferManager {
                 ids.push(*id);
                 task.snapshot.status = TransferStatus::Paused;
                 task.snapshot.detail = "Paused; verified ranges are available to resume.".to_owned();
-                task.handle.take()
+                Some((task.cancellation.clone(), task.handle.take()))
             }).collect::<Vec<_>>();
             (handles, ids)
         };
         let deadline = Instant::now() + timeout;
-        for handle in handles {
-            handle.abort();
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() || tokio::time::timeout(remaining, handle).await.is_err() {
-                return Ok(false);
+        for (cancellation, handle) in handles {
+            let _ = cancellation.send(true);
+            if let Some(handle) = handle {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() || tokio::time::timeout(remaining, handle).await.is_err() {
+                    return Ok(false);
+                }
             }
         }
         for task_id in task_ids {
@@ -295,15 +301,15 @@ impl TransferManager {
         Ok(())
     }
 
-    fn insert_task(&self, snapshot: TransferSnapshot, destination: PathBuf) -> Result<(), TransferError> {
+    fn insert_task(&self, snapshot: TransferSnapshot, destination: PathBuf, cancellation: watch::Sender<bool>) -> Result<(), TransferError> {
         let mut tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
-        tasks.insert(snapshot.task_id, ManagedTask { snapshot, destination, handle: None, created_at: Instant::now() });
+        tasks.insert(snapshot.task_id, ManagedTask { snapshot, destination, handle: None, cancellation, created_at: Instant::now() });
         Ok(())
     }
 
-    fn insert_or_replace_task(&self, snapshot: TransferSnapshot, destination: PathBuf) -> Result<(), TransferError> {
+    fn insert_or_replace_task(&self, snapshot: TransferSnapshot, destination: PathBuf, cancellation: watch::Sender<bool>) -> Result<(), TransferError> {
         let mut tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
-        tasks.insert(snapshot.task_id, ManagedTask { snapshot, destination, handle: None, created_at: Instant::now() });
+        tasks.insert(snapshot.task_id, ManagedTask { snapshot, destination, handle: None, cancellation, created_at: Instant::now() });
         Ok(())
     }
 
@@ -455,6 +461,7 @@ mod tests {
             snapshot: snapshot(task_id),
             destination: PathBuf::from("/tmp"),
             handle: None,
+            cancellation: watch::channel(false).0,
             created_at: Instant::now(),
         });
         let tasks = Arc::new(Mutex::new(tasks));
