@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::net::{TcpListener, TcpStream, lookup_host};
-use tokio::sync::{Mutex, RwLock, broadcast};
+use tokio::sync::{Mutex, RwLock, broadcast, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{timeout, timeout_at};
 use tokio_rustls::rustls::pki_types::ServerName;
@@ -702,6 +702,26 @@ impl PeerService {
     where
         F: FnMut(&[u8]) -> Result<(), PeerError>,
     {
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        self.download_file_range_with_cancel(
+            remote_peer_id, file_name, file_size, sha256, offset, length, cancel_rx, on_chunk,
+        ).await
+    }
+
+    pub async fn download_file_range_with_cancel<F>(
+        &self,
+        remote_peer_id: Uuid,
+        file_name: &str,
+        file_size: i64,
+        sha256: &str,
+        offset: i64,
+        length: i64,
+        cancellation: watch::Receiver<bool>,
+        on_chunk: F,
+    ) -> Result<(), PeerError>
+    where
+        F: FnMut(&[u8]) -> Result<(), PeerError>,
+    {
         if !SharedDirectoryService::is_safe_file_name(file_name)
             || file_name.encode_utf16().count() > 255
         {
@@ -717,8 +737,8 @@ impl PeerService {
             .filter(|connection| !connection.is_closed())
             .ok_or_else(|| PeerError::new("PEER_NOT_CONNECTED", "The requested peer is not connected."))?;
         connection
-            .download_file_range(
-                file_name, file_size, sha256, offset, length, Duration::from_secs(30), on_chunk,
+            .download_file_range_with_cancel(
+                file_name, file_size, sha256, offset, length, Duration::from_secs(30), cancellation, on_chunk,
             )
             .await
     }
