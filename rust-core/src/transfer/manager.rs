@@ -439,6 +439,7 @@ impl TransferManager {
             if !self.has_valid_manifest(task_id)? {
                 set_status(&self.tasks, task_id, TransferStatus::Cancelled,
                     "Stopped before resumable metadata was saved.");
+                self.cleanup_task_files(task_id)?;
             }
         }
         Ok(true)
