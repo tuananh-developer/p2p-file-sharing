@@ -165,11 +165,25 @@ impl PeerConnection {
         payload: Option<Value>,
         timeout_duration: Duration,
     ) -> Result<Value, PeerError> {
+        let (_cancel_tx, cancellation) = watch::channel(false);
+        self.send_request_with_cancel(operation, payload, timeout_duration, cancellation).await
+    }
+
+    pub async fn send_request_with_cancel(
+        &self,
+        operation: &str,
+        payload: Option<Value>,
+        timeout_duration: Duration,
+        mut cancellation: watch::Receiver<bool>,
+    ) -> Result<Value, PeerError> {
         if self.is_closed() {
             return Err(PeerError::new(
                 "PEER_NOT_CONNECTED",
                 "The requested peer is not connected.",
             ));
+        }
+        if *cancellation.borrow() {
+            return Err(PeerError::new("TRANSFER_CANCELLED", "The peer request was cancelled."));
         }
 
         let request_id = Uuid::new_v4().to_string();
@@ -177,29 +191,47 @@ impl PeerConnection {
         self.pending.lock().await.insert(request_id.clone(), sender);
 
         let frame = PeerProtocol::request(&request_id, operation, payload);
-        if let Err(error) = self.writer.write_json(&frame).await {
-            self.pending.lock().await.remove(&request_id);
-            return Err(PeerError::with_cause(
-                "CONNECTION_CLOSED",
-                "Could not send a request to the remote peer.",
-                error,
-            ));
-        }
-
-        match timeout(timeout_duration, receiver).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(PeerError::new(
-                "CONNECTION_CLOSED",
-                "The peer connection closed before the response arrived.",
-            )),
-            Err(_) => {
-                self.pending.lock().await.remove(&request_id);
-                Err(PeerError::new(
-                    "REQUEST_TIMEOUT",
-                    "The remote peer did not respond before the request timed out.",
+        let write_result = tokio::select! {
+            changed = cancellation.changed() => {
+                let _ = changed;
+                Err(PeerError::new("TRANSFER_CANCELLED", "The peer request was cancelled."))
+            }
+            result = self.writer.write_json(&frame) => {
+                result.map_err(|error| PeerError::with_cause(
+                    "CONNECTION_CLOSED",
+                    "Could not send a request to the remote peer.",
+                    error,
                 ))
             }
+        };
+        if let Err(error) = write_result {
+            self.pending.lock().await.remove(&request_id);
+            return Err(error);
         }
+
+        let result = tokio::select! {
+            changed = cancellation.changed() => {
+                let _ = changed;
+                Err(PeerError::new("TRANSFER_CANCELLED", "The peer request was cancelled."))
+            }
+            response = timeout(timeout_duration, receiver) => {
+                match response {
+                    Ok(Ok(result)) => result,
+                    Ok(Err(_)) => Err(PeerError::new(
+                        "CONNECTION_CLOSED",
+                        "The peer connection closed before the response arrived.",
+                    )),
+                    Err(_) => Err(PeerError::new(
+                        "REQUEST_TIMEOUT",
+                        "The remote peer did not respond before the request timed out.",
+                    )),
+                }
+            }
+        };
+        if result.is_err() {
+            self.pending.lock().await.remove(&request_id);
+        }
+        result
     }
 
 
