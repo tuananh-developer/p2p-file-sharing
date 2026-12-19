@@ -1427,6 +1427,8 @@ impl NativeInternetSession {
                 state.incoming_offer.take(),
             )
         };
+
+        let mut cleanup_error: Option<String> = None;
         if let Some(transfer) = outgoing {
             self.emit_transfer_progress(
                 &transfer.transfer_id, &transfer.file_name, "SENDING",
@@ -1435,11 +1437,17 @@ impl NativeInternetSession {
             );
         }
         if let Some(transfer) = incoming {
-            self.receive_store_handle()?.suspend(&transfer.handle_id)?;
+            if let Err(error) = self.receive_store_handle()
+                .and_then(|store| store.suspend(&transfer.handle_id))
+            {
+                cleanup_error = Some(format!(
+                    "The session closed, but its incoming partial file could not be checkpointed: {error}"
+                ));
+            }
             self.emit_transfer_progress(
                 &transfer.transfer_id, &transfer.file_name, "RECEIVING",
                 transfer.offset, transfer.size, "INTERRUPTED",
-                "Session closed. The durable partial download was kept for a later resume.",
+                "Session closed. The last durable checkpoint was retained when available.",
             );
         }
         if let Some(offer) = offer {
@@ -1453,20 +1461,40 @@ impl NativeInternetSession {
                 payload: Value::Null,
             });
         }
+
         {
             let _send_guard = self.send_lock.lock().await;
             if let (Some(remote), Some(channel)) = (remote.as_deref(), channel.as_ref()) {
-                let _ = channel.send_text(r#"{"type":"hangup"}"#).await;
+                let _ = channel.send_text(r#"{\"type\":\"hangup\"}"#).await;
                 let _ = signaling.send_message(remote, "hangup", json!({})).await;
             } else if let Some(remote) = remote.as_deref() {
                 let _ = signaling.send_message(remote, "hangup", json!({})).await;
             }
-            if let Some(channel) = channel.as_ref() { let _ = channel.close().await; }
+            if let Some(channel) = channel.as_ref() {
+                if let Err(error) = channel.close().await {
+                    cleanup_error.get_or_insert_with(|| {
+                        format!("Could not close the Internet data channel cleanly: {error}")
+                    });
+                }
+            }
         }
-        let _ = peer.close().await;
-        let _ = signaling.leave().await;
+
+        if let Err(error) = peer.close().await {
+            cleanup_error.get_or_insert_with(|| {
+                format!("Could not close the native WebRTC peer connection cleanly: {error}")
+            });
+        }
+        if let Err(error) = signaling.leave().await {
+            cleanup_error.get_or_insert_with(|| {
+                format!("Could not leave the signaling room cleanly: {error}")
+            });
+        }
         self.emit_state().await;
-        Ok(())
+
+        match cleanup_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     async fn fail(&self, message: &str) {
