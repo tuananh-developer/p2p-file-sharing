@@ -12,5 +12,5 @@ pub mod transfer;
 
 pub use transfer::{
     DestinationReservation, RangeScheduler, ResumeManifest, ResumeManifestStore,
-    TransferError, TransferManager, TransferRange, TransferResult, TransferService, TransferSource,
+    TransferError, TransferEvent, TransferManager, TransferRange, TransferResult, TransferService, TransferSource,
 };
