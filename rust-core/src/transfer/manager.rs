@@ -621,7 +621,10 @@ fn set_stopped_or_failed(
             if task.snapshot.status == TransferStatus::Paused && error.code() == "TRANSFER_CANCELLED" {
                 return;
             }
-            if task.snapshot.status.is_terminal() { return; }
+            if task.snapshot.status.is_terminal()
+                && !(task.snapshot.status == TransferStatus::Paused && next_status == TransferStatus::Failed) {
+                return;
+            }
             task.snapshot.status = next_status;
             task.snapshot.detail = error.to_string();
             let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
