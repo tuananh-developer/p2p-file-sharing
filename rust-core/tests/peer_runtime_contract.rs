@@ -110,6 +110,60 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
     assert_eq!(remote_status.data["transferId"], status_task_id.to_string());
     assert_eq!(remote_status.data["status"], "COMPLETED");
 
+    // Incoming file-info/range requests create and update an upload session
+    // on the serving peer, keyed by the receiver's task ID.
+    let mut upload_events = first.subscribe_events();
+    let upload_id = Uuid::new_v4();
+    let upload_info = second.request_file_info_for_transfer(
+        first.peer_id(), "large.bin", Some(upload_id),
+    ).await.expect("request upload metadata with transfer ID");
+    let upload_started = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let event = upload_events.recv().await.unwrap();
+            if event.name == "uploadTransferStatusChanged" { break event; }
+        }
+    }).await.expect("receive upload start event");
+    assert_eq!(upload_started.data["transferId"], upload_id.to_string());
+    assert_eq!(upload_started.data["status"], "TRANSFERRING");
+    let upload_size = upload_info["size"].as_i64().unwrap();
+    let upload_hash = upload_info["sha256"].as_str().unwrap();
+    let mut upload_bytes = Vec::new();
+    let (_upload_cancel_tx, upload_cancel_rx) = tokio::sync::watch::channel(false);
+    second.download_file_range_for_transfer_with_cancel(
+        first.peer_id(), "large.bin", upload_size, upload_hash, 0, 16,
+        Some(upload_id), upload_cancel_rx,
+        |chunk| { upload_bytes.extend_from_slice(chunk); Ok(()) },
+    ).await.expect("download tracked upload range");
+    assert_eq!(upload_bytes.len(), 16);
+    let upload_progress = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let event = upload_events.recv().await.unwrap();
+            if event.name == "uploadTransferProgress" { break event; }
+        }
+    }).await.expect("receive upload progress event");
+    assert_eq!(upload_progress.data["sentBytes"], 16);
+
+    second.notify_transfer_status(
+        first.peer_id(), upload_id, "large.bin", "COMPLETED",
+        "Upload monitoring contract test completed.",
+    ).await.expect("send terminal transfer status to uploader");
+    let upload_finished = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let event = upload_events.recv().await.unwrap();
+            if event.name == "uploadTransferStatusChanged"
+                && event.data["status"] == "COMPLETED" { break event; }
+        }
+    }).await.expect("receive upload completion event");
+    assert_eq!(upload_finished.data["transferId"], upload_id.to_string());
+
+    let cancelled_upload_id = Uuid::new_v4();
+    second.request_file_info_for_transfer(
+        first.peer_id(), "large.bin", Some(cancelled_upload_id),
+    ).await.expect("start upload session to cancel");
+    let cancelled_upload = first.cancel_upload_transfer(second.peer_id(), cancelled_upload_id)
+        .await.expect("cancel outgoing upload session");
+    assert_eq!(cancelled_upload["status"], "CANCELLED");
+
     // Requests can be active in both directions over the same full-duplex connection.
     let (second_sees_first, first_sees_second) = tokio::join!(
         second.list_remote_files(first.peer_id()),
