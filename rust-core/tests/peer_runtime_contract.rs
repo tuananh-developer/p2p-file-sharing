@@ -221,6 +221,23 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
     assert!(!managed_directory.join("large.bin").exists());
     assert!(manager.list_transfers().unwrap().iter().any(|task| task.task_id == accepted.task_id));
 
+    let pause_directory = temp.child("managed-pause");
+    fs::create_dir(&pause_directory).unwrap();
+    let pause_manager = TransferManager::new(transfer.clone());
+    let queued = pause_manager
+        .start_download(&[first.peer_id()], "large.bin", &pause_directory)
+        .expect("queue download to pause");
+    assert!(pause_manager
+        .pause_all_and_await(Duration::from_secs(5))
+        .await
+        .expect("pause active downloads"));
+    let paused = pause_manager.list_transfers().unwrap()
+        .into_iter().find(|task| task.task_id == queued.task_id).unwrap();
+    assert_eq!(paused.status, p2p_core::model::TransferStatus::Paused);
+    let resumable = pause_manager.list_resumable_downloads(&pause_directory).unwrap();
+    assert_eq!(resumable.len(), 1);
+    assert_eq!(resumable[0].task_id, queued.task_id);
+
     let search = second
         .search_files(Some("REPORT"), None)
         .await
