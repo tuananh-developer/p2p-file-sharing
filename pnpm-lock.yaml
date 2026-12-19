@@ -162,12 +162,6 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
-overrides:
-  electron-winstaller: 5.4.4
-
-patchedDependencies:
-  electron-winstaller@5.4.4: 91ecee562271f042989981815f2348bd08c57242565b98f210a9d6700ed0cc76
-
 importers:
 
   .:
@@ -191,12 +185,6 @@ importers:
       '@vitejs/plugin-react':
         specifier: 6.1.2
         version: 6.1.2(vite@8.3.5(@types/node@24.19.2)(jiti@2.7.0))
-      electron:
-        specifier: 45.2.1
-        version: 45.2.1(supports-color@7.2.0)
-      electron-builder:
-        specifier: 26.18.0
-        version: 26.18.0(electron-builder-squirrel-windows@26.18.0)(supports-color@7.2.0)
       typescript:
         specifier: 6.0.3
         version: 6.0.3
