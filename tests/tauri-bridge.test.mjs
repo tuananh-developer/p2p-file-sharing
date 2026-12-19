@@ -117,7 +117,9 @@ test("Tauri bridge maps every public bridge method to the native API", async (t)
   assert.deepEqual(call("share_set_directory").args, { path: "/tmp/shared" });
   assert.deepEqual(call("transfer_download").args, { peerId: "peer-id", fileName: "report.pdf", destinationDir: "/tmp/downloads" });
   assert.deepEqual(call("transfer_download_multi").args, { peerIds: ["peer-a", "peer-b"], fileName: "report.pdf", destinationDir: "/tmp/multi" });
-  assert.deepEqual(call("transfer_list_resumable").args, { directory: "/tmp/partials" });
+  const resumableCalls = runtime.calls.filter((entry) => entry.command === "transfer_list_resumable");
+  assert.deepEqual(resumableCalls[0].args, { directory: undefined });
+  assert.deepEqual(resumableCalls[1].args, { directory: "/tmp/partials" });
   assert.deepEqual(call("transfer_resume").args, { taskId: "task-id", peerIds: ["peer-a"], directory: "/tmp/resume" });
   assert.equal(call("internet_write_received_chunk").args.chunkBase64, Buffer.from([0, 1, 127, 255]).toString("base64"));
   assert.equal(runtime.openOptions.length, 5);
