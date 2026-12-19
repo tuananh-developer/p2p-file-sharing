@@ -820,6 +820,37 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_removes_only_the_task_owned_partial_even_if_manifest_is_damaged() {
+        let directory = std::env::temp_dir().join(format!("p2p-transfer-cleanup-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let task_id = Uuid::new_v4();
+        let other_task_id = Uuid::new_v4();
+
+        let owned_part = directory.join("owned.bin.part");
+        let owned_manifest = directory.join("owned.bin.part.resume");
+        let owned_reservation = directory.join(".owned.bin.reserve");
+        std::fs::write(&owned_part, b"partial owned bytes").unwrap();
+        // The task ID is still parseable, but the version is invalid so a
+        // normal resume validation must reject this manifest.
+        std::fs::write(&owned_manifest, format!("taskId={task_id}\nversion=broken\n")).unwrap();
+        std::fs::write(&owned_reservation, b"lock").unwrap();
+
+        let other_part = directory.join("other.bin.part");
+        let other_manifest = directory.join("other.bin.part.resume");
+        std::fs::write(&other_part, b"other task bytes").unwrap();
+        std::fs::write(&other_manifest, format!("taskId={other_task_id}\nversion=broken\n")).unwrap();
+
+        cleanup_manifest_for_task(&directory, task_id);
+
+        assert!(!owned_part.exists());
+        assert!(!owned_manifest.exists());
+        assert!(!owned_reservation.exists());
+        assert!(other_part.exists());
+        assert!(other_manifest.exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn progress_callback_does_not_reopen_terminal_tasks() {
         let task_id = Uuid::new_v4();
         let mut terminal = snapshot(task_id);
