@@ -2,6 +2,8 @@ export type BackendState = "STARTING" | "READY" | "FAILED" | "STOPPED";
 
 export interface BackendStatusSnapshot {
   status: BackendState;
+  /** Identifies the external Java process or the embedded Tauri Rust Core. */
+  runtime?: "JAVA_PROCESS" | "TAURI_IN_PROCESS";
   error?: string;
 }
 
