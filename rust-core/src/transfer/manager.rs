@@ -227,7 +227,7 @@ impl TransferManager {
         let destination = manifest_path.parent()
             .ok_or_else(|| TransferError::new("INVALID_DESTINATION", "Resume directory is unavailable."))?
             .to_path_buf();
-        let resumed_target_name = manifest.target_file_name.clone();
+        let resumed_target_name = available_resume_target_file_name(&destination, &manifest.target_file_name)?;
         let snapshot = TransferSnapshot {
             task_id,
             peer_id: peer_ids[0],
@@ -1009,6 +1009,45 @@ fn available_target_file_name(directory: &Path, original: &str) -> Result<String
         }
     }
     Err(TransferError::new("DESTINATION_NAME_EXHAUSTED", "Could not allocate a unique destination filename."))
+}
+
+fn available_resume_target_file_name(directory: &Path, original: &str) -> Result<String, TransferError> {
+    for suffix in 0..10_000 {
+        let candidate = if suffix == 0 {
+            original.to_owned()
+        } else {
+            match original.rfind('.') {
+                Some(dot) if dot > 0 => format!("{} ({suffix}){}", &original[..dot], &original[dot..]),
+                _ => format!("{original} ({suffix})"),
+            }
+        };
+        let mut paths = vec![
+            directory.join(&candidate),
+            directory.join(format!(".{candidate}.reserve")),
+        ];
+        // The original .part and manifest belong to the task being resumed;
+        // alternate names must be completely unused.
+        if suffix > 0 {
+            paths.push(directory.join(format!("{candidate}.part")));
+            paths.push(directory.join(format!("{candidate}.part.resume")));
+        }
+        let mut occupied = false;
+        for path in paths {
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => { occupied = true; break; }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(TransferError::with_cause(
+                    "INVALID_DESTINATION",
+                    "Could not inspect a candidate resume filename.",
+                    error,
+                )),
+            }
+        }
+        if !occupied {
+            return Ok(candidate);
+        }
+    }
+    Err(TransferError::new("DESTINATION_NAME_EXHAUSTED", "Could not allocate a unique resume destination filename."))
 }
 
 fn safe_file_name(name: &str) -> bool {
