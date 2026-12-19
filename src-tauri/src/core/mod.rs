@@ -9,3 +9,4 @@ pub mod preferences;
 pub mod resume;
 pub mod webrtc_transport;
 pub mod signaling;
+pub mod native_internet;

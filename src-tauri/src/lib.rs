@@ -19,12 +19,15 @@ pub struct AppState {
     pub upload_events: broadcast::Sender<core::peer::UploadTransferSnapshot>,
     pub internet_receive: StdMutex<Option<core::internet_receive::InternetReceiveStore>>,
     pub internet_send_handles: StdMutex<std::collections::HashMap<String, commands::InternetSharedFileHandle>>,
+    pub internet_session: StdMutex<Option<Arc<core::native_internet::NativeInternetSession>>>,
+    pub internet_events: broadcast::Sender<core::native_internet::NativeInternetEvent>,
 }
 
 impl Default for AppState {
     fn default() -> Self {
         let (discovery_events, _) = broadcast::channel(128);
         let (transfer_events, _) = broadcast::channel(256);
+        let (internet_events, _) = broadcast::channel(256);
         let shared_directory_service = dirs::home_dir()
             .map(|home| {
                 core::shared_directory::SharedDirectoryService::open(
@@ -56,6 +59,8 @@ impl Default for AppState {
             upload_events,
             internet_receive: StdMutex::new(None),
             internet_send_handles: StdMutex::new(std::collections::HashMap::new()),
+            internet_session: StdMutex::new(None),
+            internet_events,
         }
     }
 }
@@ -137,6 +142,18 @@ pub fn run() {
                 }
             });
 
+
+            let mut internet_events = state.internet_events.subscribe();
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match internet_events.recv().await {
+                        Ok(event) => { let _ = app_handle.emit(&event.name, event.payload); }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
 
             let mut upload_events = state.upload_events.subscribe();
             let app_handle = app.handle().clone();

@@ -393,6 +393,83 @@ pub async fn cancel_peer_download(
     state.peer.read().await.cancel_download(&task_id).await
 }
 
+
+#[tauri::command]
+pub async fn create_native_internet_session(
+    signaling_url: String,
+    ice_transport_policy: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let peer_id = state.peer.read().await.peer_id();
+    let (session, invite) = crate::core::native_internet::NativeInternetSession::create(
+        &peer_id,
+        &signaling_url,
+        &ice_transport_policy,
+        state.internet_events.clone(),
+    ).await?;
+    {
+        let mut slot = state.internet_session.lock()
+            .map_err(|_| "Internet session state is poisoned.".to_owned())?;
+        if let Some(previous) = slot.take() {
+            let _ = previous.close().await;
+        }
+        *slot = Some(session);
+    }
+    Ok(invite)
+}
+
+#[tauri::command]
+pub async fn join_native_internet_session(
+    invite_code: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let peer_id = state.peer.read().await.peer_id();
+    let session = crate::core::native_internet::NativeInternetSession::join(
+        &peer_id,
+        &invite_code,
+        state.internet_events.clone(),
+    ).await?;
+    let mut slot = state.internet_session.lock()
+        .map_err(|_| "Internet session state is poisoned.".to_owned())?;
+    if let Some(previous) = slot.replace(session) {
+        let _ = previous.close().await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn confirm_native_internet_safety_code(
+    state: State<'_, AppState>,
+) -> Result<crate::core::native_internet::InternetSessionSnapshot, String> {
+    let session = state.internet_session.lock()
+        .map_err(|_| "Internet session state is poisoned.".to_owned())?
+        .clone()
+        .ok_or_else(|| "There is no active Internet session.".to_owned())?;
+    session.confirm_safety_code().await
+}
+
+#[tauri::command]
+pub async fn get_native_internet_session_snapshot(
+    state: State<'_, AppState>,
+) -> Result<crate::core::native_internet::InternetSessionSnapshot, String> {
+    let session = state.internet_session.lock()
+        .map_err(|_| "Internet session state is poisoned.".to_owned())?
+        .clone()
+        .ok_or_else(|| "There is no active Internet session.".to_owned())?;
+    Ok(session.snapshot().await)
+}
+
+#[tauri::command]
+pub async fn close_native_internet_session(
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let session = state.internet_session.lock()
+        .map_err(|_| "Internet session state is poisoned.".to_owned())?
+        .take();
+    if let Some(session) = session { session.close().await?; }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn list_peer_upload_transfers(
     state: State<'_, AppState>,

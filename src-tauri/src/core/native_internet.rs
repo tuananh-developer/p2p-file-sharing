@@ -1,0 +1,699 @@
+use std::{sync::Arc, time::Duration};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::{Mutex, broadcast, mpsc};
+use webrtc::{
+    data_channel::{DataChannel, DataChannelEvent},
+    peer_connection::{
+        PeerConnection, RTCIceCandidateInit, RTCIceServer, RTCIceTransportPolicy,
+        RTCPeerConnectionState, RTCSessionDescription,
+    },
+};
+
+use crate::core::{
+    signaling::{self, InternetInvite, SignalingClient, SignalMessage},
+    webrtc_transport::{self, PeerConnectionEvents},
+};
+
+const DEFAULT_STUN: &str = "stun:stun.l.google.com:19302";
+const SIGNAL_RETRY_DELAY: Duration = Duration::from_secs(2);
+const GATHER_TIMEOUT: Duration = Duration::from_secs(25);
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InternetSessionSnapshot {
+    pub status: String,
+    pub invite: Option<String>,
+    pub authentication_code: Option<String>,
+    pub local_confirmed: bool,
+    pub remote_confirmed: bool,
+    pub secure: bool,
+    pub detail: String,
+    pub ice_transport_policy: String,
+    pub selected_route: String,
+    pub local_candidate_type: Option<String>,
+    pub remote_candidate_type: Option<String>,
+}
+
+impl InternetSessionSnapshot {
+    fn new(invite: Option<String>, policy: &str, detail: &str) -> Self {
+        Self {
+            status: "SIGNALING".to_owned(),
+            invite,
+            authentication_code: None,
+            local_confirmed: false,
+            remote_confirmed: false,
+            secure: false,
+            detail: detail.to_owned(),
+            ice_transport_policy: policy.to_owned(),
+            selected_route: "UNKNOWN".to_owned(),
+            local_candidate_type: None,
+            remote_candidate_type: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeInternetEvent {
+    pub name: String,
+    pub payload: Value,
+}
+
+struct SessionState {
+    signaling: SignalingClient,
+    peer_connection: Arc<dyn PeerConnection>,
+    remote_peer_id: Option<String>,
+    is_host: bool,
+    local_description_sent: bool,
+    pending_candidates: Vec<Option<RTCIceCandidateInit>>,
+    snapshot: InternetSessionSnapshot,
+    channel: Option<Arc<dyn DataChannel>>,
+    cursor: u64,
+    closed: bool,
+}
+
+pub struct NativeInternetSession {
+    local_peer_id: String,
+    state: Mutex<SessionState>,
+    gathering_complete: Mutex<mpsc::UnboundedReceiver<()>>,
+    events: broadcast::Sender<NativeInternetEvent>,
+}
+
+impl NativeInternetSession {
+    pub async fn create(
+        local_peer_id: &str,
+        signaling_url: &str,
+        ice_policy: &str,
+        events: broadcast::Sender<NativeInternetEvent>,
+    ) -> Result<(Arc<Self>, String), String> {
+        if !matches!(ice_policy, "all" | "relay") {
+            return Err("ICE transport policy must be either all or relay.".to_owned());
+        }
+        let (signaling, default_invite) = SignalingClient::create_room(signaling_url, local_peer_id).await?;
+        let mut invite = signaling::decode_invite(&default_invite)?;
+        invite.ice_transport_policy = ice_policy.to_owned();
+        let invite_code = signaling::encode_invite(&invite)?;
+        let session = Self::build(
+            local_peer_id,
+            signaling,
+            Some(invite_code.clone()),
+            None,
+            true,
+            ice_policy,
+            events,
+        ).await?;
+        Ok((session, invite_code))
+    }
+
+    pub async fn join(
+        local_peer_id: &str,
+        invite_code: &str,
+        events: broadcast::Sender<NativeInternetEvent>,
+    ) -> Result<Arc<Self>, String> {
+        let (signaling, invite) = SignalingClient::join_invite(invite_code, local_peer_id).await?;
+        let session = Self::build(
+            local_peer_id,
+            signaling,
+            Some(invite_code.to_owned()),
+            Some(invite),
+            false,
+            "all",
+            events,
+        ).await?;
+        Ok(session)
+    }
+
+    async fn build(
+        local_peer_id: &str,
+        signaling: SignalingClient,
+        invite_code: Option<String>,
+        invite: Option<InternetInvite>,
+        is_host: bool,
+        ice_policy: &str,
+        events: broadcast::Sender<NativeInternetEvent>,
+    ) -> Result<Arc<Self>, String> {
+        let relay_only = ice_policy == "relay";
+        let ice_servers = match signaling.turn_credentials().await {
+            Ok(servers) => {
+                let converted = servers.into_iter().map(|server| RTCIceServer {
+                    urls: server.urls,
+                    username: server.username,
+                    credential: server.credential,
+                }).collect::<Vec<_>>();
+                if relay_only && !converted.iter().any(|server| server.urls.iter().any(|url| url.to_ascii_lowercase().starts_with("turn"))) {
+                    return Err("Relay-only mode was requested, but the signaling service supplied no TURN server.".to_owned());
+                }
+                converted
+            }
+            Err(error) if relay_only => return Err(format!("Relay-only mode requires TURN credentials: {error}")),
+            Err(_) => vec![RTCIceServer {
+                urls: vec![DEFAULT_STUN.to_owned()],
+                ..Default::default()
+            }],
+        };
+        let (peer_connection, peer_events) =
+            webrtc_transport::create_peer_connection(ice_servers, relay_only).await?;
+        let initial_status = if is_host { "SIGNALING" } else { "CONNECTING" };
+        let initial_detail = if is_host {
+            "Invite created. Waiting for the other device to join."
+        } else {
+            "Joined the signaling room. Waiting for the host offer."
+        };
+        let mut snapshot = InternetSessionSnapshot::new(invite_code, ice_policy, initial_detail);
+        snapshot.status = initial_status.to_owned();
+        let session = Arc::new(Self {
+            local_peer_id: local_peer_id.to_ascii_lowercase(),
+            state: Mutex::new(SessionState {
+                signaling,
+                peer_connection: Arc::clone(&peer_connection),
+                remote_peer_id: invite.map(|value| value.host_peer_id),
+                is_host,
+                local_description_sent: false,
+                pending_candidates: Vec::new(),
+                snapshot,
+                channel: None,
+                cursor: 0,
+                closed: false,
+            }),
+            gathering_complete: Mutex::new(peer_events.ice_gathering_complete),
+            events,
+        });
+
+        session.start_peer_event_tasks(peer_events);
+        if is_host {
+            let channel = peer_connection.create_data_channel("p2p-file-transfer", None).await
+                .map_err(|error| format!("Could not create the secure file-transfer channel: {error}"))?;
+            session.attach_data_channel(channel).await;
+        }
+        session.start_signaling_poll();
+        session.emit_state().await;
+        Ok(session)
+    }
+
+    fn start_peer_event_tasks(self: &Arc<Self>, mut peer_events: PeerConnectionEvents) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some(candidate) = peer_events.ice_candidates.recv().await {
+                let Some(session) = weak.upgrade() else { break; };
+                if let Err(error) = session.on_local_candidate(candidate).await {
+                    session.emit_error(&error);
+                }
+            }
+        });
+
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some(channel) = peer_events.remote_data_channels.recv().await {
+                let Some(session) = weak.upgrade() else { break; };
+                session.attach_data_channel(channel).await;
+            }
+        });
+
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some(connection_state) = peer_events.connection_states.recv().await {
+                let Some(session) = weak.upgrade() else { break; };
+                session.on_connection_state(connection_state).await;
+            }
+        });
+    }
+
+    fn start_signaling_poll(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let Some(session) = weak.upgrade() else { break; };
+                let (signaling, cursor, closed) = {
+                    let state = session.state.lock().await;
+                    (state.signaling.clone(), state.cursor, state.closed)
+                };
+                if closed { break; }
+                match signaling.poll_messages(cursor).await {
+                    Ok(messages) => {
+                        for message in messages {
+                            {
+                                let mut state = session.state.lock().await;
+                                state.cursor = state.cursor.max(message.sequence);
+                            }
+                            if let Err(error) = session.handle_signal_message(message).await {
+                                session.fail(&error).await;
+                                break;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        session.emit_error(&format!("Signaling connection interrupted: {error}"));
+                        tokio::time::sleep(SIGNAL_RETRY_DELAY).await;
+                    }
+                }
+            }
+        });
+    }
+
+    async fn handle_signal_message(&self, message: SignalMessage) -> Result<(), String> {
+        match message.message_type.as_str() {
+            "peer-joined" => {
+                {
+                    let mut state = self.state.lock().await;
+                    if state.remote_peer_id.as_deref().is_some_and(|id| !id.eq_ignore_ascii_case(&message.from_peer_id)) {
+                        return Err("A second remote peer attempted to join this one-to-one session.".to_owned());
+                    }
+                    state.remote_peer_id = Some(message.from_peer_id.clone());
+                    state.snapshot.status = "CONNECTING".to_owned();
+                    state.snapshot.detail = "Remote device joined. Negotiating the encrypted connection.".to_owned();
+                }
+                self.emit_state().await;
+                self.flush_pending_candidates().await?;
+                let is_host = self.state.lock().await.is_host;
+                if is_host {
+                    self.create_and_send_offer().await?;
+                }
+            }
+            "offer" => {
+                let sdp = message.payload.get("sdp").and_then(Value::as_str)
+                    .ok_or_else(|| "The remote offer did not contain an SDP description.".to_owned())?;
+                let description = RTCSessionDescription::offer(sdp.to_owned())
+                    .map_err(|error| format!("The remote SDP offer is invalid: {error}"))?;
+                let peer = {
+                    let mut state = self.state.lock().await;
+                    state.remote_peer_id = Some(message.from_peer_id.clone());
+                    Arc::clone(&state.peer_connection)
+                };
+                peer.set_remote_description(description).await
+                    .map_err(|error| format!("Could not apply the remote SDP offer: {error}"))?;
+                self.create_and_send_answer().await?;
+            }
+            "answer" => {
+                let sdp = message.payload.get("sdp").and_then(Value::as_str)
+                    .ok_or_else(|| "The remote answer did not contain an SDP description.".to_owned())?;
+                let description = RTCSessionDescription::answer(sdp.to_owned())
+                    .map_err(|error| format!("The remote SDP answer is invalid: {error}"))?;
+                let peer = Arc::clone(&self.state.lock().await.peer_connection);
+                peer.set_remote_description(description).await
+                    .map_err(|error| format!("Could not apply the remote SDP answer: {error}"))?;
+                self.update_safety_code().await;
+                self.emit_state().await;
+            }
+            "ice-candidate" => {
+                if let Some(candidate) = message.payload.get("candidate")
+                    .filter(|value| !value.is_null())
+                {
+                    let candidate = serde_json::from_value::<RTCIceCandidateInit>(candidate.clone())
+                        .map_err(|_| "The remote ICE candidate is malformed.".to_owned())?;
+                    let peer = Arc::clone(&self.state.lock().await.peer_connection);
+                    peer.add_ice_candidate(candidate).await
+                        .map_err(|error| format!("Could not add the remote ICE candidate: {error}"))?;
+                }
+            }
+            "peer-left" | "hangup" => {
+                self.fail("The remote device left the Internet transfer session.").await;
+            }
+            other => return Err(format!("Unsupported signaling message: {other}")),
+        }
+        Ok(())
+    }
+
+    async fn create_and_send_offer(&self) -> Result<(), String> {
+        let (peer, signaling, remote_id) = {
+            let state = self.state.lock().await;
+            if state.local_description_sent { return Ok(()); }
+            (
+                Arc::clone(&state.peer_connection),
+                state.signaling.clone(),
+                state.remote_peer_id.clone().ok_or_else(|| "No remote peer has joined this room.".to_owned())?,
+            )
+        };
+        let offer = peer.create_offer(None).await
+            .map_err(|error| format!("Could not create the local SDP offer: {error}"))?;
+        peer.set_local_description(offer).await
+            .map_err(|error| format!("Could not set the local SDP offer: {error}"))?;
+        self.wait_for_ice_gathering().await?;
+        let local = peer.local_description().await
+            .ok_or_else(|| "The local SDP offer disappeared before signaling.".to_owned())?;
+        let sdp = strip_ice_candidates(&local.sdp);
+        signaling.send_message(&remote_id, "offer", json!({ "sdp": sdp })).await?;
+        {
+            let mut state = self.state.lock().await;
+            state.local_description_sent = true;
+            state.snapshot.status = "CONNECTING".to_owned();
+            state.snapshot.detail = "Secure WebRTC offer sent. Establishing the encrypted route.".to_owned();
+        }
+        self.emit_state().await;
+        self.flush_pending_candidates().await
+    }
+
+    async fn create_and_send_answer(&self) -> Result<(), String> {
+        let (peer, signaling, remote_id) = {
+            let state = self.state.lock().await;
+            (
+                Arc::clone(&state.peer_connection),
+                state.signaling.clone(),
+                state.remote_peer_id.clone().ok_or_else(|| "The host peer identity is missing.".to_owned())?,
+            )
+        };
+        let answer = peer.create_answer(None).await
+            .map_err(|error| format!("Could not create the local SDP answer: {error}"))?;
+        peer.set_local_description(answer).await
+            .map_err(|error| format!("Could not set the local SDP answer: {error}"))?;
+        self.wait_for_ice_gathering().await?;
+        let local = peer.local_description().await
+            .ok_or_else(|| "The local SDP answer disappeared before signaling.".to_owned())?;
+        let sdp = strip_ice_candidates(&local.sdp);
+        signaling.send_message(&remote_id, "answer", json!({ "sdp": sdp })).await?;
+        {
+            let mut state = self.state.lock().await;
+            state.local_description_sent = true;
+            state.snapshot.status = "CONNECTING".to_owned();
+            state.snapshot.detail = "Secure WebRTC answer sent. Establishing the encrypted route.".to_owned();
+        }
+        self.update_safety_code().await;
+        self.emit_state().await;
+        self.flush_pending_candidates().await
+    }
+
+    async fn wait_for_ice_gathering(&self) -> Result<(), String> {
+        let mut receiver = self.gathering_complete.lock().await;
+        tokio::time::timeout(GATHER_TIMEOUT, receiver.recv()).await
+            .map_err(|_| "ICE candidate gathering timed out. Check your network and TURN configuration.".to_owned())?
+            .ok_or_else(|| "ICE candidate gathering stopped unexpectedly.".to_owned())
+    }
+
+    async fn on_local_candidate(&self, candidate: Option<RTCIceCandidateInit>) -> Result<(), String> {
+        let signal_now = {
+            let mut state = self.state.lock().await;
+            if state.closed { return Ok(()); }
+            if !state.local_description_sent || state.remote_peer_id.is_none() {
+                state.pending_candidates.push(candidate);
+                false
+            } else {
+                true
+            }
+        };
+        if signal_now {
+            self.send_candidate(candidate).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_candidate(&self, candidate: Option<RTCIceCandidateInit>) -> Result<(), String> {
+        let (signaling, remote_id) = {
+            let state = self.state.lock().await;
+            if state.closed { return Ok(()); }
+            (
+                state.signaling.clone(),
+                state.remote_peer_id.clone().ok_or_else(|| "Cannot signal ICE before the remote peer joins.".to_owned())?,
+            )
+        };
+        signaling.send_message(&remote_id, "ice-candidate", json!({ "candidate": candidate })).await
+    }
+
+    async fn flush_pending_candidates(&self) -> Result<(), String> {
+        let pending = {
+            let mut state = self.state.lock().await;
+            if !state.local_description_sent || state.remote_peer_id.is_none() { return Ok(()); }
+            std::mem::take(&mut state.pending_candidates)
+        };
+        for candidate in pending {
+            self.send_candidate(candidate).await?;
+        }
+        Ok(())
+    }
+
+    async fn attach_data_channel(self: &Arc<Self>, channel: Arc<dyn DataChannel>) {
+        {
+            let mut state = self.state.lock().await;
+            if state.closed { return; }
+            state.channel = Some(Arc::clone(&channel));
+        }
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some(event) = channel.poll().await {
+                let Some(session) = weak.upgrade() else { break; };
+                match event {
+                    DataChannelEvent::OnOpen => {
+                        session.update_safety_code().await;
+                        session.emit_state().await;
+                    }
+                    DataChannelEvent::OnMessage(message) => {
+                        if message.is_string {
+                            match String::from_utf8(message.data.to_vec()) {
+                                Ok(text) => {
+                                    if let Err(error) = session.handle_data_message(&text).await {
+                                        session.fail(&error).await;
+                                        break;
+                                    }
+                                }
+                                Err(_) => {
+                                    session.fail("The remote peer sent invalid UTF-8 data.").await;
+                                    break;
+                                }
+                            }
+                        } else if let Err(error) = session.handle_binary_message(message.data.to_vec()).await {
+                            session.fail(&error).await;
+                            break;
+                        }
+                    }
+                    DataChannelEvent::OnClose => {
+                        session.fail("The encrypted data channel was closed by the remote device.").await;
+                        break;
+                    }
+                    DataChannelEvent::OnError => {
+                        session.emit_error("A WebRTC data-channel error occurred.");
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    async fn handle_data_message(&self, text: &str) -> Result<(), String> {
+        let value: Value = serde_json::from_str(text)
+            .map_err(|_| "The remote peer sent a malformed data-channel message.".to_owned())?;
+        let message_type = value.get("type").and_then(Value::as_str)
+            .ok_or_else(|| "The remote data-channel message has no type.".to_owned())?;
+        match message_type {
+            "security-confirm" => {
+                let code = value.get("authenticationCode").and_then(Value::as_str)
+                    .ok_or_else(|| "The remote safety confirmation is malformed.".to_owned())?;
+                let mut state = self.state.lock().await;
+                let expected = state.snapshot.authentication_code.as_deref()
+                    .ok_or_else(|| "The encrypted connection is not ready for safety confirmation.".to_owned())?;
+                if code != expected {
+                    return Err("The remote device confirmed a different DTLS safety code.".to_owned());
+                }
+                state.snapshot.remote_confirmed = true;
+                state.snapshot.secure = state.snapshot.local_confirmed;
+                state.snapshot.status = if state.snapshot.secure { "CONNECTED" } else { "VERIFYING" }.to_owned();
+                state.snapshot.detail = if state.snapshot.secure {
+                    "Both devices verified the DTLS safety code. The connection is secure.".to_owned()
+                } else {
+                    "Remote device confirmed the DTLS safety code. Confirm the same code on this device.".to_owned()
+                };
+                drop(state);
+                self.emit_state().await;
+            }
+            "file-offer" | "file-accept" | "file-reject" | "file-chunk" | "file-ack" | "file-end" | "file-complete" | "file-cancel" => {
+                self.emit_error("Internet file protocol arrived before native file transfer handlers were initialized.");
+                return Err("Native Internet file transfer is not yet initialized for this session.".to_owned());
+            }
+            other => return Err(format!("Unsupported Internet data-channel message: {other}")),
+        }
+        Ok(())
+    }
+
+    async fn handle_binary_message(&self, _bytes: Vec<u8>) -> Result<(), String> {
+        Err("Unexpected binary data arrived before a file transfer was accepted.".to_owned())
+    }
+
+    async fn on_connection_state(&self, connection_state: RTCPeerConnectionState) {
+        match connection_state {
+            RTCPeerConnectionState::Connected => {
+                self.update_safety_code().await;
+                self.emit_state().await;
+            }
+            RTCPeerConnectionState::Failed => self.fail("The WebRTC connection failed. Try another network or TURN relay.").await,
+            RTCPeerConnectionState::Disconnected => {
+                let mut state = self.state.lock().await;
+                if !state.closed {
+                    state.snapshot.status = "CONNECTING".to_owned();
+                    state.snapshot.detail = "The network route was interrupted. Waiting for ICE recovery.".to_owned();
+                }
+                drop(state);
+                self.emit_state().await;
+            }
+            RTCPeerConnectionState::Closed => self.fail("The WebRTC peer connection closed.").await,
+            _ => {}
+        }
+    }
+
+    async fn update_safety_code(&self) {
+        let peer = Arc::clone(&self.state.lock().await.peer_connection);
+        let local = peer.local_description().await;
+        let remote = peer.remote_description().await;
+        let Some(code) = local.as_ref().zip(remote.as_ref()).and_then(|(local, remote)| {
+            safety_code(&local.sdp, &remote.sdp)
+        }) else {
+            return;
+        };
+        let mut state = self.state.lock().await;
+        if state.snapshot.authentication_code.is_none() {
+            state.snapshot.authentication_code = Some(code);
+            state.snapshot.status = if state.snapshot.local_confirmed || state.snapshot.remote_confirmed {
+                "VERIFYING"
+            } else {
+                "VERIFYING"
+            }.to_owned();
+            state.snapshot.detail = "Compare the 8-digit DTLS safety code on both devices before confirming.".to_owned();
+        }
+    }
+
+    pub async fn confirm_safety_code(&self) -> Result<InternetSessionSnapshot, String> {
+        let (channel, code) = {
+            let state = self.state.lock().await;
+            let code = state.snapshot.authentication_code.clone()
+                .ok_or_else(|| "The DTLS safety code is not available yet.".to_owned())?;
+            let channel = state.channel.clone()
+                .ok_or_else(|| "The secure data channel is not open yet.".to_owned())?;
+            (channel, code)
+        };
+        channel.send_text(&json!({
+            "type": "security-confirm",
+            "authenticationCode": code,
+        }).to_string()).await
+            .map_err(|error| format!("Could not send the local safety confirmation: {error}"))?;
+        {
+            let mut state = self.state.lock().await;
+            state.snapshot.local_confirmed = true;
+            state.snapshot.secure = state.snapshot.remote_confirmed;
+            state.snapshot.status = if state.snapshot.secure { "CONNECTED" } else { "VERIFYING" }.to_owned();
+            state.snapshot.detail = if state.snapshot.secure {
+                "Both devices verified the DTLS safety code. The connection is secure.".to_owned()
+            } else {
+                "You confirmed the DTLS safety code. Waiting for the remote device to confirm.".to_owned()
+            };
+        }
+        self.emit_state().await;
+        self.snapshot().await
+    }
+
+    pub async fn snapshot(&self) -> InternetSessionSnapshot {
+        self.state.lock().await.snapshot.clone()
+    }
+
+    pub async fn close(&self) -> Result<(), String> {
+        let (signaling, peer, channel, remote) = {
+            let mut state = self.state.lock().await;
+            if state.closed { return Ok(()); }
+            state.closed = true;
+            state.snapshot.status = "CLOSED".to_owned();
+            state.snapshot.secure = false;
+            state.snapshot.detail = "Internet transfer session closed.".to_owned();
+            (
+                state.signaling.clone(),
+                Arc::clone(&state.peer_connection),
+                state.channel.clone(),
+                state.remote_peer_id.clone(),
+            )
+        };
+        if let (Some(remote), Some(channel)) = (remote, channel) {
+            let _ = channel.send_text(r#"{"type":"hangup"}"#).await;
+            let _ = signaling.send_message(&remote, "hangup", json!({})).await;
+        }
+        if let Some(channel) = channel { let _ = channel.close().await; }
+        let _ = peer.close().await;
+        let _ = signaling.leave().await;
+        self.emit_state().await;
+        Ok(())
+    }
+
+    async fn fail(&self, message: &str) {
+        {
+            let mut state = self.state.lock().await;
+            if state.closed { return; }
+            state.snapshot.status = "FAILED".to_owned();
+            state.snapshot.secure = false;
+            state.snapshot.detail = message.to_owned();
+        }
+        self.emit_error(message);
+        self.emit_state().await;
+    }
+
+    fn emit_error(&self, message: &str) {
+        let _ = self.events.send(NativeInternetEvent {
+            name: "internetError".to_owned(),
+            payload: json!({ "message": message }),
+        });
+    }
+
+    async fn emit_state(&self) {
+        let snapshot = self.state.lock().await.snapshot.clone();
+        let _ = self.events.send(NativeInternetEvent {
+            name: "internetStateChanged".to_owned(),
+            payload: json!(snapshot),
+        });
+    }
+}
+
+fn strip_ice_candidates(sdp: &str) -> String {
+    sdp.lines()
+        .filter(|line| !line.starts_with("a=candidate:") && *line != "a=end-of-candidates")
+        .collect::<Vec<_>>()
+        .join("\r\n") + "\r\n"
+}
+
+fn safety_code(local_sdp: &str, remote_sdp: &str) -> Option<String> {
+    let mut fingerprints = vec![
+        extract_dtls_fingerprint(local_sdp)?,
+        extract_dtls_fingerprint(remote_sdp)?,
+    ];
+    fingerprints.sort();
+    if fingerprints[0] == fingerprints[1] { return None; }
+    let digest = Sha256::digest(format!("{}:{}", fingerprints[0], fingerprints[1]).as_bytes());
+    let number = u32::from_be_bytes(digest[..4].try_into().ok()?) % 100_000_000;
+    Some(format!("{:04}-{:04}", number / 10_000, number % 10_000))
+}
+
+fn extract_dtls_fingerprint(sdp: &str) -> Option<String> {
+    sdp.lines().find_map(|line| {
+        let mut parts = line.trim().split_whitespace();
+        let attribute = parts.next()?;
+        let value = parts.next()?;
+        if !attribute.eq_ignore_ascii_case("a=fingerprint:sha-256") { return None; }
+        let normalized = value.replace(':', "").to_ascii_uppercase();
+        if normalized.len() != 64 || !normalized.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(normalized)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safety_code_is_independent_of_fingerprint_order() {
+        let left = format!("v=0\r\na=fingerprint:sha-256 {}\r\n", "AA:".repeat(31) + "AA");
+        let right = format!("v=0\r\na=fingerprint:sha-256 {}\r\n", "BB:".repeat(31) + "BB");
+        assert_eq!(safety_code(&left, &right), safety_code(&right, &left));
+        assert!(safety_code(&left, &right).is_some());
+    }
+
+    #[test]
+    fn safety_code_rejects_missing_or_invalid_dtls_fingerprints() {
+        assert!(safety_code("v=0\r\n", "v=0\r\n").is_none());
+        assert!(extract_dtls_fingerprint("a=fingerprint:sha-256 not-a-fingerprint").is_none());
+    }
+
+    #[test]
+    fn candidate_stripping_keeps_non_ice_sdp_lines() {
+        let sdp = "v=0\r\na=group:BUNDLE 0\r\na=candidate:1 1 udp 1 127.0.0.1 1234 typ host\r\na=end-of-candidates\r\n";
+        let stripped = strip_ice_candidates(sdp);
+        assert!(stripped.contains("a=group:BUNDLE 0"));
+        assert!(!stripped.contains("a=candidate:"));
+        assert!(!stripped.contains("a=end-of-candidates"));
+    }
+}
