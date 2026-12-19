@@ -44,6 +44,16 @@ Compatibility and safety behavior:
 - Opening a full file computes SHA-256 and confirms the size did not change during hashing. Range opening skips the full hash and checks the expected size.
 - Final-component symlinks are not followed when opening file handles on Unix and Windows.
 
+### transfer (foundation in progress)
+
+The first Rust transfer slice adds:
+
+- `TransferError`: stable transfer error codes, messages, and chained causes.
+- `ResumeManifestStore`: Java Properties-compatible manifest persistence, atomic replacement, per-range SHA-256 validation, corrupt-range invalidation, and symlink rejection.
+- `ResumeManifest`: task/source metadata and completed-range accounting.
+
+This is not the complete Java `TransferService` port yet. The worker scheduler, TCP file-chunk streaming, multi-source range failover, cancellation/progress events, final integrity verification, and pause/resume orchestration are still pending.
+
 ### peer
 
 The `peer` module ports the non-streaming peer lifecycle and connection responsibilities:
@@ -54,7 +64,7 @@ The `peer` module ports the non-streaming peer lifecycle and connection responsi
 - `PeerConnection`: concurrent request/response handling, connection close lifecycle, and remote file-list/file-info operations.
 - `PeerError`: stable error codes and messages for the Rust peer runtime.
 
-The Java identity filenames and DER encoding are retained so the Rust implementation can reuse an existing RSA-3072 identity. File upload/download streaming, range scheduling, cancellation, transfer status messages, and durable resume manifests remain in the next `transfer` migration slice. The Java implementation remains active until that integration is complete.
+The Java identity filenames and DER encoding are retained so the Rust implementation can reuse an existing RSA-3072 identity. File upload/download streaming, range scheduling, cancellation, and transfer status messages remain in the rest of the `transfer` migration. The Java implementation remains active until that integration is complete.
 
 ## Validation
 
@@ -68,6 +78,6 @@ The GitHub Actions workflow `.github/workflows/rust-core.yml` runs the same comm
 
 ## Remaining migration work
 
-The Rust crate does not replace the Java process yet. Transfer scheduling, multi-source ranged transfer, durable resume manifests, LAN discovery announcements, Tauri commands/events, native dialogs, desktop settings persistence, and WebRTC Internet transport remain separate migration slices.
+The Rust crate does not replace the Java process yet. Transfer scheduling, multi-source ranged transfer, cancellation/progress orchestration, LAN discovery announcements, Tauri commands/events, native dialogs, desktop settings persistence, and WebRTC Internet transport remain separate migration slices.
 
 The Java source remains temporarily because the existing Java transfer and desktop bridge packages still depend on Java peer/model/protocol/sharing classes. Remove those Java packages only after their Rust replacements and integration tests have taken ownership of the behavior.
