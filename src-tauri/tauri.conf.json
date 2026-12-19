@@ -4,9 +4,9 @@
   "version": "1.0.0",
   "identifier": "com.tanh.p2pfilesharing",
   "build": {
-    "beforeDevCommand": "pnpm run dev:renderer",
+    "beforeDevCommand": "pnpm run generate:tauri-icon && pnpm run dev:renderer",
     "devUrl": "http://127.0.0.1:5173",
-    "beforeBuildCommand": "pnpm run build:renderer",
+    "beforeBuildCommand": "pnpm run generate:tauri-icon && pnpm run build:renderer",
     "frontendDist": "../dist/renderer"
   },
   "app": {
