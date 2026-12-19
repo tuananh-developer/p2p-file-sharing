@@ -195,6 +195,9 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
     ).unwrap();
     resume_manifest.chunk_hashes[0] = Some(hex::encode(Sha256::digest(&large_payload[..chunk_bytes])));
     ResumeManifestStore::save(&resume_manifest_path, &resume_manifest).unwrap();
+    let resumable = TransferService::list_resumable_downloads(&resume_directory).unwrap();
+    assert_eq!(resumable.len(), 1);
+    assert_eq!(resumable[0].task_id, resume_manifest.task_id);
     let resumed = transfer
         .resume_download(&[first.peer_id()], &resume_manifest_path)
         .await
