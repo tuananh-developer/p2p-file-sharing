@@ -658,3 +658,66 @@ fn remove_if_exists(path: &Path) -> Result<(), String> {
 fn io_message(error: std::io::Error) -> String {
     error.to_string()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn internet_receive_can_checkpoint_resume_and_publish_verified_file() {
+        let temporary = tempfile::tempdir().unwrap();
+        let staging = temporary.path().join("staging");
+        let destination = temporary.path().join("received.bin");
+        let payload: Vec<u8> = (0..70 * 1024).map(|index| (index % 239) as u8).collect();
+        let digest = hex::encode(Sha256::digest(&payload));
+        let transfer_id = Uuid::new_v4().to_string();
+
+        let first_store = InternetFileStore::new(staging.clone());
+        let first = first_store.begin_receive(
+            &transfer_id, "source.bin", payload.len() as u64, &digest,
+            destination.to_str().unwrap(),
+        ).unwrap();
+        let first_chunk = &payload[..MAX_CHUNK_BYTES];
+        let checkpoint = first_store.write_received_chunk(&first.handle_id, 0, first_chunk).unwrap();
+        assert_eq!(checkpoint.next_offset, MAX_CHUNK_BYTES as u64);
+        assert_eq!(checkpoint.committed_offset, 0);
+        first_store.suspend_receive(&first.handle_id).unwrap();
+        assert_eq!(first_store.get_resume_offset(
+            &transfer_id, "source.bin", payload.len() as u64, &digest,
+        ).unwrap(), MAX_CHUNK_BYTES as u64);
+
+        let resumed_store = InternetFileStore::new(staging);
+        let resumed = resumed_store.begin_receive(
+            &transfer_id, "source.bin", payload.len() as u64, &digest,
+            destination.to_str().unwrap(),
+        ).unwrap();
+        assert_eq!(resumed.offset, MAX_CHUNK_BYTES as u64);
+        resumed_store.write_received_chunk(
+            &resumed.handle_id,
+            resumed.offset,
+            &payload[resumed.offset as usize..],
+        ).unwrap();
+        let completed = resumed_store.complete_receive(&resumed.handle_id, &digest).unwrap();
+        assert_eq!(completed.file_name, "received.bin");
+        assert_eq!(completed.size, payload.len() as u64);
+        assert_eq!(fs::read(&destination).unwrap(), payload);
+        assert!(resumed_store.get_resume_offset(
+            &transfer_id, "source.bin", completed.size, &digest,
+        ).is_err());
+    }
+
+    #[test]
+    fn outgoing_shared_file_rejects_symlinks() {
+        let temporary = tempfile::tempdir().unwrap();
+        let shared = temporary.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        let outside = temporary.path().join("outside.txt");
+        fs::write(&outside, b"secret").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, shared.join("link.txt")).unwrap();
+
+        let store = InternetFileStore::new(temporary.path().join("staging"));
+        #[cfg(unix)]
+        assert!(store.open_shared_file(Some(shared.to_string_lossy().into_owned()), "link.txt").is_err());
+    }
+}
