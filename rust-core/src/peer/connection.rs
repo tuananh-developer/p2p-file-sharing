@@ -526,7 +526,7 @@ impl PeerConnection {
     }
 
 
-    fn begin_upload_transfer(
+    async fn begin_upload_transfer(
         &self,
         service: &PeerServiceInner,
         payload: &Value,
@@ -540,7 +540,7 @@ impl PeerConnection {
             transfer_id, self.remote.peer_id, self.remote.device_name.clone(),
             self.remote.host.clone(), file_name.to_owned(), total_bytes,
         ));
-        self.upload_transfers.blocking_lock().insert(transfer_id, Arc::clone(&session));
+        self.upload_transfers.lock().await.insert(transfer_id, Arc::clone(&session));
         self.publish_upload_status(
             service, &session, "TRANSFERRING",
             &format!("{} ({}) requested {}.", self.remote.device_name, self.remote.host, file_name),
@@ -605,7 +605,7 @@ impl PeerConnection {
         service.publish("uploadTransferStatusChanged", &self.upload_snapshot(session, detail));
     }
 
-    fn apply_remote_transfer_status(
+    async fn apply_remote_transfer_status(
         &self,
         service: &PeerServiceInner,
         payload: &Value,
@@ -617,8 +617,7 @@ impl PeerConnection {
         if !matches!(status, "COMPLETED" | "FAILED" | "CANCELLED" | "PAUSED") { return; }
         let detail = payload.get("detail").and_then(Value::as_str)
             .unwrap_or("The receiving peer reported a transfer status.");
-        let session = self.upload_transfers.try_lock().ok()
-            .and_then(|sessions| sessions.get(&transfer_id).cloned());
+        let session = self.upload_transfers.lock().await.get(&transfer_id).cloned();
         if let Some(session) = session {
             if session.file_name == file_name {
                 self.publish_upload_status(service, &session, status, detail);
@@ -643,10 +642,8 @@ impl PeerConnection {
         })
     }
 
-    fn interrupt_uploads(&self, service: &PeerServiceInner) {
-        let sessions = self.upload_transfers.try_lock().ok()
-            .map(|sessions| sessions.values().cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
+    async fn interrupt_uploads(&self, service: &PeerServiceInner) {
+        let sessions = self.upload_transfers.lock().await.values().cloned().collect::<Vec<_>>();
         for session in sessions {
             self.publish_upload_status(
                 service, &session, "INTERRUPTED",
