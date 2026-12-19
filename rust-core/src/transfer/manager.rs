@@ -258,9 +258,18 @@ impl TransferManager {
                 }
             }
         });
+        let target_tasks = Arc::clone(&tasks);
+        let target_update: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |selected_name| {
+            if let Ok(mut registry) = target_tasks.lock() {
+                if let Some(task) = registry.get_mut(&task_id) {
+                    task.snapshot.target_file_name = selected_name;
+                    let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
+                }
+            }
+        });
         let handle = tokio::spawn(async move {
             set_status(&tasks, task_id, TransferStatus::Connecting, "Revalidating source metadata.");
-            match service.resume_download_with_progress_and_cancel(&peers, &path, progress, source_update, cancel_rx).await {
+            match service.resume_download_with_progress_and_cancel(&peers, &path, progress, source_update, target_update, cancel_rx).await {
                 Ok(result) => {
                     update_finished(&tasks, task_id, result.total_bytes, result.total_bytes,
                         result.target_file_name, result.source_peer_ids.clone(), TransferStatus::Completed,
