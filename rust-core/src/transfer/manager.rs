@@ -306,10 +306,10 @@ impl TransferManager {
             let _ = handle.await;
         }
         let current = self.snapshot(task_id)?;
-        if current.status == TransferStatus::Cancelled {
-            self.cleanup_task_files(task_id)?;
-        } else if !current.status.is_terminal() {
-            set_status(&self.tasks, task_id, TransferStatus::Cancelled, "Cancelled by user.");
+        if current.status != TransferStatus::Completed && current.status != TransferStatus::Paused {
+            if !current.status.is_terminal() {
+                set_status(&self.tasks, task_id, TransferStatus::Cancelled, "Cancelled by user.");
+            }
             self.cleanup_task_files(task_id)?;
         }
         self.snapshot(task_id)
