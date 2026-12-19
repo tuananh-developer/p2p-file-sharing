@@ -182,6 +182,23 @@ impl TransferService {
         file_name: &str,
         destination_directory: &Path,
     ) -> Result<TransferResult, TransferError> {
+        self.download_from_peers_with_task_id(
+            Uuid::new_v4(),
+            candidate_peer_ids,
+            file_name,
+            destination_directory,
+            Arc::new(|_| {}),
+        ).await
+    }
+
+    pub async fn download_from_peers_with_task_id(
+        &self,
+        task_id: Uuid,
+        candidate_peer_ids: &[Uuid],
+        file_name: &str,
+        destination_directory: &Path,
+        on_range_completed: Arc<dyn Fn(u64) + Send + Sync>,
+    ) -> Result<TransferResult, TransferError> {
         if candidate_peer_ids.is_empty() || candidate_peer_ids.len() > 16 || !safe_name(file_name) {
             return Err(TransferError::new(
                 "INVALID_ARGUMENT",
@@ -235,7 +252,6 @@ impl TransferService {
             ));
         }
 
-        let task_id = Uuid::new_v4();
         let (target_file_name, destination) = reserve_unique_destination(
             destination_directory,
             file_name,
@@ -278,6 +294,7 @@ impl TransferService {
                     destination,
                     manifest,
                     manifest_path,
+                    Arc::clone(&on_range_completed),
                 ).await
             });
 
@@ -326,6 +343,7 @@ async fn download_one_range(
     destination: Arc<Mutex<DestinationReservation>>,
     manifest: Arc<Mutex<ResumeManifest>>,
     manifest_path: PathBuf,
+    on_range_completed: Arc<dyn Fn(u64) + Send + Sync>,
 ) -> Result<usize, TransferError> {
     let mut last_error = None;
     for peer_id in peer_order {
@@ -362,6 +380,7 @@ async fn download_one_range(
                     state.chunk_hashes[range.index] = Some(hash);
                     ResumeManifestStore::save(&manifest_path, &state)?;
                 }
+                on_range_completed(range.length);
                 return Ok(range.index);
             }
             Ok(()) => last_error = Some(TransferError::new(
