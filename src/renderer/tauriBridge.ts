@@ -5,7 +5,7 @@ import type {
   P2PBridgeApi,
   ResumableDownloadSnapshot,
   SharedDirectorySnapshot,
-} from "../../electron/shared/contracts";
+} from "../shared/contracts";
 
 type TauriRuntime = NonNullable<Window["__TAURI__"]>;
 
@@ -33,7 +33,6 @@ export function createTauriBridge(): P2PBridgeApi {
   const api: P2PBridgeApi = {
     backend: {
       getStatus: () => invoke<BackendStatusSnapshot>("backend_get_status"),
-      restart: () => invoke<BackendStatusSnapshot>("backend_restart"),
     },
     peer: {
       start: (input) => invoke("peer_start", input),
