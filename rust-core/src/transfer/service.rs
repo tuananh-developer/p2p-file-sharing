@@ -595,14 +595,13 @@ async fn download_one_range(
                     output.write_range(range.offset, &bytes)?;
                     output.sync()?;
                 }
-                let (completed_bytes, completed_chunks) = {
+                {
                     let mut state = manifest.lock()
                         .map_err(|_| TransferError::new("TRANSFER_INTERNAL", "Resume manifest lock was poisoned."))?;
                     state.chunk_hashes[range.index] = Some(hash);
                     ResumeManifestStore::save(&manifest_path, &state)?;
-                    (state.completed_bytes(), state.completed_chunks())
-                };
-                on_range_completed(completed_bytes, total_bytes, completed_chunks);
+                }
+                on_range_completed(range.length, total_bytes, 1);
                 return Ok(range.index);
             }
             Ok(()) => last_error = Some(TransferError::new(
