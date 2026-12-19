@@ -168,10 +168,23 @@ impl NativeInternetSession {
             return Err("ICE transport policy must be either all or relay.".to_owned());
         }
         let (signaling, default_invite) = SignalingClient::create_room(signaling_url, local_peer_id).await?;
-        let mut invite = signaling::decode_invite(&default_invite)?;
+        let mut invite = match signaling::decode_invite(&default_invite) {
+            Ok(invite) => invite,
+            Err(error) => {
+                let _ = signaling.leave().await;
+                return Err(error);
+            }
+        };
         invite.ice_transport_policy = ice_policy.to_owned();
-        let invite_code = signaling::encode_invite(&invite)?;
-        let session = Self::build(SessionBuildConfig {
+        let invite_code = match signaling::encode_invite(&invite) {
+            Ok(code) => code,
+            Err(error) => {
+                let _ = signaling.leave().await;
+                return Err(error);
+            }
+        };
+        let cleanup_signaling = signaling.clone();
+        let session = match Self::build(SessionBuildConfig {
             local_peer_id: local_peer_id.to_owned(),
             signaling,
             invite_code: Some(invite_code.clone()),
@@ -181,7 +194,13 @@ impl NativeInternetSession {
             shared_directory,
             receive_store,
             events,
-        }).await?;
+        }).await {
+            Ok(session) => session,
+            Err(error) => {
+                let _ = cleanup_signaling.leave().await;
+                return Err(error);
+            }
+        };
         Ok((session, invite_code))
     }
 
@@ -194,7 +213,8 @@ impl NativeInternetSession {
     ) -> Result<Arc<Self>, String> {
         let (signaling, invite) = SignalingClient::join_invite(invite_code, local_peer_id).await?;
         let policy = invite.ice_transport_policy.clone();
-        let session = Self::build(SessionBuildConfig {
+        let cleanup_signaling = signaling.clone();
+        match Self::build(SessionBuildConfig {
             local_peer_id: local_peer_id.to_owned(),
             signaling,
             invite_code: Some(invite_code.to_owned()),
@@ -204,8 +224,16 @@ impl NativeInternetSession {
             shared_directory,
             receive_store,
             events,
-        }).await?;
-        Ok(session)
+        }).await {
+            Ok(session) => Ok(session),
+            Err(error) => {
+                // Joining consumes the room's second member slot. Release it
+                // on local setup failure so the host receives peer-left and
+                // another attempt is not locked out until the room expires.
+                let _ = cleanup_signaling.leave().await;
+                Err(error)
+            }
+        }
     }
 
     async fn build(config: SessionBuildConfig) -> Result<Arc<Self>, String> {
