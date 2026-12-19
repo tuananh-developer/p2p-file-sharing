@@ -223,6 +223,22 @@ pub async fn cancel_peer_download(
 }
 
 #[tauri::command]
+pub async fn list_peer_upload_transfers(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::core::peer::UploadTransferSnapshot>, String> {
+    Ok(state.peer.read().await.list_upload_transfers().await)
+}
+
+#[tauri::command]
+pub async fn cancel_peer_upload_transfer(
+    transfer_id: String,
+    peer_id: String,
+    state: State<'_, AppState>,
+) -> Result<crate::core::peer::UploadTransferSnapshot, String> {
+    state.peer.read().await.cancel_upload_transfer(&transfer_id, &peer_id).await
+}
+
+#[tauri::command]
 pub async fn list_resumable_peer_downloads(
     destination_directory: String,
     state: State<'_, AppState>,
