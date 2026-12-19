@@ -6,7 +6,7 @@ import type {
 const PREFIX = "p2pfs1.";
 // Native WebRTC DataChannel currently accepts messages up to 16 KiB.
 const CHUNK_BYTES = 16 * 1024;
-const WINDOW_BYTES = CHUNK_BYTES * 4;
+const WINDOW_BYTES = 1024 * 1024; // Match the durable receiver checkpoint.
 const MAX_FILE_BYTES = 50 * 1024 * 1024 * 1024;
 
 export type IceTransportPolicyMode = "all" | "relay";
