@@ -126,18 +126,38 @@ pub async fn stop_peer(
     // the exclusive guard needed to stop the listener.
     state.peer.read().await.cancel_active_downloads().await;
 
-    let internet_session = state.internet_session.lock()
-        .map_err(|_| "Internet session state is poisoned.".to_owned())?
-        .take();
+    let mut cleanup_errors = Vec::new();
+    let internet_session = match state.internet_session.lock() {
+        Ok(mut slot) => slot.take(),
+        Err(_) => {
+            cleanup_errors.push("Internet session state is poisoned.".to_owned());
+            None
+        }
+    };
     if let Some(session) = internet_session {
-        session.close().await?;
+        if let Err(error) = session.close().await {
+            cleanup_errors.push(error);
+        }
     }
-    state.internet_send_handles.lock()
-        .map_err(|_| "Internet send-handle state is poisoned.".to_owned())?
-        .clear();
+    match state.internet_send_handles.lock() {
+        Ok(mut handles) => handles.clear(),
+        Err(_) => cleanup_errors.push("Internet send-handle state is poisoned.".to_owned()),
+    }
 
     state.discovery.lock().await.stop().await;
-    state.peer.write().await.stop().await
+    let peer_stop = state.peer.write().await.stop().await;
+    match (peer_stop, cleanup_errors.is_empty()) {
+        (Ok(snapshot), true) => Ok(snapshot),
+        (Ok(_), false) => Err(format!(
+            "Peer service stopped, but cleanup reported: {}",
+            cleanup_errors.join(" | ")
+        )),
+        (Err(error), true) => Err(error),
+        (Err(error), false) => Err(format!(
+            "Peer service stop failed: {error}. Additional cleanup errors: {}",
+            cleanup_errors.join(" | ")
+        )),
+    }
 }
 
 #[tauri::command]
