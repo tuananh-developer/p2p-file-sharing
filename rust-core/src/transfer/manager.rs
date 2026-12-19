@@ -93,12 +93,13 @@ impl TransferManager {
             return Err(TransferError::new("INVALID_FILE_NAME", "A safe file name is required."));
         }
         let destination = resolve_destination(destination)?;
+        let target_file_name = available_target_file_name(&destination, file_name)?;
         let task_id = Uuid::new_v4();
         let snapshot = TransferSnapshot {
             task_id,
             peer_id: peer_ids[0],
             file_name: file_name.to_owned(),
-            target_file_name: file_name.to_owned(),
+            target_file_name: target_file_name.clone(),
             status: TransferStatus::Queued,
             received_bytes: 0,
             total_bytes: 0,
@@ -125,10 +126,19 @@ impl TransferManager {
                 }
             }
         });
+        let target_tasks = Arc::clone(&tasks);
+        let target_update: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |selected_name| {
+            if let Ok(mut registry) = target_tasks.lock() {
+                if let Some(task) = registry.get_mut(&task_id) {
+                    task.snapshot.target_file_name = selected_name;
+                    let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
+                }
+            }
+        });
         let handle = tokio::spawn(async move {
             set_status(&tasks, task_id, TransferStatus::Connecting, "Checking source metadata.");
             match service.download_from_peers_with_task_id_and_cancel(
-                task_id, &peers, &name, &directory, progress, source_update, cancel_rx,
+                task_id, &peers, &name, &directory, progress, source_update, target_update, cancel_rx,
             ).await {
                 Ok(result) => {
                     update_finished(&tasks, task_id, result.total_bytes, result.total_bytes,
@@ -166,7 +176,7 @@ impl TransferManager {
         self.prune_history()?;
         Ok(DownloadAccepted {
             task_id,
-            target_file_name: file_name.to_owned(),
+            target_file_name,
             status: TransferStatus::Queued,
         })
     }
@@ -964,6 +974,41 @@ fn resolve_destination(directory: &Path) -> Result<PathBuf, TransferError> {
         return Err(TransferError::new("PERMISSION_DENIED", "The destination directory is not writable."));
     }
     Ok(canonical)
+}
+
+fn available_target_file_name(directory: &Path, original: &str) -> Result<String, TransferError> {
+    for suffix in 0..10_000 {
+        let candidate = if suffix == 0 {
+            original.to_owned()
+        } else {
+            match original.rfind('.') {
+                Some(dot) if dot > 0 => format!("{} ({suffix}){}", &original[..dot], &original[dot..]),
+                _ => format!("{original} ({suffix})"),
+            }
+        };
+        let paths = [
+            directory.join(&candidate),
+            directory.join(format!("{candidate}.part")),
+            directory.join(format!("{candidate}.part.resume")),
+            directory.join(format!(".{candidate}.reserve")),
+        ];
+        let mut occupied = false;
+        for path in paths {
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => { occupied = true; break; }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(TransferError::with_cause(
+                    "INVALID_DESTINATION",
+                    "Could not inspect a candidate destination filename.",
+                    error,
+                )),
+            }
+        }
+        if !occupied {
+            return Ok(candidate);
+        }
+    }
+    Err(TransferError::new("DESTINATION_NAME_EXHAUSTED", "Could not allocate a unique destination filename."))
 }
 
 fn safe_file_name(name: &str) -> bool {
