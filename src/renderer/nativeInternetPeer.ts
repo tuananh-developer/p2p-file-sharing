@@ -92,14 +92,15 @@ export class NativeInternetPeerSession implements InternetPeerSessionController 
     await this.bridge.sendFile(fileName);
   }
 
-  async acceptIncomingFile(): Promise<void> {
+  async acceptIncomingFile(): Promise<boolean> {
     this.assertOpen();
     const offer = this.incomingOffer;
     if (!offer) throw new Error("There is no incoming Internet file offer.");
     const received = await this.bridge.acceptIncomingFile(offer.fileName);
-    if (!received) return;
+    if (!received) return false;
     this.incomingOffer = null;
     this.callbacks.onIncomingFile(null);
+    return true;
   }
 
   async rejectIncomingFile(): Promise<void> {

@@ -123,7 +123,7 @@ export interface InternetPeerSessionController {
   joinInvite(code: string): Promise<void>;
   confirmSafetyCode(): void | Promise<InternetSessionSnapshot>;
   sendFile(fileName: string): Promise<void>;
-  acceptIncomingFile(): Promise<void>;
+  acceptIncomingFile(): Promise<boolean>;
   rejectIncomingFile(): void | Promise<void>;
   cancelTransfer(): Promise<void>;
   close(): Promise<void>;
@@ -1383,7 +1383,7 @@ export class InternetPeerSession implements InternetPeerSessionController {
     }
   }
 
-  async acceptIncomingFile(): Promise<void> {
+  async acceptIncomingFile(): Promise<boolean> {
     const offer = this.incomingOffer;
     if (!offer || !this.secure())
       throw new Error("There is no verified incoming file offer.");
@@ -1393,7 +1393,7 @@ export class InternetPeerSession implements InternetPeerSessionController {
       size: offer.size,
       sha256: offer.sha256,
     });
-    if (!target) return;
+    if (!target) return false;
     this.incoming = {
       id: offer.transferId,
       handleId: target.handleId,
@@ -1422,6 +1422,7 @@ export class InternetPeerSession implements InternetPeerSessionController {
       transferId: offer.transferId,
       nextOffset: target.offset,
     });
+    return true;
   }
 
   rejectIncomingFile(): void {

@@ -1098,23 +1098,35 @@ function App() {
   const handleCreateInternetInvite = () => {
     void runAction("internet-create", async () => {
       const session = createInternetSession();
-      const invite = await session.createInvite(SIGNALING_URL, iceTransportPolicy);
-      setNotice({
-        kind: "success",
-        message:
-          "Invite created. Send the complete code to the other peer through a trusted channel.",
-      });
+      try {
+        await session.createInvite(SIGNALING_URL, iceTransportPolicy);
+        setNotice({
+          kind: "success",
+          message:
+            "Invite created. Send the complete code to the other peer through a trusted channel.",
+        });
+      } catch (error) {
+        if (internetSession.current === session) internetSession.current = null;
+        await session.close().catch(() => undefined);
+        throw error;
+      }
     });
   };
 
   const handleJoinInternetInvite = () => {
     void runAction("internet-join", async () => {
       const session = createInternetSession();
-      await session.joinInvite(inviteInput);
-      setNotice({
-        kind: "success",
-        message: "Joined the rendezvous room. Waiting for ICE connectivity.",
-      });
+      try {
+        await session.joinInvite(inviteInput);
+        setNotice({
+          kind: "success",
+          message: "Joined the rendezvous room. Waiting for ICE connectivity.",
+        });
+      } catch (error) {
+        if (internetSession.current === session) internetSession.current = null;
+        await session.close().catch(() => undefined);
+        throw error;
+      }
     });
   };
 
@@ -1147,11 +1159,10 @@ function App() {
     void runAction("internet-accept-file", async () => {
       if (!internetSession.current)
         throw new Error("No Internet session is active.");
-      await internetSession.current.acceptIncomingFile();
-      setNotice({
-        kind: "success",
-        message: "Download destination selected. Receiving file.",
-      });
+      const accepted = await internetSession.current.acceptIncomingFile();
+      setNotice(accepted
+        ? { kind: "success", message: "Download destination selected. Receiving file." }
+        : { kind: "info", message: "Save dialog cancelled. The incoming offer is still available." });
     });
   };
 
