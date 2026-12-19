@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     fs,
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     sync::Arc,
@@ -40,6 +40,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_ACTIVE_REQUESTS: usize = 8;
 const MAX_FILE_CHUNK_BYTES: usize = 24 * 1024;
 const MAX_FILE_RANGE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_PARALLEL_FILE_RANGES: usize = 8;
+const MAX_MULTI_SOURCE_PEERS: usize = 16;
 
 trait AsyncPeerStream: AsyncRead + AsyncWrite {}
 impl<T> AsyncPeerStream for T where T: AsyncRead + AsyncWrite {}
@@ -245,6 +247,7 @@ pub struct PeerService {
     accept_task: Option<JoinHandle<()>>,
     connections: Arc<RwLock<HashMap<Uuid, Arc<ActivePeer>>>>,
     shared_directory: Arc<RwLock<SharedDirectoryService>>,
+    active_downloads: Mutex<HashMap<String, watch::Sender<bool>>>,
 }
 
 impl PeerService {
@@ -256,6 +259,7 @@ impl PeerService {
             accept_task: None,
             connections: Arc::new(RwLock::new(HashMap::new())),
             shared_directory,
+            active_downloads: Mutex::new(HashMap::new()),
         }
     }
 
@@ -350,6 +354,12 @@ impl PeerService {
     }
 
     pub async fn stop(&mut self) -> Result<PeerSnapshot, String> {
+        {
+            let active = self.active_downloads.lock().await;
+            for cancellation in active.values() {
+                let _ = cancellation.send(true);
+            }
+        }
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(true);
         }
@@ -582,9 +592,9 @@ impl PeerService {
         file_name: &str,
         destination_directory: &str,
     ) -> Result<DownloadedFileSnapshot, String> {
-        self.download_file_with_progress(
+        self.download_files_with_progress(
             Uuid::new_v4().to_string(),
-            peer_id,
+            vec![peer_id.to_owned()],
             file_name,
             destination_directory,
             None,
@@ -600,308 +610,386 @@ impl PeerService {
         destination_directory: &str,
         progress_events: Option<broadcast::Sender<DownloadProgressSnapshot>>,
     ) -> Result<DownloadedFileSnapshot, String> {
-        let remote_peer_id = Uuid::parse_str(peer_id)
-            .map_err(|_| "A valid peer ID is required.".to_owned())?;
+        self.download_files_with_progress(
+            task_id,
+            vec![peer_id.to_owned()],
+            file_name,
+            destination_directory,
+            progress_events,
+        )
+        .await
+    }
+
+    pub async fn download_files_with_progress(
+        &self,
+        task_id: String,
+        peer_ids: Vec<String>,
+        file_name: &str,
+        destination_directory: &str,
+        progress_events: Option<broadcast::Sender<DownloadProgressSnapshot>>,
+    ) -> Result<DownloadedFileSnapshot, String> {
+        Uuid::parse_str(&task_id).map_err(|_| "A valid transfer task ID is required.".to_owned())?;
         if !crate::core::shared_directory::is_safe_file_name(file_name) {
             return Err("The requested file name is invalid.".to_owned());
         }
 
-        let destination = Path::new(destination_directory.trim())
-            .canonicalize()
-            .map_err(|_| "The download directory cannot be accessed.".to_owned())?;
-        if !fs::metadata(&destination)
-            .map(|metadata| metadata.is_dir())
-            .unwrap_or(false)
+        let mut candidates = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for peer_id in peer_ids {
+            let parsed = Uuid::parse_str(&peer_id)
+                .map_err(|_| "A selected source contains an invalid peer ID.".to_owned())?;
+            if seen.insert(parsed) {
+                candidates.push((peer_id, parsed));
+            }
+        }
+        if candidates.is_empty() || candidates.len() > MAX_MULTI_SOURCE_PEERS {
+            return Err(format!(
+                "Select between 1 and {MAX_MULTI_SOURCE_PEERS} connected source peers."
+            ));
+        }
+
+        let (cancel_sender, cancel_receiver) = watch::channel(false);
         {
-            return Err("The download destination must be an existing directory.".to_owned());
+            let mut active = self.active_downloads.lock().await;
+            if active.contains_key(&task_id) {
+                return Err("A download with this task ID is already active.".to_owned());
+            }
+            if active.len() >= 32 {
+                return Err("Too many active downloads. Wait for another transfer to finish.".to_owned());
+            }
+            active.insert(task_id.clone(), cancel_sender);
         }
 
-        let final_path = destination.join(file_name);
-        match fs::symlink_metadata(&final_path) {
-            Ok(_) => return Err("The destination file already exists; it will not be overwritten.".to_owned()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err("The destination path cannot be inspected safely.".to_owned()),
-        }
+        let result = self
+            .run_multi_source_download(
+                task_id.clone(),
+                candidates,
+                file_name.to_owned(),
+                destination_directory.to_owned(),
+                progress_events,
+                cancel_receiver,
+            )
+            .await;
 
-        let peer = self
-            .connections
-            .read()
+        self.active_downloads.lock().await.remove(&task_id);
+        result
+    }
+
+    pub async fn cancel_download(&self, task_id: &str) -> Result<(), String> {
+        Uuid::parse_str(task_id).map_err(|_| "A valid transfer task ID is required.".to_owned())?;
+        let cancellation = self
+            .active_downloads
+            .lock()
             .await
-            .get(&remote_peer_id)
+            .get(task_id)
             .cloned()
-            .ok_or_else(|| "The requested peer is not connected.".to_owned())?;
+            .ok_or_else(|| "The requested download is not active.".to_owned())?;
+        cancellation
+            .send(true)
+            .map_err(|_| "The download has already stopped.".to_owned())
+    }
 
-        let request_id = Uuid::new_v4().to_string();
-        let frame = protocol::request(
-            &request_id,
-            REQUEST_FILE,
-            json!({ "fileName": file_name }),
-        )
-        .map_err(|error| error.to_string())?;
-        let (response_sender, response_receiver) = oneshot::channel();
-        let (chunk_sender, mut chunk_receiver) = mpsc::channel::<Value>(8);
-        peer.pending
-            .lock()
-            .await
-            .insert(request_id.clone(), response_sender);
-        peer.incoming_transfers
-            .lock()
-            .await
-            .insert(request_id.clone(), chunk_sender);
-
-        let write_result = peer.write_value(&frame).await;
-        if let Err(error) = write_result {
-            peer.pending.lock().await.remove(&request_id);
-            peer.incoming_transfers.lock().await.remove(&request_id);
-            return Err(error);
-        }
-
-        let response = match timeout(REQUEST_TIMEOUT, response_receiver).await {
-            Ok(Ok(response)) => response,
-            Ok(Err(_)) => {
-                peer.pending.lock().await.remove(&request_id);
-                peer.incoming_transfers.lock().await.remove(&request_id);
-                return Err("The peer disconnected before sending file metadata.".to_owned());
-            }
-            Err(_) => {
-                peer.pending.lock().await.remove(&request_id);
-                peer.incoming_transfers.lock().await.remove(&request_id);
-                let _ = peer.write_value(&protocol::cancel_transfer(&request_id)).await;
-                return Err("The peer did not provide file metadata in time.".to_owned());
-            }
-        };
-
-        let metadata_result = (|| {
-            if response.get("protocolVersion").and_then(Value::as_u64)
-                != Some(PROTOCOL_VERSION)
-            {
-                return Err("Peer returned an unsupported protocol response version.".to_owned());
-            }
-            if response.get("success").and_then(Value::as_bool) != Some(true) {
-                let error = response.get("error").and_then(Value::as_object);
-                let code = error
-                    .and_then(|value| value.get("code"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("PEER_REQUEST_FAILED");
-                let message = error
-                    .and_then(|value| value.get("message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("Peer request failed.");
-                return Err(format!("{code}: {message}"));
-            }
-            let data = response
-                .get("data")
-                .filter(|value| value.is_object())
-                .ok_or_else(|| "Peer returned malformed file metadata.".to_owned())?;
-            let returned_name = data
-                .get("fileName")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Peer returned an invalid file name.".to_owned())?;
-            let size = data
-                .get("size")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| "Peer returned an invalid file size.".to_owned())?;
-            let sha256 = data
-                .get("sha256")
-                .and_then(Value::as_str)
-                .filter(|value| {
-                    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-                })
-                .ok_or_else(|| "Peer returned an invalid SHA-256 digest.".to_owned())?
-                .to_ascii_lowercase();
-
-            if returned_name != file_name
-                || size > 50 * 1024 * 1024 * 1024
-            {
-                return Err("Peer returned file metadata that does not match the requested file.".to_owned());
-            }
-            Ok((size, sha256))
-        })();
-
-        let (expected_size, expected_hash) = match metadata_result {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                peer.pending.lock().await.remove(&request_id);
-                peer.incoming_transfers.lock().await.remove(&request_id);
-                let _ = peer.write_value(&protocol::cancel_transfer(&request_id)).await;
-                return Err(error);
-            }
-        };
-
-        let task_peer_id = remote_peer_id.to_string();
+    async fn run_multi_source_download(
+        &self,
+        task_id: String,
+        candidates: Vec<(String, Uuid)>,
+        file_name: String,
+        destination_directory: String,
+        progress_events: Option<broadcast::Sender<DownloadProgressSnapshot>>,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<DownloadedFileSnapshot, String> {
+        let first_peer_id = candidates
+            .first()
+            .map(|(peer_id, _)| peer_id.as_str())
+            .unwrap_or_default();
         let progress_context = DownloadProgressContext {
             task_id: &task_id,
-            peer_id: &task_peer_id,
-            file_name,
+            peer_id: first_peer_id,
+            file_name: &file_name,
         };
+        let mut total_bytes = 0_u64;
+        let mut completed_bytes = 0_u64;
 
         publish_download_progress(
             progress_events.as_ref(),
             &progress_context,
-            "TRANSFERRING",
+            "CONNECTING",
             0,
-            expected_size,
-            "Receiving file data over the authenticated peer connection.",
+            0,
+            "Checking file metadata on connected source peers.",
         );
 
-        let mut temporary = match tempfile::NamedTempFile::new_in(&destination) {
-            Ok(file) => file,
-            Err(error) => {
-                peer.pending.lock().await.remove(&request_id);
-                peer.incoming_transfers.lock().await.remove(&request_id);
-                let _ = peer.write_value(&protocol::cancel_transfer(&request_id)).await;
-                return Err(format!("Could not create a temporary download file: {error}"));
-            }
-        };
-        let mut hash = Sha256::new();
-        let mut received_bytes = 0_u64;
-        let mut expected_sequence = 0_u64;
-        let mut last_progress_bytes = 0_u64;
-        let mut last_progress_at = Instant::now();
+        let result = async {
+            let mut groups: HashMap<(u64, String), Vec<RangeSource>> = HashMap::new();
+            let peers = self.connections.read().await;
+            let connected: Vec<(String, Arc<ActivePeer>)> = candidates
+                .iter()
+                .filter_map(|(peer_id, parsed_id)| {
+                    peers.get(parsed_id).cloned().map(|peer| (peer_id.clone(), peer))
+                })
+                .collect();
+            drop(peers);
 
-        let transfer_result = async {
-            loop {
-                let frame = timeout(Duration::from_secs(30), chunk_receiver.recv())
+            if connected.is_empty() {
+                return Err("None of the selected source peers is connected.".to_owned());
+            }
+
+            for (peer_id, peer) in connected {
+                if *cancel.borrow() {
+                    return Err("TRANSFER_CANCELLED: The download was cancelled.".to_owned());
+                }
+                let metadata = match peer
+                    .send_request(REQUEST_FILE_INFO, json!({ "fileName": file_name }))
                     .await
-                    .map_err(|_| "No file data arrived for 30 seconds.".to_owned())?
-                    .ok_or_else(|| "The peer disconnected during the file transfer.".to_owned())?;
-
-                if frame.get("protocolVersion").and_then(Value::as_u64)
-                    != Some(PROTOCOL_VERSION)
                 {
-                    return Err("Peer sent an unsupported file-transfer frame version.".to_owned());
+                    Ok(metadata) => metadata,
+                    Err(_) => continue,
+                };
+                let returned_name = metadata.get("fileName").and_then(Value::as_str);
+                let size = metadata.get("size").and_then(Value::as_u64);
+                let sha256 = metadata
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .filter(|value| {
+                        value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+                    .map(str::to_ascii_lowercase);
+                let (Some(returned_name), Some(size), Some(sha256)) =
+                    (returned_name, size, sha256)
+                else {
+                    continue;
+                };
+                if returned_name != file_name || size > 50 * 1024 * 1024 * 1024 {
+                    continue;
                 }
 
-                match frame.get("type").and_then(Value::as_str) {
-                    Some(FILE_CHUNK) => {
-                        let sequence = frame
-                            .get("sequence")
-                            .and_then(Value::as_u64)
-                            .ok_or_else(|| "Peer sent a file chunk without a valid sequence.".to_owned())?;
-                        if sequence != expected_sequence {
-                            return Err("Peer sent file chunks out of order.".to_owned());
-                        }
-                        let encoded = frame
-                            .get("data")
-                            .and_then(Value::as_str)
-                            .ok_or_else(|| "Peer sent a file chunk without data.".to_owned())?;
-                        let bytes = BASE64
-                            .decode(encoded)
-                            .map_err(|_| "Peer sent invalid base64 file data.".to_owned())?;
-                        if bytes.is_empty()
-                            || bytes.len() > MAX_FILE_CHUNK_BYTES
-                            || received_bytes.saturating_add(bytes.len() as u64) > expected_size
-                        {
-                            return Err("Peer sent an empty, oversized or out-of-range file chunk.".to_owned());
-                        }
-                        temporary
-                            .write_all(&bytes)
-                            .map_err(|error| format!("Could not write downloaded file data: {error}"))?;
-                        hash.update(&bytes);
-                        received_bytes += bytes.len() as u64;
-                        expected_sequence += 1;
+                groups
+                    .entry((size, sha256))
+                    .or_default()
+                    .push(RangeSource { peer_id, peer });
+            }
 
-                        let now = Instant::now();
-                        let should_publish = received_bytes.saturating_sub(last_progress_bytes) >= 512 * 1024
-                            || now.duration_since(last_progress_at) >= Duration::from_millis(250);
-                        if should_publish {
-                            publish_download_progress(
-                                progress_events.as_ref(),
-                                &progress_context,
-                                "TRANSFERRING",
-                                received_bytes,
-                                expected_size,
-                                format!("Received {} of {} bytes.", received_bytes, expected_size),
-                            );
-                            last_progress_bytes = received_bytes;
-                            last_progress_at = now;
-                        }
-                    }
-                    Some(FILE_END) => {
-                        let succeeded = frame
-                            .get("success")
-                            .and_then(Value::as_bool)
-                            .ok_or_else(|| "Peer sent an invalid file-end status.".to_owned())?;
-                        let total_bytes = frame
-                            .get("totalBytes")
-                            .and_then(Value::as_u64)
-                            .ok_or_else(|| "Peer sent an invalid file-end byte count.".to_owned())?;
-                        if !succeeded {
-                            let error = frame.get("error").and_then(Value::as_object);
-                            let code = error
-                                .and_then(|value| value.get("code"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("TRANSFER_FAILED");
-                            let message = error
-                                .and_then(|value| value.get("message"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("The peer could not finish the transfer.");
-                            return Err(format!("{code}: {message}"));
-                        }
-                        if total_bytes != received_bytes || received_bytes != expected_size {
-                            return Err("Downloaded file size does not match the peer metadata.".to_owned());
-                        }
-                        let actual_hash = format!("{:x}", hash.finalize());
-                        if actual_hash != expected_hash {
-                            return Err("Downloaded file SHA-256 does not match the peer metadata.".to_owned());
-                        }
+            if groups.is_empty() {
+                return Err(format!(
+                    "No selected peer could provide valid metadata for '{file_name}'."
+                ));
+            }
 
-                        temporary
-                            .as_file()
-                            .sync_all()
-                            .map_err(|error| format!("Could not flush downloaded file data: {error}"))?;
-                        temporary
-                            .persist_noclobber(&final_path)
-                            .map_err(|error| {
-                                if error.error.kind() == std::io::ErrorKind::AlreadyExists {
-                                    "The destination file appeared during download; it was not overwritten.".to_owned()
-                                } else {
-                                    format!("Could not commit downloaded file: {}", error.error)
-                                }
-                            })?;
+            let mut matching_groups: Vec<((u64, String), Vec<RangeSource>)> = groups.into_iter().collect();
+            matching_groups.sort_by(|left, right| right.1.len().cmp(&left.1.len()));
+            if matching_groups.len() > 1
+                && matching_groups[0].1.len() == matching_groups[1].1.len()
+            {
+                return Err(
+                    "Selected peers advertise different file contents. Choose a source explicitly."
+                        .to_owned(),
+                );
+            }
+            let ((expected_size, expected_sha256), mut sources) = matching_groups.remove(0);
+            sources.sort_by(|left, right| left.peer_id.cmp(&right.peer_id));
+            total_bytes = expected_size;
 
-                        return Ok(DownloadedFileSnapshot {
-                            peer_id: remote_peer_id.to_string(),
-                            file_name: file_name.to_owned(),
-                            path: final_path.to_string_lossy().into_owned(),
-                            size: received_bytes,
-                            sha256: actual_hash,
-                        });
-                    }
-                    _ => return Err("Peer sent an unexpected file-transfer frame.".to_owned()),
+            let destination = Path::new(destination_directory.trim())
+                .canonicalize()
+                .map_err(|_| "The download directory cannot be accessed.".to_owned())?;
+            if !fs::metadata(&destination)
+                .map(|metadata| metadata.is_dir())
+                .unwrap_or(false)
+            {
+                return Err("The download destination must be an existing directory.".to_owned());
+            }
+
+            let final_path = destination.join(&file_name);
+            match fs::symlink_metadata(&final_path) {
+                Ok(_) => {
+                    return Err(
+                        "The destination file already exists; it will not be overwritten."
+                            .to_owned(),
+                    );
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    return Err("The destination path cannot be inspected safely.".to_owned());
                 }
             }
+
+            let mut temporary = tempfile::NamedTempFile::new_in(&destination)
+                .map_err(|error| format!("Could not create a temporary download file: {error}"))?;
+            temporary
+                .as_file()
+                .set_len(expected_size)
+                .map_err(|error| format!("Could not reserve the download file: {error}"))?;
+            let output = Arc::new(Mutex::new(
+                temporary
+                    .reopen()
+                    .map_err(|error| format!("Could not open the temporary download file: {error}"))?,
+            ));
+
+            let total_chunks = expected_size / MAX_FILE_RANGE_BYTES
+                + u64::from(expected_size % MAX_FILE_RANGE_BYTES != 0);
+            if total_chunks > 1_000_000 {
+                return Err("The file requires too many ranges for this transfer.".to_owned());
+            }
+
+            publish_download_progress(
+                progress_events.as_ref(),
+                &progress_context,
+                "TRANSFERRING",
+                0,
+                expected_size,
+                format!(
+                    "Downloading {total_chunks} ranges from {} matching peer(s).",
+                    sources.len()
+                ),
+            );
+
+            let mut next_chunk = 0_u64;
+            let mut join_set = JoinSet::new();
+            while next_chunk < total_chunks || !join_set.is_empty() {
+                if *cancel.borrow() {
+                    join_set.abort_all();
+                    return Err("TRANSFER_CANCELLED: The download was cancelled.".to_owned());
+                }
+
+                while next_chunk < total_chunks && join_set.len() < MAX_PARALLEL_FILE_RANGES {
+                    let offset = next_chunk * MAX_FILE_RANGE_BYTES;
+                    let length = (expected_size - offset).min(MAX_FILE_RANGE_BYTES);
+                    let range_sources = sources.clone();
+                    let output_file = Arc::clone(&output);
+                    let range_cancel = cancel.clone();
+                    let range_file_name = file_name.clone();
+                    let range_sha256 = expected_sha256.clone();
+                    let chunk_index = next_chunk;
+
+                    join_set.spawn(async move {
+                        download_range_with_failover(
+                            range_sources,
+                            range_file_name,
+                            expected_size,
+                            range_sha256,
+                            offset,
+                            length,
+                            chunk_index,
+                            output_file,
+                            range_cancel,
+                        )
+                        .await
+                    });
+                    next_chunk += 1;
+                }
+
+                let joined = tokio::select! {
+                    changed = cancel.changed() => {
+                        if changed.is_ok() && *cancel.borrow() {
+                            join_set.abort_all();
+                            return Err("TRANSFER_CANCELLED: The download was cancelled.".to_owned());
+                        }
+                        continue;
+                    }
+                    joined = join_set.join_next() => joined,
+                };
+
+                match joined {
+                    Some(Ok(Ok(bytes))) => {
+                        completed_bytes = completed_bytes.saturating_add(bytes);
+                        publish_download_progress(
+                            progress_events.as_ref(),
+                            &progress_context,
+                            "TRANSFERRING",
+                            completed_bytes,
+                            expected_size,
+                            format!("Received {completed_bytes} of {expected_size} bytes."),
+                        );
+                    }
+                    Some(Ok(Err(error))) => {
+                        join_set.abort_all();
+                        return Err(error);
+                    }
+                    Some(Err(error)) => {
+                        join_set.abort_all();
+                        return Err(format!("A file-range worker stopped unexpectedly: {error}"));
+                    }
+                    None => {}
+                }
+            }
+
+            if *cancel.borrow() {
+                return Err("TRANSFER_CANCELLED: The download was cancelled.".to_owned());
+            }
+
+            publish_download_progress(
+                progress_events.as_ref(),
+                &progress_context,
+                "VERIFYING",
+                completed_bytes,
+                expected_size,
+                "Verifying the assembled file with SHA-256.",
+            );
+
+            {
+                let output_file = output.lock().await;
+                output_file
+                    .sync_all()
+                    .map_err(|error| format!("Could not flush downloaded file data: {error}"))?;
+            }
+            drop(output);
+
+            if completed_bytes != expected_size || temporary.as_file().metadata()
+                .map_err(|error| format!("Could not inspect the assembled download: {error}"))?
+                .len() != expected_size
+            {
+                return Err("Downloaded file size does not match the advertised source metadata.".to_owned());
+            }
+
+            let actual_sha256 = sha256_file_path(temporary.path())?;
+            if actual_sha256 != expected_sha256 {
+                return Err("The assembled file SHA-256 does not match the source metadata.".to_owned());
+            }
+
+            temporary
+                .persist_noclobber(&final_path)
+                .map_err(|error| {
+                    if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                        "The destination file appeared during download; it was not overwritten.".to_owned()
+                    } else {
+                        format!("Could not commit downloaded file: {}", error.error)
+                    }
+                })?;
+
+            completed_bytes = expected_size;
+            Ok(DownloadedFileSnapshot {
+                peer_id: sources[0].peer_id.clone(),
+                file_name: file_name.clone(),
+                path: final_path.to_string_lossy().into_owned(),
+                size: expected_size,
+                sha256: actual_sha256,
+            })
         }
         .await;
 
-        peer.pending.lock().await.remove(&request_id);
-        peer.incoming_transfers.lock().await.remove(&request_id);
-        if transfer_result.is_err() {
-            let _ = peer.write_value(&protocol::cancel_transfer(&request_id)).await;
-        }
-
-        match &transfer_result {
-            Ok(downloaded) => publish_download_progress(
-                progress_events.as_ref(),
-                &progress_context,
+        let cancelled = *cancel.borrow()
+            || matches!(&result, Err(error) if error.starts_with("TRANSFER_CANCELLED"));
+        let (status, detail) = match &result {
+            Ok(downloaded) => (
                 "COMPLETED",
-                downloaded.size,
-                expected_size,
                 format!("SHA-256 verified. Saved to {}.", downloaded.path),
             ),
-            Err(error) => publish_download_progress(
-                progress_events.as_ref(),
-                &progress_context,
-                "FAILED",
-                received_bytes,
-                expected_size,
-                error.clone(),
-            ),
-        }
-        transfer_result
+            Err(error) if cancelled => ("CANCELLED", "Download cancelled by the user.".to_owned()),
+            Err(error) => ("FAILED", error.clone()),
+        };
+        publish_download_progress(
+            progress_events.as_ref(),
+            &progress_context,
+            status,
+            completed_bytes,
+            total_bytes,
+            detail,
+        );
+
+        result
     }
 
-    pub async fn search_files(&self, keyword: &str) -> PeerFileSearchResponse {
+    pub async fn search_files(&self, keyword: &str) -> PeerFileSearchResponse {&self, keyword: &str) -> PeerFileSearchResponse {
         let normalized = keyword.trim().to_lowercase();
         let peers = self.list().await;
         let mut results = Vec::new();
@@ -1451,6 +1539,254 @@ async fn stream_shared_file(
 }
 
 
+
+#[derive(Clone)]
+struct RangeSource {
+    peer_id: String,
+    peer: Arc<ActivePeer>,
+}
+
+async fn download_range_with_failover(
+    sources: Vec<RangeSource>,
+    file_name: String,
+    expected_size: u64,
+    expected_sha256: String,
+    offset: u64,
+    length: u64,
+    chunk_index: u64,
+    output: Arc<Mutex<fs::File>>,
+    cancel: watch::Receiver<bool>,
+) -> Result<u64, String> {
+    if sources.is_empty() {
+        return Err("No verified peer source is available for this range.".to_owned());
+    }
+    let start_index = (chunk_index as usize) % sources.len();
+    let mut failures = Vec::new();
+
+    for attempt in 0..sources.len() {
+        let source = &sources[(start_index + attempt) % sources.len()];
+        if *cancel.borrow() {
+            return Err("TRANSFER_CANCELLED: The download was cancelled.".to_owned());
+        }
+        match download_range_from_peer(
+            Arc::clone(&source.peer),
+            file_name.clone(),
+            expected_size,
+            expected_sha256.clone(),
+            offset,
+            length,
+            Arc::clone(&output),
+            cancel.clone(),
+        )
+        .await
+        {
+            Ok(bytes) => return Ok(bytes),
+            Err(error) if error.starts_with("TRANSFER_CANCELLED") => return Err(error),
+            Err(error) => failures.push(format!("{}: {error}", source.peer_id)),
+        }
+    }
+
+    Err(format!(
+        "No matching peer could provide range at offset {offset}. {}",
+        failures.join(" | ")
+    ))
+}
+
+async fn download_range_from_peer(
+    peer: Arc<ActivePeer>,
+    file_name: String,
+    expected_size: u64,
+    expected_sha256: String,
+    offset: u64,
+    length: u64,
+    output: Arc<Mutex<fs::File>>,
+    mut cancel: watch::Receiver<bool>,
+) -> Result<u64, String> {
+    let request_id = Uuid::new_v4().to_string();
+    let request = protocol::request(
+        &request_id,
+        REQUEST_FILE_RANGE,
+        json!({
+            "fileName": file_name,
+            "size": expected_size,
+            "sha256": expected_sha256,
+            "offset": offset,
+            "length": length,
+        }),
+    )
+    .map_err(|error| error.to_string())?;
+    let (response_sender, response_receiver) = oneshot::channel();
+    let (chunk_sender, mut chunk_receiver) = mpsc::channel::<Value>(8);
+    peer.pending
+        .lock()
+        .await
+        .insert(request_id.clone(), response_sender);
+    peer.incoming_transfers
+        .lock()
+        .await
+        .insert(request_id.clone(), chunk_sender);
+
+    let result = async {
+        peer.write_value(&request).await?;
+
+        let response = tokio::select! {
+            response = timeout(REQUEST_TIMEOUT, response_receiver) => {
+                match response {
+                    Ok(Ok(response)) => response,
+                    Ok(Err(_)) => return Err("Peer disconnected before acknowledging a file range.".to_owned()),
+                    Err(_) => return Err("Peer did not acknowledge a file range in time.".to_owned()),
+                }
+            }
+            changed = cancel.changed() => {
+                if changed.is_ok() && *cancel.borrow() {
+                    return Err("TRANSFER_CANCELLED: The download was cancelled.".to_owned());
+                }
+                return Err("The download cancellation channel closed unexpectedly.".to_owned());
+            }
+        };
+
+        if response.get("protocolVersion").and_then(Value::as_u64) != Some(PROTOCOL_VERSION) {
+            return Err("Peer returned an unsupported file-range response version.".to_owned());
+        }
+        if response.get("success").and_then(Value::as_bool) != Some(true) {
+            let error = response.get("error").and_then(Value::as_object);
+            let code = error
+                .and_then(|value| value.get("code"))
+                .and_then(Value::as_str)
+                .unwrap_or("PEER_REQUEST_FAILED");
+            let message = error
+                .and_then(|value| value.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("Peer rejected the file-range request.");
+            return Err(format!("{code}: {message}"));
+        }
+
+        let data = response
+            .get("data")
+            .filter(|value| value.is_object())
+            .ok_or_else(|| "Peer returned malformed file-range metadata.".to_owned())?;
+        if data.get("fileName").and_then(Value::as_str) != Some(file_name.as_str())
+            || data.get("size").and_then(Value::as_u64) != Some(expected_size)
+            || data.get("sha256").and_then(Value::as_str)
+                != Some(expected_sha256.as_str())
+            || data.get("offset").and_then(Value::as_u64) != Some(offset)
+            || data.get("length").and_then(Value::as_u64) != Some(length)
+        {
+            return Err("Peer returned metadata for a different file version or byte range.".to_owned());
+        }
+
+        let mut received = 0_u64;
+        let mut expected_sequence = 0_u64;
+        loop {
+            if *cancel.borrow() {
+                return Err("TRANSFER_CANCELLED: The download was cancelled.".to_owned());
+            }
+            let frame = tokio::select! {
+                frame = timeout(Duration::from_secs(30), chunk_receiver.recv()) => {
+                    frame
+                        .map_err(|_| "No file-range data arrived for 30 seconds.".to_owned())?
+                        .ok_or_else(|| "Peer disconnected while sending a file range.".to_owned())?
+                }
+                changed = cancel.changed() => {
+                    if changed.is_ok() && *cancel.borrow() {
+                        return Err("TRANSFER_CANCELLED: The download was cancelled.".to_owned());
+                    }
+                    return Err("The download cancellation channel closed unexpectedly.".to_owned());
+                }
+            };
+
+            if frame.get("protocolVersion").and_then(Value::as_u64) != Some(PROTOCOL_VERSION) {
+                return Err("Peer sent an unsupported file-range frame version.".to_owned());
+            }
+
+            match frame.get("type").and_then(Value::as_str) {
+                Some(FILE_CHUNK) => {
+                    let sequence = frame
+                        .get("sequence")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| "Peer sent a range chunk without a valid sequence.".to_owned())?;
+                    if sequence != expected_sequence {
+                        return Err("Peer sent range chunks out of order.".to_owned());
+                    }
+                    let encoded = frame
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "Peer sent a range chunk without data.".to_owned())?;
+                    let bytes = BASE64
+                        .decode(encoded)
+                        .map_err(|_| "Peer sent invalid base64 range data.".to_owned())?;
+                    if bytes.is_empty()
+                        || bytes.len() > MAX_FILE_CHUNK_BYTES
+                        || received.saturating_add(bytes.len() as u64) > length
+                    {
+                        return Err("Peer sent an empty, oversized or out-of-range chunk.".to_owned());
+                    }
+                    {
+                        let mut file = output.lock().await;
+                        file.seek(SeekFrom::Start(offset + received))
+                            .map_err(|error| format!("Could not seek in the temporary download: {error}"))?;
+                        file.write_all(&bytes)
+                            .map_err(|error| format!("Could not write downloaded range data: {error}"))?;
+                    }
+                    received += bytes.len() as u64;
+                    expected_sequence += 1;
+                }
+                Some(FILE_END) => {
+                    let succeeded = frame
+                        .get("success")
+                        .and_then(Value::as_bool)
+                        .ok_or_else(|| "Peer sent an invalid file-range end status.".to_owned())?;
+                    let total_bytes = frame
+                        .get("totalBytes")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| "Peer sent an invalid file-range byte count.".to_owned())?;
+                    if !succeeded {
+                        let error = frame.get("error").and_then(Value::as_object);
+                        let code = error
+                            .and_then(|value| value.get("code"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("TRANSFER_FAILED");
+                        let message = error
+                            .and_then(|value| value.get("message"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("Peer could not finish the requested range.");
+                        return Err(format!("{code}: {message}"));
+                    }
+                    if total_bytes != received || received != length {
+                        return Err("Peer sent an incomplete file range.".to_owned());
+                    }
+                    return Ok(received);
+                }
+                _ => return Err("Peer sent an unexpected file-range frame.".to_owned()),
+            }
+        }
+    }
+    .await;
+
+    peer.pending.lock().await.remove(&request_id);
+    peer.incoming_transfers.lock().await.remove(&request_id);
+    if result.is_err() {
+        let _ = peer.write_value(&protocol::cancel_transfer(&request_id)).await;
+    }
+    result
+}
+
+fn sha256_file_path(path: &Path) -> Result<String, String> {
+    let mut file = fs::File::open(path)
+        .map_err(|error| format!("Could not open the completed download for verification: {error}"))?;
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0_u8; 256 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| format!("Could not read the completed download for verification: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
 
 #[cfg(test)]
 mod tests {

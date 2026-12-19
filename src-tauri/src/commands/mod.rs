@@ -193,6 +193,36 @@ pub async fn download_peer_file(
 }
 
 #[tauri::command]
+pub async fn download_peer_files(
+    task_id: String,
+    peer_ids: Vec<String>,
+    file_name: String,
+    destination_directory: String,
+    state: State<'_, AppState>,
+) -> Result<crate::core::peer::DownloadedFileSnapshot, String> {
+    state
+        .peer
+        .read()
+        .await
+        .download_files_with_progress(
+            task_id,
+            peer_ids,
+            &file_name,
+            &destination_directory,
+            Some(state.transfer_events.clone()),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn cancel_peer_download(
+    task_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state.peer.read().await.cancel_download(&task_id).await
+}
+
+#[tauri::command]
 pub async fn search_peer_files(
     keyword: String,
     state: State<'_, AppState>,

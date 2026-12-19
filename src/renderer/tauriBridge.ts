@@ -57,7 +57,12 @@ function ensureNativeEvents(): void {
       ),
       window.__TAURI__.event.listen<Record<string, unknown>>(
         "transferProgress",
-        ({ payload }) => publish("transferProgress", payload),
+        ({ payload }) => {
+          const snapshot = payload as unknown as TransferSnapshot;
+          const previous = transfers.get(snapshot.taskId);
+          transfers.set(snapshot.taskId, { ...previous, ...snapshot });
+          publish("transferProgress", payload);
+        },
       ),
       window.__TAURI__.event.listen<Record<string, unknown>>(
         "transferStatusChanged",
@@ -145,47 +150,25 @@ async function startDownload(
   };
   updateTransfer(initial);
 
-  // Rust owns the socket, TLS session, file writes and SHA-256 verification.
-  // Run the command after returning the task ID so the existing React UI can
-  // display the transfer and receive terminal status events.
-  void (async () => {
-    const failures: string[] = [];
-    for (const peerId of candidates) {
-      updateTransfer({
-        ...initial,
-        peerId,
-        status: "TRANSFERRING",
-        detail: "Downloading from " + peerId + " over TLS 1.3.",
-        sourcePeerIds: [peerId],
-      });
-      try {
-        const downloaded = await window.__TAURI__.core.invoke<DownloadedFileSnapshot>(
-          "download_peer_file",
-          { taskId, peerId, fileName, destinationDirectory },
-        );
-        updateTransfer({
-          ...initial,
-          peerId: downloaded.peerId,
-          fileName: downloaded.fileName,
-          targetFileName: downloaded.fileName,
-          status: "COMPLETED",
-          receivedBytes: downloaded.size,
-          totalBytes: downloaded.size,
-          detail: "SHA-256 verified. Saved to " + downloaded.path,
-          sourcePeerIds: [downloaded.peerId],
-        });
-        return;
-      } catch (error) {
-        failures.push(peerId + ": " + errorText(error));
-      }
-    }
-
+  // Rust owns source validation, concurrent range scheduling, TLS sessions,
+  // file writes, cancellation and final SHA-256 verification.
+  void window.__TAURI__.core.invoke<DownloadedFileSnapshot>(
+    "download_peer_files",
+    { taskId, peerIds: candidates, fileName, destinationDirectory },
+  ).then((downloaded) => {
     updateTransfer({
       ...initial,
-      status: "FAILED",
-      detail: failures.join(" | ") || "No source peer was available.",
+      peerId: downloaded.peerId,
+      fileName: downloaded.fileName,
+      targetFileName: downloaded.fileName,
+      status: "COMPLETED",
+      receivedBytes: downloaded.size,
+      totalBytes: downloaded.size,
+      detail: "SHA-256 verified. Saved to " + downloaded.path,
+      sourcePeerIds: candidates,
     });
-  })().catch((error: unknown) => {
+  }).catch((error: unknown) => {
+    if (transfers.get(taskId)?.status === "CANCELLED") return;
     updateTransfer({
       ...initial,
       status: "FAILED",
@@ -288,7 +271,20 @@ export function installTauriBridge(): void {
     transfer: {
       download: (peerId, fileName) => startDownload([peerId], fileName),
       downloadMulti: (peerIds, fileName) => startDownload(peerIds, fileName),
-      cancel: async (_taskId): Promise<TransferSnapshot> => unsupported("Transfer cancellation"),
+      cancel: async (taskId): Promise<TransferSnapshot> => {
+        const current = transfers.get(taskId);
+        if (!current) {
+          throw new Error("The requested download is not present in this session.");
+        }
+        await invoke<void>("cancel_peer_download", { taskId });
+        const cancelled: TransferSnapshot = {
+          ...current,
+          status: "CANCELLED",
+          detail: "Cancellation requested. Waiting for native transfer shutdown.",
+        };
+        updateTransfer(cancelled);
+        return cancelled;
+      },
       list: async () => [...transfers.values()].sort((a, b) => b.taskId.localeCompare(a.taskId)),
       listResumable: async (_promptForDirectory?: boolean): Promise<ResumableDownloadSnapshot[]> =>
         unsupported("Resumable LAN downloads"),

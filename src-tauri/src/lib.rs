@@ -135,6 +135,8 @@ pub fn run() {
             commands::disconnect_peer,
             commands::list_remote_files,
             commands::download_peer_file,
+            commands::download_peer_files,
+            commands::cancel_peer_download,
             commands::search_peer_files,
             commands::start_lan_discovery,
             commands::stop_lan_discovery,
