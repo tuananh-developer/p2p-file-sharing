@@ -796,6 +796,23 @@ mod tests {
     }
 
     #[test]
+    fn transfer_events_serialize_with_camel_case_payloads() {
+        let event = TransferEvent::Progress {
+            task_id: Uuid::new_v4(),
+            received_bytes: 10,
+            total_bytes: 20,
+            completed_chunks: 1,
+            total_chunks: 2,
+            percent: 50.0,
+        };
+        let value = serde_json::to_value(event).unwrap();
+        assert_eq!(value["type"], "progress");
+        assert_eq!(value["data"]["receivedBytes"], 10);
+        assert_eq!(value["data"]["totalChunks"], 2);
+        assert!(value["data"].get("received_bytes").is_none());
+    }
+
+    #[test]
     fn progress_callback_does_not_reopen_terminal_tasks() {
         let task_id = Uuid::new_v4();
         let mut terminal = snapshot(task_id);
