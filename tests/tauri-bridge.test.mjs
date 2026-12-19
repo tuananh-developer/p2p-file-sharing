@@ -61,7 +61,6 @@ test("Tauri bridge maps every public bridge method to the native API", async (t)
 
   const api = createTauriBridge();
   assert.deepEqual(await api.backend.getStatus(), { status: "READY", runtime: "TAURI_IN_PROCESS" });
-  await api.backend.restart();
   await api.peer.start({ bindAddress: "0.0.0.0", port: 37611 });
   await api.peer.stop();
   await api.peer.getStatus();
@@ -99,7 +98,7 @@ test("Tauri bridge maps every public bridge method to the native API", async (t)
   await api.internet.suspendReceive("receive-handle");
 
   assert.deepEqual(runtime.calls.map((call) => call.command), [
-    "backend_get_status", "backend_restart",
+    "backend_get_status",
     "peer_start", "peer_stop", "peer_get_status", "peer_list", "peer_discovered_list",
     "peer_connect", "peer_disconnect", "peer_get_device_name", "peer_set_device_name",
     "share_set_directory", "share_get_directory", "share_list_local_files",
@@ -206,7 +205,7 @@ test("Tauri bridge commands are implemented and registered by the Rust runtime",
 
   assert.deepEqual(missingRegistration, [], "every bridge invocation must be registered in generate_handler!");
   assert.deepEqual(missingImplementation, [], "every bridge invocation must have a #[tauri::command] Rust implementation");
-  assert.equal(bridgeCommands.size, 37, "update the parity audit when the public bridge contract changes");
+  assert.equal(bridgeCommands.size, 36, "update the parity audit when the public bridge contract changes");
 });
 
 
