@@ -28,6 +28,7 @@ pub struct TransferResult {
     pub task_id: Uuid,
     pub source_peer_ids: Vec<Uuid>,
     pub file_name: String,
+    pub target_file_name: String,
     pub target_path: PathBuf,
     pub total_bytes: u64,
     pub sha256: String,
@@ -231,7 +232,7 @@ impl TransferService {
         }
 
         let task_id = Uuid::new_v4();
-        let destination = DestinationReservation::create(
+        let (target_file_name, destination) = reserve_unique_destination(
             destination_directory,
             file_name,
             total_bytes,
@@ -242,7 +243,7 @@ impl TransferService {
         let manifest = ResumeManifestStore::create(
             task_id,
             file_name,
-            file_name,
+            target_file_name.clone(),
             total_bytes,
             &sha256,
             DEFAULT_CHUNK_BYTES as u32,
@@ -295,6 +296,7 @@ impl TransferService {
             task_id,
             source_peer_ids: source_peers.clone(),
             file_name: file_name.to_owned(),
+            target_file_name,
             target_path,
             total_bytes,
             sha256,
@@ -369,6 +371,37 @@ async fn download_one_range(
         "PEER_NOT_CONNECTED",
         "No eligible source could provide the requested range.",
     )))
+}
+
+
+fn reserve_unique_destination(
+    directory: &Path,
+    original_name: &str,
+    total_bytes: u64,
+    sha256: &str,
+) -> Result<(String, DestinationReservation), TransferError> {
+    for suffix in 0..10_000 {
+        let candidate = candidate_name(original_name, suffix);
+        match DestinationReservation::create(directory, &candidate, total_bytes, sha256) {
+            Ok(reservation) => return Ok((candidate, reservation)),
+            Err(error) if error.code() == "DESTINATION_CONFLICT" => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(TransferError::new(
+        "DESTINATION_NAME_EXHAUSTED",
+        "Could not allocate a unique destination filename.",
+    ))
+}
+
+fn candidate_name(original: &str, suffix: usize) -> String {
+    if suffix == 0 {
+        return original.to_owned();
+    }
+    match original.rfind('.') {
+        Some(dot) if dot > 0 => format!("{} ({suffix}){}", &original[..dot], &original[dot..]),
+        _ => format!("{original} ({suffix})"),
+    }
 }
 
 fn rotate_peers(peers: &[Uuid], first: Uuid) -> Vec<Uuid> {
