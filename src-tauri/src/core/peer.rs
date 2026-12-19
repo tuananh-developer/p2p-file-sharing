@@ -118,6 +118,29 @@ pub struct DownloadProgressSnapshot {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadTransferSnapshot {
+    pub transfer_id: String,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub peer_host: String,
+    pub file_name: String,
+    pub sent_bytes: u64,
+    pub total_bytes: u64,
+    pub status: String,
+    pub detail: String,
+    pub started_at: String,
+    pub updated_at: String,
+}
+
+struct UploadTransferEntry {
+    snapshot: UploadTransferSnapshot,
+    cancellation: watch::Sender<bool>,
+    active_requests: u32,
+    failure: Option<(String, String)>,
+}
+
 struct DownloadProgressContext<'a> {
     task_id: &'a str,
     peer_id: &'a str,
@@ -151,19 +174,151 @@ struct ActivePeer {
     pending: Mutex<HashMap<String, oneshot::Sender<Value>>>,
     cancelled_transfers: Mutex<HashMap<String, watch::Sender<bool>>>,
     incoming_transfers: Mutex<HashMap<String, mpsc::Sender<Value>>>,
+    upload_transfers: Mutex<HashMap<String, UploadTransferEntry>>,
+    upload_events: broadcast::Sender<UploadTransferSnapshot>,
     request_slots: Arc<Semaphore>,
 }
 
 impl ActivePeer {
-    fn new(snapshot: RemotePeerSnapshot, writer: PeerWriter) -> Self {
+    fn new(snapshot: RemotePeerSnapshot, writer: PeerWriter, upload_events: broadcast::Sender<UploadTransferSnapshot>) -> Self {
         Self {
             snapshot: RwLock::new(snapshot),
             writer: Mutex::new(writer),
             pending: Mutex::new(HashMap::new()),
             cancelled_transfers: Mutex::new(HashMap::new()),
             incoming_transfers: Mutex::new(HashMap::new()),
+            upload_transfers: Mutex::new(HashMap::new()),
+            upload_events,
             request_slots: Arc::new(Semaphore::new(MAX_ACTIVE_REQUESTS)),
         }
+    }
+
+    async fn begin_upload(&self, transfer_id: &str, file_name: &str, total_bytes: u64) -> Result<watch::Receiver<bool>, String> {
+        if transfer_id.trim().is_empty() || transfer_id.len() > 128 {
+            return Err("Invalid upload transfer ID.".to_owned());
+        }
+        let peer = self.snapshot().await;
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        let mut transfers = self.upload_transfers.lock().await;
+        let entry = transfers.entry(transfer_id.to_owned()).or_insert_with(|| {
+            let (cancellation, _) = watch::channel(false);
+            UploadTransferEntry {
+                snapshot: UploadTransferSnapshot {
+                    transfer_id: transfer_id.to_owned(),
+                    peer_id: peer.peer_id.clone(),
+                    peer_name: peer.device_name.clone(),
+                    peer_host: peer.host.clone(),
+                    file_name: file_name.to_owned(),
+                    sent_bytes: 0,
+                    total_bytes,
+                    status: "TRANSFERRING".to_owned(),
+                    detail: "Sending shared file to the connected peer.".to_owned(),
+                    started_at: now.clone(),
+                    updated_at: now.clone(),
+                },
+                cancellation,
+                active_requests: 0,
+                failure: None,
+            }
+        });
+        if entry.snapshot.file_name != file_name || entry.snapshot.total_bytes != total_bytes {
+            return Err("The transfer ID is already associated with different file metadata.".to_owned());
+        }
+        if entry.snapshot.status != "TRANSFERRING" {
+            let (cancellation, _) = watch::channel(false);
+            entry.cancellation = cancellation;
+            entry.active_requests = 0;
+            entry.failure = None;
+            entry.snapshot.sent_bytes = 0;
+            entry.snapshot.status = "TRANSFERRING".to_owned();
+            entry.snapshot.detail = "Sending shared file to the connected peer.".to_owned();
+            entry.snapshot.started_at = now.clone();
+        }
+        entry.active_requests = entry.active_requests.saturating_add(1);
+        entry.snapshot.updated_at = now;
+        let snapshot = entry.snapshot.clone();
+        let receiver = entry.cancellation.subscribe();
+        let _ = self.upload_events.send(snapshot);
+        Ok(receiver)
+    }
+
+    async fn record_upload_progress(&self, transfer_id: &str, sent_bytes: u64) {
+        let snapshot = {
+            let mut transfers = self.upload_transfers.lock().await;
+            let Some(entry) = transfers.get_mut(transfer_id) else { return; };
+            if entry.snapshot.status != "TRANSFERRING" { return; }
+            entry.snapshot.sent_bytes = entry.snapshot.sent_bytes.saturating_add(sent_bytes).min(entry.snapshot.total_bytes);
+            entry.snapshot.updated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+            entry.snapshot.clone()
+        };
+        let _ = self.upload_events.send(snapshot);
+    }
+
+    async fn finish_upload(&self, transfer_id: &str, error: Option<(String, String)>) {
+        let snapshot = {
+            let mut transfers = self.upload_transfers.lock().await;
+            let Some(entry) = transfers.get_mut(transfer_id) else { return; };
+            entry.active_requests = entry.active_requests.saturating_sub(1);
+            if let Some(error) = error {
+                entry.failure = Some(error);
+                let _ = entry.cancellation.send(true);
+            }
+            if entry.active_requests == 0 && entry.snapshot.status == "TRANSFERRING" {
+                if let Some((code, message)) = entry.failure.take() {
+                    entry.snapshot.status = if code == "TRANSFER_CANCELLED" { "CANCELLED" } else { "FAILED" }.to_owned();
+                    entry.snapshot.detail = message;
+                } else {
+                    entry.snapshot.status = "COMPLETED".to_owned();
+                    entry.snapshot.sent_bytes = entry.snapshot.total_bytes;
+                    entry.snapshot.detail = "The peer received all requested file bytes.".to_owned();
+                }
+            }
+            entry.snapshot.updated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+            entry.snapshot.clone()
+        };
+        let _ = self.upload_events.send(snapshot);
+    }
+
+    async fn cancel_upload(&self, transfer_id: &str) -> Result<UploadTransferSnapshot, String> {
+        let snapshot = {
+            let mut transfers = self.upload_transfers.lock().await;
+            let entry = transfers.get_mut(transfer_id).ok_or_else(|| "The requested outgoing upload is not active.".to_owned())?;
+            if entry.snapshot.status != "TRANSFERRING" {
+                return Err("The requested outgoing upload has already stopped.".to_owned());
+            }
+            let _ = entry.cancellation.send(true);
+            entry.snapshot.status = "CANCELLED".to_owned();
+            entry.snapshot.detail = "Upload cancelled from this device.".to_owned();
+            entry.snapshot.updated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+            entry.snapshot.clone()
+        };
+        let _ = self.upload_events.send(snapshot.clone());
+        Ok(snapshot)
+    }
+
+    async fn list_uploads(&self) -> Vec<UploadTransferSnapshot> {
+        let transfers = self.upload_transfers.lock().await;
+        let mut snapshots = transfers.values().map(|entry| entry.snapshot.clone()).collect::<Vec<_>>();
+        snapshots.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+        snapshots
+    }
+
+    async fn interrupt_uploads(&self) {
+        let snapshots = {
+            let mut transfers = self.upload_transfers.lock().await;
+            let mut snapshots = Vec::new();
+            for entry in transfers.values_mut() {
+                if entry.snapshot.status == "TRANSFERRING" {
+                    let _ = entry.cancellation.send(true);
+                    entry.snapshot.status = "INTERRUPTED".to_owned();
+                    entry.snapshot.detail = "The peer connection closed before the upload completed.".to_owned();
+                    entry.snapshot.updated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+                    snapshots.push(entry.snapshot.clone());
+                }
+            }
+            snapshots
+        };
+        for snapshot in snapshots { let _ = self.upload_events.send(snapshot); }
     }
 
     async fn snapshot(&self) -> RemotePeerSnapshot {
@@ -247,6 +402,7 @@ pub struct PeerService {
     connections: Arc<RwLock<HashMap<Uuid, Arc<ActivePeer>>>>,
     shared_directory: Arc<RwLock<SharedDirectoryService>>,
     active_downloads: Mutex<HashMap<String, watch::Sender<bool>>>,
+    upload_events: broadcast::Sender<UploadTransferSnapshot>,
 }
 
 impl PeerService {
@@ -259,11 +415,34 @@ impl PeerService {
             connections: Arc::new(RwLock::new(HashMap::new())),
             shared_directory,
             active_downloads: Mutex::new(HashMap::new()),
+            upload_events: broadcast::channel(256).0,
         }
     }
 
     pub fn default_port() -> u16 {
         DEFAULT_LISTENING_PORT
+    }
+
+    pub fn upload_event_sender(&self) -> broadcast::Sender<UploadTransferSnapshot> {
+        self.upload_events.clone()
+    }
+
+    pub async fn list_upload_transfers(&self) -> Vec<UploadTransferSnapshot> {
+        let peers = self.connections.read().await;
+        let mut snapshots = Vec::new();
+        for peer in peers.values() { snapshots.extend(peer.list_uploads().await); }
+        snapshots.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+        snapshots
+    }
+
+    pub async fn cancel_upload_transfer(&self, transfer_id: &str, peer_id: &str) -> Result<UploadTransferSnapshot, String> {
+        if transfer_id.trim().is_empty() || transfer_id.len() > 128 {
+            return Err("A valid upload transfer ID is required.".to_owned());
+        }
+        let peer_id = Uuid::parse_str(peer_id).map_err(|_| "A valid peer ID is required.".to_owned())?;
+        let peer = self.connections.read().await.get(&peer_id).cloned()
+            .ok_or_else(|| "The peer for this upload is no longer connected.".to_owned())?;
+        peer.cancel_upload(transfer_id).await
     }
 
     pub async fn set_device_name(&self, value: String) -> Result<String, String> {
@@ -333,6 +512,7 @@ impl PeerService {
             device_name: Arc::clone(&self.device_name),
             connections: Arc::clone(&self.connections),
             shared_directory: Arc::clone(&self.shared_directory),
+            upload_events: self.upload_events.clone(),
         };
 
         let task = tokio::spawn(async move {
@@ -497,6 +677,7 @@ impl PeerService {
                 device_name: remote.device_name,
             },
             writer,
+            self.upload_events.clone(),
         ));
         let snapshot = connection.snapshot().await;
         let inserted = {
@@ -917,6 +1098,7 @@ impl PeerService {
                     let range_context = RangeDownloadContext {
                         sources: sources.clone(),
                         request: RangeRequestContext {
+                            transfer_id: task_id.clone(),
                             file_name: file_name.clone(),
                             expected_size,
                             expected_sha256: expected_sha256.clone(),
@@ -1115,6 +1297,7 @@ struct IncomingPeerContext {
     device_name: Arc<RwLock<String>>,
     connections: Arc<RwLock<HashMap<Uuid, Arc<ActivePeer>>>>,
     shared_directory: Arc<RwLock<SharedDirectoryService>>,
+    upload_events: broadcast::Sender<UploadTransferSnapshot>,
 }
 
 async fn accept_loop(
@@ -1212,6 +1395,7 @@ async fn handle_incoming(
             device_name: remote.device_name,
         },
         writer,
+        context.upload_events.clone(),
     ));
 
     {
@@ -1358,6 +1542,7 @@ async fn read_loop(
         }
     }
 
+    connection.interrupt_uploads().await;
     let mut peers = connections.write().await;
     if peers.get(&peer_id).is_some_and(|active| Arc::ptr_eq(active, &connection)) {
         peers.remove(&peer_id);
@@ -1550,6 +1735,19 @@ async fn stream_shared_file(
         return;
     }
 
+    let transfer_id = payload.get("transferId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty() && value.len() <= 128)
+        .unwrap_or(&request_id)
+        .to_owned();
+    let upload_cancel = match connection.begin_upload(&transfer_id, &metadata.file_name, metadata.size).await {
+        Ok(receiver) => receiver,
+        Err(error) => {
+            let _ = send_error(&connection, &request_id, "INVALID_TRANSFER", &error).await;
+            return;
+        }
+    };
+
     let (cancel_tx, cancel_rx) = watch::channel(false);
     connection
         .cancelled_transfers
@@ -1561,8 +1759,8 @@ async fn stream_shared_file(
     let mut sequence = 0_u64;
     let result: Result<(), (String, String)> = async {
         while sent < length {
-            if *cancel_rx.borrow() {
-                return Err(("TRANSFER_CANCELLED".to_owned(), "The requester cancelled the transfer.".to_owned()));
+            if *cancel_rx.borrow() || *upload_cancel.borrow() {
+                return Err(("TRANSFER_CANCELLED".to_owned(), "The transfer was cancelled.".to_owned()));
             }
             let chunk_length = (length - sent).min(MAX_FILE_CHUNK_BYTES as u64) as usize;
             let chunk = shared_directory
@@ -1576,6 +1774,7 @@ async fn stream_shared_file(
                 .await
                 .map_err(|error| ("PEER_IO_ERROR".to_owned(), error))?;
             sent += chunk.len() as u64;
+            connection.record_upload_progress(&transfer_id, chunk.len() as u64).await;
             sequence += 1;
         }
         Ok(())
@@ -1583,6 +1782,8 @@ async fn stream_shared_file(
     .await;
 
     connection.cancelled_transfers.lock().await.remove(&request_id);
+    let upload_failure = result.as_ref().err().map(|(code, message)| (code.clone(), message.clone()));
+    connection.finish_upload(&transfer_id, upload_failure).await;
     match result {
         Ok(()) => {
             let frame = protocol::file_end(&request_id, true, sent, None, None);
@@ -1616,6 +1817,7 @@ struct RangeSource {
 
 #[derive(Clone)]
 struct RangeRequestContext {
+    transfer_id: String,
     file_name: String,
     expected_size: u64,
     expected_sha256: String,
@@ -1686,6 +1888,7 @@ async fn download_range_from_peer(
         &request_id,
         REQUEST_FILE_RANGE,
         json!({
+            "transferId": context.transfer_id,
             "fileName": context.file_name,
             "size": context.expected_size,
             "sha256": context.expected_sha256,
