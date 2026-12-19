@@ -12,4 +12,4 @@ pub use destination::DestinationReservation;
 pub use resume_manifest::{DEFAULT_CHUNK_BYTES, ResumeManifest, ResumeManifestStore};
 pub use range_scheduler::{RangeScheduler, TransferRange};
 pub use service::{TransferResult, TransferService, TransferSource};
-pub use manager::TransferManager;
+pub use manager::{TransferEvent, TransferManager};
