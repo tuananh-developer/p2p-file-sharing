@@ -1,129 +1,122 @@
-# Rust + Tauri migration plan
+# Rust + Tauri migration
 
-This branch, rewrite/rust-tauri-desktop, is the migration track based on
-feat/auto-lan-file-search. It does not replace or merge into main, and it does
-not close PR #33.
+This is the migration branch `rewrite/rust-tauri-desktop`, based on
+`feat/auto-lan-file-search`. It is deliberately isolated from `main`.
+PR #33 remains open and is not merged by this work.
 
 ## Target architecture
 
-| Layer | Target | Responsibility |
+| Layer | Implementation | Responsibility |
 |---|---|---|
-| Desktop shell / adapter | Tauri 2 | Window lifecycle, native directory dialogs, capabilities, command/event translation and packaging |
-| Frontend | Existing React 19 + TypeScript + Vite | UI and typed application API client; Internet WebRTC is not yet enabled in the Tauri build |
-| Native core | Framework-neutral Rust modules | Peer lifecycle, UDP discovery, TLS 1.3, peer protocol, shared catalog, verified single-source LAN download and persistent settings |
-| Internet signaling | Existing Cloudflare Worker / optional TURN | SDP, ICE and session coordination only |
+| Desktop shell | Tauri 2 | Window lifecycle, native dialogs, permissions, command/event bridge and packaging |
+| UI | Existing React 19 + TypeScript + Vite | Reuses the existing desktop UI |
+| Native runtime | Rust | LAN discovery, peer protocol, identity, TLS, shared files, uploads/downloads and native WebRTC |
+| Internet rendezvous | Existing Cloudflare Worker + optional TURN | Short-lived room creation, SDP/ICE messages and TURN credentials; file bytes never go through signaling |
 
-Tauri is the desktop shell and Rust bridge, not a replacement for React. Keeping
-the current React UI avoids an unnecessary visual rewrite. The frontend will call
-typed Tauri commands and listen for Tauri events instead of using Electron
-Preload/IPC. The final application must not require Electron, Node.js at runtime
-or a separately installed JVM.
+The intended runtime does not need Electron or a separately installed JVM.
+Electron + Java are retained on this branch as the behavior reference until
+migration parity and cross-device validation are complete.
 
-## Compatibility requirements
+## Implemented in the Rust/Tauri branch
 
-The Rust implementation must preserve the existing user-visible behavior and
-security properties:
+### Desktop and LAN
 
-- LAN TCP listener remains on port 37611; UDP discovery remains on port
-  37612 and works across the machine's usable IPv4 broadcast interfaces.
-- Discovery messages are untrusted endpoint hints. A TLS 1.3 mutual-authenticated
-  connection and explicit SHA-256 certificate pinning remain mandatory.
-- File listing remains restricted to direct regular files in a user-approved
-  shared directory. Do not follow symbolic links or accept remote filesystem paths.
-- File transfers retain bounded chunks/ranges, cancellation, multi-source
-  integrity checks, SHA-256 verification and resumable checkpoints.
-- Internet file transfer must not depend on WebView WebRTC support. The target is
-  a Rust WebRTC transport; the current Tauri bridge explicitly disables Internet
-  transfer until that port and its signaling/TURN interoperability tests pass.
-- Search results, peer snapshots, transfer snapshots and event names are kept
-  compatible until the React-to-Tauri adapter has replaced every Electron bridge
-  call. Only then should Electron and Java source trees be removed.
+- Tauri 2 hosts the React renderer and exposes the `window.p2p` compatibility
+  API through Tauri commands and events.
+- Rust owns application and peer state.
+- UDP discovery listens on port 37612. TCP peer connections use port 37611.
+- Peer identity uses persistent RSA-3072 keys and SHA-256 fingerprints.
+  LAN connections require TLS 1.3 mutual authentication and exact fingerprint
+  trust; discovery announcements are treated only as endpoint hints.
+- The Rust peer protocol is compatible with the existing Java protocol-v1
+  JSON Lines framing.
+- Shared-file listing is restricted to safe top-level regular files. Symlinks
+  and remote filesystem paths are not exposed.
+- Device name, shared folder and trust state are persisted by the native core.
 
-## Migration stages
+### LAN transfers
 
-1. **Tauri shell and Rust Core boundary:** completed as a working bootstrap.
-   The application now starts the existing React UI inside Tauri and installs a
-   typed compatibility adapter that dispatches supported calls to Rust commands.
-2. **Identity and TLS:** ported RSA-3072 identity persistence, SHA-256 fingerprint
-   trust, and TLS 1.3 mutual authentication. The on-disk identity and trust file
-   names match the Java implementation so the existing fingerprint can be reused.
-3. **Peer protocol and LAN catalog:** ported Java protocol-v1 JSON Lines framing,
-   TCP peer lifecycle, incoming/outgoing connection handling, safe shared-folder
-   listing, search, and discovery-to-authenticated-peer ID verification.
-4. **Verified LAN download:** implemented bounded range requests, concurrent
-   multi-source scheduling, metadata agreement by size and SHA-256, failover between
-   matching peers, cancellation, temporary-file staging, final SHA-256 verification
-   and no-overwrite publication. The Tauri bridge queues and cancels downloads
-   through Rust commands; Rust Core emits progress and terminal status events.
-5. **Transfer parity:** partially completed. Concurrent multi-source ranges,
-   download cancellation, durable per-range checkpoints and resume after restart
-   are implemented. Upload monitoring/cancellation remain pending.
-   The current multi-peer UI call tries candidates sequentially; it is not yet
-   the previous concurrent multi-source algorithm.
-6. **Internet transport:** still pending. Port WebRTC DataChannel to Rust (including
-   ICE/STUN/TURN/DTLS/SCTP), then test against the existing signaling service and
-   real networks. Internet file buttons are explicitly gated in the Tauri build.
-7. **Legacy removal and packaging:** remove Java/Gradle and Electron only after
-   feature parity and manual interoperability tests. Validate Linux first,
-   followed by Windows and macOS; each uses a different native WebView/runtime.
+- Native LAN downloads support up to eight concurrent 4 MiB ranges across
+  peers advertising the same size and SHA-256.
+- Failed ranges can move to another matching peer.
+- Download cancellation is wired from the existing transfer UI into Rust and
+  propagates to remote active range requests.
+- Resumable LAN downloads keep verified per-range checkpoints and can restore
+  partial transfers after restart.
+- Incoming upload tracking, progress events and cancellation are implemented
+  in the Rust peer service and exposed to the UI.
+- Completed files are hash-verified and published without overwriting an
+  existing destination.
 
-## Current implementation in this branch
+### Internet transfers
 
-Implemented in Rust:
+- The Tauri build uses the Rust WebRTC implementation; it does not require
+  WebRTC support from the WebView.
+- Rust talks to the existing signaling Worker for short-lived room creation,
+  invite joining, SDP/ICE exchange and TURN REST credentials.
+- The creator can request ICE policy `all` or `relay`; the policy is carried
+  in the invite so both peers use the same route policy.
+- DTLS fingerprints are converted into a short safety code. Each side must
+  confirm the matching code before file operations are enabled.
+- Files are sent over a reliable ordered WebRTC DataChannel. The native
+  protocol uses 16 KiB chunks and a bounded 1 MiB acknowledgement/checkpoint
+  window.
+- The receiver validates offer metadata, file names, chunk offsets and lengths,
+  persists partial data, verifies the final SHA-256, and avoids overwriting a
+  destination.
+- Interrupted incoming downloads are suspended at a durable checkpoint and
+  can be resumed with the same stable transfer identity.
+- The renderer uses a native Tauri session adapter; the old browser-based
+  WebRTC implementation remains available to Electron during the migration.
 
-- Tauri 2 desktop shell, native directory picker and React compatibility bridge.
-- Rust-owned application state and framework-neutral discovery event channel.
-- UDP LAN discovery on port 37612 with bounded announcements, source-IP
-  selection, self-peer rejection, expiry and maximum peer count.
-- Persistent RSA-3072 identity and SHA-256 trust store under
-  `~/.p2p-file-sharing`, with owner-only POSIX permissions where supported.
-- TLS 1.3-only mutual authentication with exact certificate fingerprint pins.
-- TCP peer listener on port 37611; Java protocol-v1 handshake, JSON Lines framing,
-  bidirectional peer requests, file listing and search.
-- Shared-directory persistence in `~/.p2p-file-sharing/shared-directory.json`
-  and device-name preferences in `device-name.json`; settings are atomically
-  written with owner-only POSIX permissions where supported. Only canonical
-  top-level regular files are exposed; symlinks are rejected.
-- Verified LAN downloads using up to eight concurrent 4 MiB ranges, sourced
-  from peers advertising identical size and SHA-256 metadata, with per-range
-  failover and no-overwrite publication.
-- Native download cancellation from the existing React transfer UI, including
-  cancellation propagation to active remote range requests.
-- Crash-safe LAN download checkpoints with per-range SHA-256 validation,
-  partial-file discovery and resume from the existing Transfer Center UI.
-- React uses the same `window.p2p` contract in Electron and Tauri; Tauri routes
-  implemented operations to the Rust Core.
+## Validation status and remaining gates
 
-Not yet at feature parity:
+The implementation is not declared release-ready until all of these gates pass:
 
-- Upload tracking and upload cancellation.
-- Real LAN interoperability, crash/restart resume testing and cross-platform
-  packaging still require manual validation.
-- Internet WebRTC DataChannel and Rust-owned Internet receive/send storage.
-- Cross-platform Windows/macOS build and real LAN/Internet interoperability.
-- Removal of Electron, Java, Gradle and Node-only runtime components.
+1. TypeScript typecheck and production renderer build.
+2. Rust formatting, unit tests and Clippy with warnings denied.
+3. Tauri Linux bundle generation with the committed source icon.
+4. Windows and macOS builds/bundles on their native runners.
+5. Two-device LAN testing: discovery, trust prompt, multi-source download,
+   upload progress/cancel, interrupted resume and no-overwrite behavior.
+6. Internet testing across independent networks in both Auto and relay-only
+   modes, including wrong safety code, transfer cancellation, hash mismatch,
+   session loss and resume after restart.
+7. A final audit of the compatibility adapter so no required Electron API is
+   left unsupported by the Tauri path.
 
-The current Tauri adapter intentionally reports unsupported operations instead
-of silently pretending that resume, upload management or Internet transfer work.
-Electron + Java remain intact as the reference implementation until the Rust
-replacement passes feature and interoperability tests.
+A green CI run cannot prove NAT traversal through every router or firewall.
+Direct ICE and TURN must be validated against a deployed signaling/TURN service
+and real devices on independent networks. That validation is a release gate,
+not something inferred from a successful compile.
+
+Electron and Java will not be deleted until the Tauri branch has reached
+feature parity and the manual interoperability tests above have been recorded.
 
 ## Development
 
-Install Tauri's system prerequisites for the current OS as described in the
-official Tauri v2 prerequisites guide. Then install the CLI and start the shell:
+Install the OS prerequisites from the official
+[Tauri v2 prerequisites](https://v2.tauri.app/start/prerequisites/), then:
 
-    cargo install tauri-cli --version "^2.0.0" --locked
-    pnpm install --frozen-lockfile
-    pnpm run tauri:dev
+```bash
+pnpm install --frozen-lockfile
+cargo install tauri-cli --version "^2.0.0" --locked
+pnpm run tauri:dev
+```
+
+Build the Linux desktop package:
+
+```bash
+pnpm run tauri:build
+```
 
 Run Rust checks:
 
-    cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
-    cargo test --manifest-path src-tauri/Cargo.toml
-    cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --all-features -- -D warnings
+```bash
+cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+cargo test --manifest-path src-tauri/Cargo.toml
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --all-features -- -D warnings
+```
 
-Official references:
-- https://tauri.app/start/create-project/
-- https://v2.tauri.app/develop/calling-rust/
-- https://v2.tauri.app/develop/state-management/
+The build hook creates the platform icon set from
+`src-tauri/icons/app-icon.svg` before packaging.

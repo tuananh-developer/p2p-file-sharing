@@ -18,7 +18,8 @@
     "package:linux": "pnpm run build && electron-builder --linux dir",
     "dev:renderer": "vite --host 127.0.0.1",
     "tauri:dev": "cargo tauri dev",
-    "tauri:build": "cargo tauri build"
+    "tauri:build": "cargo tauri build",
+    "tauri:icons": "cargo tauri icon src-tauri/icons/app-icon.svg --output src-tauri/icons"
   },
   "dependencies": {
     "react": "19.3.1",

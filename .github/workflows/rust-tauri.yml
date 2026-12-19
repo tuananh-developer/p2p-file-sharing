@@ -5,6 +5,7 @@ on:
     branches: [rewrite/rust-tauri-desktop]
     paths:
       - "src-tauri/**"
+      - "docs/**"
       - "src/renderer/**"
       - "vite.config.ts"
       - "package.json"
@@ -83,5 +84,15 @@ jobs:
       - name: Run Rust Clippy
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --all-features -- -D warnings
 
-      - name: Build the Tauri desktop executable
-        run: cargo build --manifest-path src-tauri/Cargo.toml
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2.0.0" --locked
+
+      - name: Build and bundle the Tauri Linux desktop app
+        run: cargo tauri build
+
+      - name: Upload Linux package
+        uses: actions/upload-artifact@v4
+        with:
+          name: p2p-file-sharing-linux-deb
+          path: src-tauri/target/release/bundle/deb/*.deb
+          if-no-files-found: error
