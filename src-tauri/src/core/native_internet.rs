@@ -128,6 +128,7 @@ pub struct NativeInternetSession {
     receive_store: Arc<StdMutex<Option<crate::core::internet_receive::InternetReceiveStore>>>,
     state: Mutex<SessionState>,
     gathering_complete: Mutex<mpsc::UnboundedReceiver<()>>,
+    send_lock: Mutex<()>,
     events: broadcast::Sender<NativeInternetEvent>,
 }
 
@@ -245,6 +246,7 @@ impl NativeInternetSession {
                 closed: false,
             }),
             gathering_complete: Mutex::new(peer_events.ice_gathering_complete),
+            send_lock: Mutex::new(()),
             events,
         });
 
@@ -995,6 +997,7 @@ impl NativeInternetSession {
             match action {
                 PumpAction::Stop => return Ok(()),
                 PumpAction::End { id, channel } => {
+                    let _send_guard = self.send_lock.lock().await;
                     channel.send_text(&json!({ "type": "file-end", "transferId": id }).to_string()).await
                         .map_err(|error| format!("Could not finish the outgoing Internet transfer: {error}"))?;
                     return Ok(());
@@ -1012,6 +1015,19 @@ impl NativeInternetSession {
                             return Err(error);
                         }
                     };
+                    let _send_guard = self.send_lock.lock().await;
+                    {
+                        let mut state = self.state.lock().await;
+                        let Some(transfer) = state.outgoing.as_mut()
+                            .filter(|transfer| transfer.transfer_id == id && transfer.offset == offset)
+                        else {
+                            continue;
+                        };
+                        // Publish the sent range before it can be acknowledged by the
+                        // remote event loop; otherwise a fast ACK can look like an
+                        // acknowledgement for bytes we have not sent yet.
+                        transfer.offset = transfer.offset.saturating_add(length as u64);
+                    }
                     let header = json!({
                         "type": "file-chunk",
                         "transferId": id,
@@ -1026,12 +1042,7 @@ impl NativeInternetSession {
                         if let Some(transfer) = self.state.lock().await.outgoing.as_mut() { transfer.pumping = false; }
                         return Err(format!("Could not send Internet file bytes: {error}"));
                     }
-                    let mut state = self.state.lock().await;
-                    match state.outgoing.as_mut().filter(|transfer| transfer.transfer_id == id && transfer.offset == offset) {
-                        Some(transfer) => transfer.offset = transfer.offset.saturating_add(length as u64),
-                        None => return Ok(()),
-                    }
-                    drop(state);
+                    drop(_send_guard);
                     self.emit_transfer_progress(
                         &id, &name, "SENDING", offset + length as u64,
                         size, "TRANSFERRING", "Sending file to the remote peer.",
@@ -1050,6 +1061,7 @@ impl NativeInternetSession {
             state.channel.clone()
                 .ok_or_else(|| "The secure WebRTC data channel is not open.".to_owned())?
         };
+        let _send_guard = self.send_lock.lock().await;
         channel.send_text(&message.to_string()).await
             .map_err(|error| format!("Could not send Internet transfer control data: {error}"))
     }
@@ -1505,6 +1517,30 @@ fn extract_dtls_fingerprint(sdp: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_transfer_id_matches_the_renderer_resume_algorithm() {
+        assert_eq!(
+            stable_transfer_id(
+                "file.bin",
+                3,
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            "efca44c1-878d-4c54-8eba-bbf99e148bd8",
+        );
+        assert_eq!(
+            stable_transfer_id(
+                "file.bin",
+                3,
+                "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
+            ),
+            stable_transfer_id(
+                "file.bin",
+                3,
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+        );
+    }
 
     #[test]
     fn safety_code_is_independent_of_fingerprint_order() {
