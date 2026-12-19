@@ -27,6 +27,8 @@ jobs:
           node-version: 24
           cache: pnpm
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
       - name: Install Tauri Linux dependencies
         run: |
           sudo apt-get update
@@ -45,3 +47,5 @@ jobs:
         run: pnpm run test:tauri-bridge
       - name: Test Tauri Rust application
         run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Build Linux Tauri package
+        run: cargo tauri build --bundles deb
