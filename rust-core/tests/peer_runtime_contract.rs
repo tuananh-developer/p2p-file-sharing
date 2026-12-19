@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use p2p_core::model::ConnectionStatus;
 use p2p_core::peer::{PeerSecurityContext, PeerService};
-use p2p_core::transfer::{ResumeManifestStore, TransferService, DEFAULT_CHUNK_BYTES};
+use p2p_core::transfer::{ResumeManifestStore, TransferManager, TransferService, DEFAULT_CHUNK_BYTES};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -207,6 +207,19 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
         .expect("resume a download after verifying its completed range");
     assert_eq!(fs::read(&resumed.target_path).unwrap(), large_payload);
     assert!(!resume_manifest_path.exists());
+
+    // The task manager must cooperatively stop range workers and remove
+    // partial state when the user cancels a queued download.
+    let managed_directory = temp.child("managed-cancel");
+    fs::create_dir(&managed_directory).unwrap();
+    let manager = TransferManager::new(transfer.clone());
+    let accepted = manager
+        .start_download(&[first.peer_id()], "large.bin", &managed_directory)
+        .expect("queue managed download");
+    let cancelled = manager.cancel(accepted.task_id).await.expect("cancel managed download");
+    assert_eq!(cancelled.status, p2p_core::model::TransferStatus::Cancelled);
+    assert!(!managed_directory.join("large.bin").exists());
+    assert!(manager.list_transfers().unwrap().iter().any(|task| task.task_id == accepted.task_id));
 
     let search = second
         .search_files(Some("REPORT"), None)
