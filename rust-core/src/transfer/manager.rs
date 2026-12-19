@@ -48,6 +48,9 @@ impl TransferManager {
         destination: &Path,
     ) -> Result<DownloadAccepted, TransferError> {
         self.ensure_can_start(peer_ids)?;
+        if !safe_file_name(file_name) {
+            return Err(TransferError::new("INVALID_FILE_NAME", "A safe file name is required."));
+        }
         let task_id = Uuid::new_v4();
         let snapshot = TransferSnapshot {
             task_id,
@@ -388,7 +391,10 @@ fn set_status(
 ) {
     if let Ok(mut tasks) = tasks.lock() {
         if let Some(task) = tasks.get_mut(&task_id) {
-            if task.snapshot.status.is_terminal() { return; }
+            if task.snapshot.status.is_terminal()
+                && !(task.snapshot.status == TransferStatus::Paused && status == TransferStatus::Cancelled) {
+                return;
+            }
             task.snapshot.status = status;
             task.snapshot.detail = detail.to_owned();
         }
@@ -483,4 +489,15 @@ mod tests {
         assert_eq!(current.status, TransferStatus::Cancelled);
         assert_eq!(current.received_bytes, 0);
     }
+}
+
+fn safe_file_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\\\\')
+        && !name.chars().any(char::is_control)
+        && name.encode_utf16().count() <= 255
 }
