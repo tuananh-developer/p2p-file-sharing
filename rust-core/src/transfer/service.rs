@@ -155,6 +155,7 @@ impl TransferService {
 
         for range in scheduler.pending_ranges() {
             let service = self.clone();
+            let progress = Arc::clone(&on_range_completed);
             let destination = Arc::clone(&destination);
             let manifest = Arc::clone(&manifest);
             let peers_for_range = rotate_peers(&matching, range.peer_id);
@@ -162,7 +163,7 @@ impl TransferService {
             running.spawn(async move {
                 download_one_range(
                     service, range, peers_for_range, destination, manifest, manifest_path,
-                    Arc::clone(&on_range_completed),
+                    progress,
                 ).await
             });
             if running.len() >= MAX_PARALLEL_RANGES {
@@ -203,7 +204,7 @@ impl TransferService {
             candidate_peer_ids,
             file_name,
             destination_directory,
-            Arc::new(|_| {}),
+            Arc::new(|_, _, _| {}),
         ).await
     }
 
