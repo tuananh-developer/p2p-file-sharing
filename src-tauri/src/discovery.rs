@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -118,8 +119,10 @@ impl DiscoveryService {
                                 "port": identity.port,
                             }).to_string();
                             if packet.len() <= MAX_DATAGRAM_BYTES {
-                                if let Err(error) = socket.send_to(packet.as_bytes(), ("255.255.255.255", DISCOVERY_PORT)).await {
-                                    report_error(&state, &publish, error.to_string()).await;
+                                for target in broadcast_targets() {
+                                    if let Err(error) = socket.send_to(packet.as_bytes(), (target, DISCOVERY_PORT)).await {
+                                        report_error(&state, &publish, error.to_string()).await;
+                                    }
                                 }
                             }
                         }
@@ -179,6 +182,44 @@ impl DiscoveryService {
             (self.publish)("peerDiscoveryChanged".to_owned(), json!({ "peers": [] }));
         }
     }
+}
+
+
+fn broadcast_targets() -> Vec<Ipv4Addr> {
+    let mut targets = BTreeSet::new();
+    if let Ok(interfaces) = getifaddrs::getifaddrs() {
+        for interface in interfaces {
+            if !interface.flags.is_up() || interface.flags.contains(getifaddrs::InterfaceFlags::LOOPBACK) {
+                continue;
+            }
+            let Some(IpAddr::V4(address)) = interface.address.ip_addr() else { continue; };
+            if address.is_loopback() || address.is_unspecified() { continue; }
+
+            if interface.flags.contains(getifaddrs::InterfaceFlags::BROADCAST) {
+                let broadcast = interface.address.associated_address()
+                    .and_then(|address| match address { IpAddr::V4(value) => Some(value), _ => None })
+                    .or_else(|| interface.address.netmask().and_then(|mask| match mask {
+                        IpAddr::V4(mask) => Some(broadcast_from_netmask(address, mask)),
+                        _ => None,
+                    }));
+                if let Some(broadcast) = broadcast.filter(|value| !value.is_unspecified()) {
+                    targets.insert(broadcast);
+                }
+            } else if interface.flags.contains(getifaddrs::InterfaceFlags::POINTOPOINT) {
+                if let Some(IpAddr::V4(destination)) = interface.address.associated_address() {
+                    if !destination.is_unspecified() { targets.insert(destination); }
+                }
+            }
+        }
+    }
+    if targets.is_empty() {
+        targets.insert(Ipv4Addr::BROADCAST);
+    }
+    targets.into_iter().collect()
+}
+
+fn broadcast_from_netmask(address: Ipv4Addr, netmask: Ipv4Addr) -> Ipv4Addr {
+    Ipv4Addr::from(u32::from(address) | !u32::from(netmask))
 }
 
 async fn handle_message(
