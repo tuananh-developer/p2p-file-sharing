@@ -3,10 +3,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
 use uuid::Uuid;
 
 const FORMAT_VERSION: u8 = 1;
@@ -161,7 +161,7 @@ impl InternetFileStore {
             size: before.len(),
             sha256: hex::encode(hash.finalize()),
         };
-        self.outgoing.blocking_lock().insert(handle.handle_id.clone(), OutgoingFile {
+        self.outgoing.lock().map_err(|_| "Outgoing file lock was poisoned.".to_owned())?.insert(handle.handle_id.clone(), OutgoingFile {
             file,
             file_name: handle.file_name.clone(),
             size: handle.size,
@@ -250,7 +250,7 @@ impl InternetFileStore {
         let target_path = parent.join(target_name);
 
         self.ensure_staging_directory()?;
-        let mut state = self.receives.blocking_lock();
+        let mut state = self.receives.lock().map_err(|_| "Internet receive lock was poisoned.".to_owned())?;
         if state.by_transfer.contains_key(&identity.0) {
             return Err("This Internet transfer is already active in this application.".to_owned());
         }
@@ -412,7 +412,7 @@ impl InternetFileStore {
         state.by_transfer.remove(&receive.transfer_id);
         if expected_hash.to_ascii_lowercase() != receive.sha256 {
             drop(receive);
-            let (part_path, manifest_path) = self.paths(handle_id);
+            let (part_path, manifest_path) = self.paths(&receive.transfer_id);
             let _ = remove_if_exists(&part_path);
             let _ = remove_if_exists(&manifest_path);
             return Err("The expected SHA-256 does not match the accepted file offer.".to_owned());
