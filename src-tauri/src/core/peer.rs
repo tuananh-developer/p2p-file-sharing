@@ -156,25 +156,37 @@ impl UploadTransferHistory {
     fn open(path: Option<PathBuf>) -> Self {
         let mut transfers = HashMap::new();
         if let Some(path) = &path {
-            if let Ok(bytes) = fs::read(path) {
-                if let Ok(document) = serde_json::from_slice::<PersistedUploadHistory>(&bytes) {
-                    if document.version == 1 {
-                        for mut snapshot in document.transfers.into_iter().take(5000) {
-                            if Uuid::parse_str(&snapshot.peer_id).is_err()
-                                || snapshot.transfer_id.trim().is_empty()
-                                || snapshot.transfer_id.len() > 128
-                                || snapshot.file_name.trim().is_empty()
-                                || snapshot.file_name.len() > 255
-                                || !matches!(snapshot.status.as_str(), "TRANSFERRING" | "COMPLETED" | "FAILED" | "CANCELLED" | "PAUSED" | "INTERRUPTED")
-                            {
-                                continue;
+            let safe_history_file = fs::symlink_metadata(path)
+                .ok()
+                .filter(|metadata| metadata.is_file() && !metadata.file_type().is_symlink() && metadata.len() <= 4 * 1024 * 1024)
+                .is_some();
+            if safe_history_file {
+                if let Ok(bytes) = fs::read(path) {
+                    if let Ok(document) = serde_json::from_slice::<PersistedUploadHistory>(&bytes) {
+                        if document.version == 1 {
+                            for mut snapshot in document.transfers.into_iter().take(500) {
+                                if Uuid::parse_str(&snapshot.peer_id).is_err()
+                                    || snapshot.transfer_id.trim().is_empty()
+                                    || snapshot.transfer_id.len() > 128
+                                    || snapshot.file_name.trim().is_empty()
+                                    || snapshot.file_name.len() > 255
+                                    || !crate::core::shared_directory::is_safe_file_name(&snapshot.file_name)
+                                    || snapshot.peer_name.len() > 64
+                                    || snapshot.peer_host.len() > 255
+                                    || snapshot.detail.len() > 2048
+                                    || snapshot.started_at.len() > 64
+                                    || snapshot.updated_at.len() > 64
+                                    || !matches!(snapshot.status.as_str(), "TRANSFERRING" | "COMPLETED" | "FAILED" | "CANCELLED" | "PAUSED" | "INTERRUPTED")
+                                {
+                                    continue;
+                                }
+                                if snapshot.status == "TRANSFERRING" {
+                                    snapshot.status = "INTERRUPTED".to_owned();
+                                    snapshot.detail = "The previous application session ended before this upload completed.".to_owned();
+                                    snapshot.updated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+                                }
+                                transfers.insert(upload_history_key(&snapshot.transfer_id, &snapshot.peer_id), snapshot);
                             }
-                            if snapshot.status == "TRANSFERRING" {
-                                snapshot.status = "INTERRUPTED".to_owned();
-                                snapshot.detail = "The previous application session ended before this upload completed.".to_owned();
-                                snapshot.updated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-                            }
-                            transfers.insert(upload_history_key(&snapshot.transfer_id, &snapshot.peer_id), snapshot);
                         }
                     }
                 }
@@ -218,6 +230,11 @@ impl UploadTransferHistory {
         let Some(path) = &self.path else { return; };
         let Some(parent) = path.parent() else { return; };
         if fs::create_dir_all(parent).is_err() { return; }
+        let safe_parent = fs::symlink_metadata(parent)
+            .ok()
+            .filter(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+            .is_some();
+        if !safe_parent { return; }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -239,7 +256,12 @@ impl UploadTransferHistory {
         {
             return;
         }
-        let _ = temporary.persist(path);
+        if temporary.persist(path).is_ok() {
+            #[cfg(unix)]
+            if let Ok(directory) = fs::File::open(parent) {
+                let _ = directory.sync_all();
+            }
+        }
     }
 }
 
