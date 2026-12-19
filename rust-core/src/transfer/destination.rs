@@ -71,7 +71,11 @@ impl DestinationReservation {
 
         let result = (|| {
             match fs::symlink_metadata(&target_path) {
-                Ok(_) => return Err(TransferError::new("DESTINATION_CONFLICT", "The destination file already exists.")),
+                Ok(_) if !resume => return Err(TransferError::new("DESTINATION_CONFLICT", "The destination file already exists.")),
+                // A resumed task may outlive the original destination becoming
+                // occupied. Keep the existing file and let finalize() publish
+                // to the next conflict-free name.
+                Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(io_error("Could not inspect the destination file.", error)),
             }
