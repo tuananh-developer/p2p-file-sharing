@@ -80,9 +80,12 @@ export function createTauriBridge(): P2PBridgeApi {
       listResumable: async (promptForDirectory): Promise<ResumableDownloadSnapshot[] | null> => {
         let directory: string | undefined;
         if (promptForDirectory) {
-          const selected = await chooseDirectory("Choose the folder containing interrupted downloads");
-          if (!selected) return null;
-          directory = selected;
+          const knownDirectories = await invoke<string[]>("download_directories_list");
+          if (!knownDirectories?.length) {
+            const selected = await chooseDirectory("Choose the folder containing interrupted downloads");
+            if (!selected) return null;
+            directory = selected;
+          }
         }
         const snapshots = await invoke<ResumableDownloadSnapshot[]>("transfer_list_resumable", { directory });
         resumableDirectories.clear();
