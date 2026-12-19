@@ -8,6 +8,16 @@ This is the hosted rendezvous/signaling service for Internet P2P sessions. It is
 - The desktop peers exchange SDP/ICE through this service, then establish a WebRTC DataChannel. File chunks travel directly between peers when ICE finds a viable direct path.
 - STUN helps peers discover server-reflexive candidates. It does not guarantee that every pair of networks can connect directly. Configure a separately hosted TURN service (for example coturn) only for restrictive NAT/firewall cases where direct ICE fails.
 
+## Invite and active-session lifetime
+
+Invite codes are short-lived (10 minutes by default, configurable with
+`ROOM_TTL_MS`). Once the second peer joins, the rendezvous room receives an
+active-session lease (24 hours by default, configurable with
+`ACTIVE_ROOM_TTL_MS`). Authenticated long-poll requests renew that lease
+while both peers continue using signaling. The short invite lifetime is not
+extended by a host waiting alone, and a room still expires when the active
+lease lapses or both peers leave.
+
 ## Deploy on the free Workers plan
 
 Prerequisites: a Cloudflare account and Node.js/pnpm. The default `workers.dev` hostname is sufficient for testing; no personal VPS or always-on home computer is required.
