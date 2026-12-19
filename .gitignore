@@ -55,3 +55,7 @@ infra/nat-traversal/certs/
 
 # Rust Core build output
 /rust-core/target/
+
+# Tauri desktop build output
+/src-tauri/target/
+/src-tauri/gen/
