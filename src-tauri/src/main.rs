@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod discovery;
+use discovery::{DiscoveredPeerSnapshot, DiscoveryService};
 use p2p_core::model::{
     FileSearchResponse, PeerSnapshot, RemoteFileSearchResult, RemotePeerSnapshot,
     SecuritySnapshot, SharedDirectorySnapshot, SharedFileSnapshot, TransferSnapshot,
@@ -21,6 +23,8 @@ struct AppState {
     transfers: TransferManager,
     config: Arc<Mutex<AppConfig>>,
     config_path: Arc<PathBuf>,
+    peer_id: Uuid,
+    discovery: Arc<DiscoveryService>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -43,23 +47,14 @@ struct BackendEvent {
     data: Value,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DiscoveredPeerSnapshot {
-    peer_id: String,
-    device_name: String,
-    host: String,
-    port: i32,
-    last_seen_at: String,
-}
-
 impl AppState {
     fn initialize(app: &tauri::App) -> Result<Self, Box<dyn std::error::Error>> {
         let app_data = app.path().app_data_dir()?;
         fs::create_dir_all(&app_data)?;
         let config_path = app_data.join("app-config.json");
         let config = read_config(&config_path);
-        let peer = PeerService::new(Uuid::new_v4(), app_data.join("security"))
+        let peer_id = Uuid::new_v4();
+        let peer = PeerService::new(peer_id, app_data.join("security"))
             .map_err(|error| std::io::Error::other(error.to_string()))?;
 
         if let Some(directory) = config.shared_directory.as_deref() {
@@ -71,11 +66,18 @@ impl AppState {
         }
 
         let transfers = TransferManager::new(TransferService::new(peer.clone()));
+        let app_handle = app.handle().clone();
+        let discovery = Arc::new(DiscoveryService::new(Arc::new(move |event, data| {
+            let payload = BackendEvent { event, data };
+            let _ = app_handle.emit("p2p:event", payload);
+        })));
         Ok(Self {
             peer,
             transfers,
             config: Arc::new(Mutex::new(config)),
             config_path: Arc::new(config_path),
+            peer_id,
+            discovery,
         })
     }
 
@@ -174,7 +176,12 @@ fn backend_restart() -> BackendStatusSnapshot {
 
 #[tauri::command(rename_all = "camelCase")]
 async fn peer_start(state: State<'_, AppState>, bind_address: Option<String>, port: i32) -> Result<PeerSnapshot, String> {
-    state.peer.start_peer(bind_address.as_deref(), port).await.map_err(|error| error.to_string())
+    let snapshot = state.peer.start_peer(bind_address.as_deref(), port).await.map_err(|error| error.to_string())?;
+    if let Err(error) = state.discovery.start(state.peer_id, state.peer.get_device_name(), port).await {
+        let _ = state.peer.stop_peer().await;
+        return Err(error);
+    }
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -184,6 +191,7 @@ async fn peer_stop(state: State<'_, AppState>) -> Result<PeerSnapshot, String> {
     if !paused {
         return Err("Active transfers did not pause before peer shutdown.".to_owned());
     }
+    state.discovery.stop().await;
     state.peer.stop_peer().await.map_err(|error| error.to_string())
 }
 
@@ -198,8 +206,8 @@ async fn peer_list(state: State<'_, AppState>) -> Result<Vec<RemotePeerSnapshot>
 }
 
 #[tauri::command]
-fn peer_discovered_list() -> Vec<DiscoveredPeerSnapshot> {
-    Vec::new()
+async fn peer_discovered_list(state: State<'_, AppState>) -> Result<Vec<DiscoveredPeerSnapshot>, String> {
+    Ok(state.discovery.list().await)
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -221,6 +229,7 @@ fn peer_get_device_name(state: State<'_, AppState>) -> String {
 #[tauri::command]
 async fn peer_set_device_name(state: State<'_, AppState>, name: String) -> Result<String, String> {
     let name = state.peer.set_device_name(&name).await.map_err(|error| error.to_string())?;
+    state.discovery.update_device_name(&name).await;
     {
         let mut config = state.config.lock().map_err(|_| "App configuration lock was poisoned.".to_owned())?;
         config.device_name = Some(name.clone());
@@ -396,8 +405,10 @@ fn main() {
                 if let Some(state) = app_handle.try_state::<AppState>() {
                     let transfers = state.transfers.clone();
                     let peer = state.peer.clone();
+                    let discovery = state.discovery.clone();
                     tauri::async_runtime::block_on(async move {
                         let _ = transfers.shutdown(Duration::from_secs(5)).await;
+                        discovery.stop().await;
                         let _ = peer.stop_peer().await;
                     });
                 }
