@@ -559,12 +559,17 @@ fn update_finished(
             task.snapshot.target_file_name = target_name;
             task.snapshot.detail = detail.to_owned();
             let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
-            if status == TransferStatus::Cancelled || status == TransferStatus::Paused {
-                let _ = task.events.send(TransferEvent::ActivityLogged {
-                    message: format!("Download {}: {}", status_name(status).to_lowercase(), task.snapshot.target_file_name),
-                    level: "WARN".to_owned(),
-                });
-            }
+            let (message, level) = match status {
+                TransferStatus::Completed => (format!("Download completed: {}", task.snapshot.target_file_name), "INFO"),
+                TransferStatus::Cancelled => (format!("Download cancelled: {}", task.snapshot.target_file_name), "WARN"),
+                TransferStatus::Paused => (format!("Download paused: {}", task.snapshot.target_file_name), "WARN"),
+                TransferStatus::Failed => (format!("Download failed: {}", task.snapshot.target_file_name), "ERROR"),
+                _ => return,
+            };
+            let _ = task.events.send(TransferEvent::ActivityLogged {
+                message,
+                level: level.to_owned(),
+            });
         }
     }
 }
@@ -612,6 +617,7 @@ mod tests {
         let callback = progress_callback(Arc::clone(&tasks), task_id);
         callback(4 * 1024 * 1024, 10 * 1024 * 1024, 1);
         callback(2 * 1024 * 1024, 10 * 1024 * 1024, 1);
+        let _first_progress = receiver.try_recv().unwrap();
         assert!(matches!(receiver.try_recv(), Ok(TransferEvent::Progress { percent, .. }) if percent == 60.0));
         let registry = tasks.lock().unwrap();
         let current = &registry.get(&task_id).unwrap().snapshot;
