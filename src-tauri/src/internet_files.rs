@@ -243,6 +243,7 @@ impl InternetFileStore {
             .and_then(|name| name.to_str())
             .filter(|name| !name.is_empty())
             .ok_or_else(|| "A destination filename is required.".to_owned())?;
+        validate_file_name(target_name)?;
         let parent = requested_target.parent()
             .ok_or_else(|| "A destination directory is required.".to_owned())?;
         fs::create_dir_all(parent).map_err(io_message)?;
@@ -343,20 +344,15 @@ impl InternetFileStore {
         let should_commit = receive.next_offset - receive.persisted_offset >= CHECKPOINT_BYTES
             || receive.next_offset == receive.size;
         if should_commit {
-            if let Err(error) = receive.file.sync_all().map_err(io_message)
-                .and_then(|_| self.save_manifest(&receive.manifest_path, &ResumeManifest {
-                    version: FORMAT_VERSION,
-                    transfer_id: receive.transfer_id.clone(),
-                    file_name: receive.file_name.clone(),
-                    size: receive.size,
-                    sha256: receive.sha256.clone(),
-                    received_bytes: receive.next_offset,
-                })) {
-                let receive = state.by_handle.remove(handle_id).expect("receive still present");
-                state.by_transfer.remove(&receive.transfer_id);
-                drop(receive);
-                return Err(error);
-            }
+            receive.file.sync_all().map_err(io_message)?;
+            self.save_manifest(&receive.manifest_path, &ResumeManifest {
+                version: FORMAT_VERSION,
+                transfer_id: receive.transfer_id.clone(),
+                file_name: receive.file_name.clone(),
+                size: receive.size,
+                sha256: receive.sha256.clone(),
+                received_bytes: receive.next_offset,
+            })?;
             receive.persisted_offset = receive.next_offset;
         }
         Ok(InternetReceiveWriteResult {
