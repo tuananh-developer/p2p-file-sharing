@@ -1076,11 +1076,17 @@ function App() {
 
     setInternetProgress(null);
     setIncomingInternetFile(null);
+    let ownedSession: InternetPeerSessionController | null = null;
     const callbacks = {
       onState: (snapshot: InternetSessionSnapshot) => {
+        // Tauri emits state events globally. Ignore delayed terminal events
+        // from an older session after a replacement session has been created.
+        if (ownedSession && internetSession.current !== ownedSession) return;
         setInternetState(snapshot);
         if (snapshot.status === "CLOSED" || snapshot.status === "FAILED") {
-          internetSession.current = null;
+          if (internetSession.current === ownedSession) {
+            internetSession.current = null;
+          }
           setIncomingInternetFile(null);
         }
       },
@@ -1107,6 +1113,7 @@ function App() {
         callbacks,
         window.p2p.onEvent,
       );
+      ownedSession = session;
       internetSession.current = session;
       return session;
     }
@@ -1131,6 +1138,7 @@ function App() {
       },
       callbacks,
     );
+    ownedSession = session;
     internetSession.current = session;
     return session;
   };
