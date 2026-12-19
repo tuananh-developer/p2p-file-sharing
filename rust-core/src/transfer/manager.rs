@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -12,13 +12,22 @@ use crate::model::{DownloadAccepted, ResumableDownloadSnapshot, TransferSnapshot
 use super::{ResumeManifestStore, TransferError, TransferService};
 
 const MAX_TASKS: usize = 64;
+const EVENT_BUFFER: usize = 256;
 const MAX_HISTORY: usize = 100;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TransferEvent {
+    StatusChanged(TransferSnapshot),
+    Progress { task_id: Uuid, received_bytes: i64, total_bytes: i64, completed_chunks: i64, total_chunks: i64, percent: f64 },
+    ActivityLogged { message: String, level: String },
+}
 
 struct ManagedTask {
     snapshot: TransferSnapshot,
     destination: PathBuf,
     handle: Option<JoinHandle<()>>,
     cancellation: watch::Sender<bool>,
+    events: broadcast::Sender<TransferEvent>,
     created_at: Instant,
 }
 
@@ -32,15 +41,23 @@ pub struct TransferManager {
     service: TransferService,
     tasks: Arc<Mutex<HashMap<Uuid, ManagedTask>>>,
     closed: Arc<Mutex<bool>>,
+    events: broadcast::Sender<TransferEvent>,
 }
 
 impl TransferManager {
     pub fn new(service: TransferService) -> Self {
+        let (events, _) = broadcast::channel(EVENT_BUFFER);
         Self {
             service,
             tasks: Arc::new(Mutex::new(HashMap::new())),
             closed: Arc::new(Mutex::new(false)),
+            events,
         }
+    }
+
+    /// Subscribe to transfer status, progress, and activity events.
+    pub fn subscribe(&self) -> broadcast::Receiver<TransferEvent> {
+        self.events.subscribe()
     }
 
     pub fn start_download(
@@ -197,6 +214,7 @@ impl TransferManager {
                 return Err(TransferError::new("TASK_ALREADY_FINISHED", "The transfer task has already finished."));
             }
             task.snapshot.detail = "Cancellation requested.".to_owned();
+            let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
             (task.handle.take(), task.cancellation.clone())
         };
         let _ = cancellation.send(true);
@@ -242,6 +260,7 @@ impl TransferManager {
                 ids.push(*id);
                 task.snapshot.status = TransferStatus::Paused;
                 task.snapshot.detail = "Paused; verified ranges are available to resume.".to_owned();
+                let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
                 Some((task.cancellation.clone(), task.handle.take()))
             }).collect::<Vec<_>>();
             (handles, ids)
@@ -308,13 +327,13 @@ impl TransferManager {
 
     fn insert_task(&self, snapshot: TransferSnapshot, destination: PathBuf, cancellation: watch::Sender<bool>) -> Result<(), TransferError> {
         let mut tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
-        tasks.insert(snapshot.task_id, ManagedTask { snapshot, destination, handle: None, cancellation, created_at: Instant::now() });
+        tasks.insert(snapshot.task_id, ManagedTask { snapshot: snapshot.clone(), destination, handle: None, cancellation, events: self.events.clone(), created_at: Instant::now() });
         Ok(())
     }
 
     fn insert_or_replace_task(&self, snapshot: TransferSnapshot, destination: PathBuf, cancellation: watch::Sender<bool>) -> Result<(), TransferError> {
         let mut tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
-        tasks.insert(snapshot.task_id, ManagedTask { snapshot, destination, handle: None, cancellation, created_at: Instant::now() });
+        tasks.insert(snapshot.task_id, ManagedTask { snapshot: snapshot.clone(), destination, handle: None, cancellation, events: self.events.clone(), created_at: Instant::now() });
         Ok(())
     }
 
@@ -389,6 +408,12 @@ fn progress_callback(
                 task.snapshot.total_bytes = total_bytes as i64;
                 task.snapshot.completed_chunks = task.snapshot.completed_chunks.saturating_add(completed_chunks as i64);
                 task.snapshot.detail = "Receiving verified file ranges.".to_owned();
+                let percent = if total_bytes == 0 { 100.0 } else { (task.snapshot.received_bytes as f64 * 100.0 / total_bytes as f64).min(100.0) };
+                let _ = task.events.send(TransferEvent::Progress {
+                    task_id, received_bytes: task.snapshot.received_bytes, total_bytes: total_bytes as i64,
+                    completed_chunks: task.snapshot.completed_chunks, total_chunks: task.snapshot.total_chunks,
+                    percent,
+                });
             }
         }
     })
@@ -412,6 +437,7 @@ fn set_stopped_or_failed(
                 TransferStatus::Failed
             };
             task.snapshot.detail = error.to_string();
+            let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
         }
     }
 }
@@ -430,6 +456,7 @@ fn set_status(
             }
             task.snapshot.status = status;
             task.snapshot.detail = detail.to_owned();
+            let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
         }
     }
 }
@@ -454,6 +481,7 @@ fn update_finished(
             task.snapshot.total_bytes = total as i64;
             task.snapshot.target_file_name = target_name;
             task.snapshot.detail = detail.to_owned();
+            let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
         }
     }
 }
@@ -492,6 +520,7 @@ mod tests {
             destination: PathBuf::from("/tmp"),
             handle: None,
             cancellation: watch::channel(false).0,
+            events: broadcast::channel(EVENT_BUFFER).0,
             created_at: Instant::now(),
         });
         let tasks = Arc::new(Mutex::new(tasks));
