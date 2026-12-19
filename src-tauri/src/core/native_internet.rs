@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{sync::{Arc, Mutex as StdMutex}, time::Duration};
+
+use bytes::BytesMut;
+use uuid::Uuid;
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -20,6 +23,9 @@ use crate::core::{
 const DEFAULT_STUN: &str = "stun:stun.l.google.com:19302";
 const SIGNAL_RETRY_DELAY: Duration = Duration::from_secs(2);
 const GATHER_TIMEOUT: Duration = Duration::from_secs(25);
+const INTERNET_CHUNK_BYTES: usize = 16 * 1024;
+const INTERNET_WINDOW_BYTES: u64 = (INTERNET_CHUNK_BYTES * 4) as u64;
+const MAX_INTERNET_FILE_BYTES: u64 = 50 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -62,6 +68,42 @@ pub struct NativeInternetEvent {
     pub payload: Value,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IncomingFileOffer {
+    transfer_id: String,
+    file_name: String,
+    size: u64,
+    sha256: String,
+    resume_offset: u64,
+}
+
+struct OutgoingTransfer {
+    transfer_id: String,
+    file_name: String,
+    size: u64,
+    offset: u64,
+    acknowledged_offset: u64,
+    pumping: bool,
+    end_sent: bool,
+}
+
+struct IncomingTransfer {
+    transfer_id: String,
+    file_name: String,
+    size: u64,
+    sha256: String,
+    handle_id: String,
+    offset: u64,
+    acknowledged_offset: u64,
+}
+
+struct PendingChunk {
+    transfer_id: String,
+    offset: u64,
+    length: usize,
+}
+
 struct SessionState {
     signaling: SignalingClient,
     peer_connection: Arc<dyn PeerConnection>,
@@ -71,12 +113,18 @@ struct SessionState {
     pending_candidates: Vec<Option<RTCIceCandidateInit>>,
     snapshot: InternetSessionSnapshot,
     channel: Option<Arc<dyn DataChannel>>,
+    incoming_offer: Option<IncomingFileOffer>,
+    incoming: Option<IncomingTransfer>,
+    outgoing: Option<OutgoingTransfer>,
+    pending_chunk: Option<PendingChunk>,
     cursor: u64,
     closed: bool,
 }
 
 pub struct NativeInternetSession {
     local_peer_id: String,
+    shared_directory: Arc<tokio::sync::RwLock<crate::core::shared_directory::SharedDirectoryService>>,
+    receive_store: Arc<StdMutex<Option<crate::core::internet_receive::InternetReceiveStore>>>,
     state: Mutex<SessionState>,
     gathering_complete: Mutex<mpsc::UnboundedReceiver<()>>,
     events: broadcast::Sender<NativeInternetEvent>,
@@ -87,6 +135,8 @@ impl NativeInternetSession {
         local_peer_id: &str,
         signaling_url: &str,
         ice_policy: &str,
+        shared_directory: Arc<tokio::sync::RwLock<crate::core::shared_directory::SharedDirectoryService>>,
+        receive_store: Arc<StdMutex<Option<crate::core::internet_receive::InternetReceiveStore>>>,
         events: broadcast::Sender<NativeInternetEvent>,
     ) -> Result<(Arc<Self>, String), String> {
         if !matches!(ice_policy, "all" | "relay") {
@@ -103,6 +153,8 @@ impl NativeInternetSession {
             None,
             true,
             ice_policy,
+            shared_directory,
+            receive_store,
             events,
         ).await?;
         Ok((session, invite_code))
@@ -111,6 +163,8 @@ impl NativeInternetSession {
     pub async fn join(
         local_peer_id: &str,
         invite_code: &str,
+        shared_directory: Arc<tokio::sync::RwLock<crate::core::shared_directory::SharedDirectoryService>>,
+        receive_store: Arc<StdMutex<Option<crate::core::internet_receive::InternetReceiveStore>>>,
         events: broadcast::Sender<NativeInternetEvent>,
     ) -> Result<Arc<Self>, String> {
         let (signaling, invite) = SignalingClient::join_invite(invite_code, local_peer_id).await?;
@@ -122,6 +176,8 @@ impl NativeInternetSession {
             Some(invite),
             false,
             &policy,
+            shared_directory,
+            receive_store,
             events,
         ).await?;
         Ok(session)
@@ -134,6 +190,8 @@ impl NativeInternetSession {
         invite: Option<InternetInvite>,
         is_host: bool,
         ice_policy: &str,
+        shared_directory: Arc<tokio::sync::RwLock<crate::core::shared_directory::SharedDirectoryService>>,
+        receive_store: Arc<StdMutex<Option<crate::core::internet_receive::InternetReceiveStore>>>,
         events: broadcast::Sender<NativeInternetEvent>,
     ) -> Result<Arc<Self>, String> {
         let relay_only = ice_policy == "relay";
@@ -167,6 +225,8 @@ impl NativeInternetSession {
         snapshot.status = initial_status.to_owned();
         let session = Arc::new(Self {
             local_peer_id: local_peer_id.to_ascii_lowercase(),
+            shared_directory,
+            receive_store,
             state: Mutex::new(SessionState {
                 signaling,
                 peer_connection: Arc::clone(&peer_connection),
@@ -176,6 +236,10 @@ impl NativeInternetSession {
                 pending_candidates: Vec::new(),
                 snapshot,
                 channel: None,
+                incoming_offer: None,
+                incoming: None,
+                outgoing: None,
+                pending_chunk: None,
                 cursor: 0,
                 closed: false,
             }),
