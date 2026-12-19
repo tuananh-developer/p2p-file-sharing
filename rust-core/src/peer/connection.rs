@@ -186,6 +186,9 @@ impl PeerConnection {
         {
             return Err(PeerError::new("INVALID_ARGUMENT", "A valid file range and metadata are required."));
         }
+        if *cancellation.borrow() {
+            return Err(PeerError::new("TRANSFER_CANCELLED", "The file range was cancelled."));
+        }
 
         let request_id = Uuid::new_v4().to_string();
         let (response_tx, response_rx) = oneshot::channel();
