@@ -273,9 +273,22 @@ fn reserve_resume_target(directory: &Path, original_name: &str) -> Result<(PathB
         }
 
         let appeared = if suffix == 0 {
-            path_exists(&target)?
+            path_exists(&target)
         } else {
-            path_exists(&target)? || path_exists(&part)? || path_exists(&manifest)?
+            path_exists(&target).and_then(|target_exists| {
+                if target_exists { return Ok(true); }
+                path_exists(&part)
+            }).and_then(|part_exists| {
+                if part_exists { return Ok(true); }
+                path_exists(&manifest)
+            })
+        };
+        let appeared = match appeared {
+            Ok(appeared) => appeared,
+            Err(error) => {
+                let _ = fs::remove_file(&reservation);
+                return Err(error);
+            }
         };
         if appeared {
             let _ = fs::remove_file(&reservation);
