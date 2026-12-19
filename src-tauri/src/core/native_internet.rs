@@ -1,4 +1,4 @@
-use std::{sync::{Arc, Mutex as StdMutex}, time::Duration};
+use std::{collections::HashSet, sync::{Arc, Mutex as StdMutex}, time::Duration};
 
 use bytes::BytesMut;
 use uuid::Uuid;
@@ -103,6 +103,7 @@ struct PendingChunk {
     transfer_id: String,
     offset: u64,
     length: usize,
+    discard: bool,
 }
 
 struct SessionState {
@@ -118,6 +119,7 @@ struct SessionState {
     incoming: Option<IncomingTransfer>,
     outgoing: Option<OutgoingTransfer>,
     pending_chunk: Option<PendingChunk>,
+    cancelled_transfers: HashSet<String>,
     cursor: u64,
     closed: bool,
 }
@@ -264,6 +266,7 @@ impl NativeInternetSession {
                 incoming: None,
                 outgoing: None,
                 pending_chunk: None,
+                cancelled_transfers: HashSet::new(),
                 cursor: 0,
                 closed: false,
             }),
@@ -614,6 +617,12 @@ impl NativeInternetSession {
             state.pending_chunk.take()
                 .ok_or_else(|| "File bytes arrived without a chunk header.".to_owned())?
         };
+        if bytes.len() != pending.length {
+            return Err("The received file chunk is truncated or has an unexpected length.".to_owned());
+        }
+        if pending.discard {
+            return Ok(());
+        }
         let transfer = {
             let state = self.state.lock().await;
             let incoming = state.incoming.as_ref()
@@ -719,7 +728,11 @@ impl NativeInternetSession {
             sha256,
             resume_offset,
         };
-        self.state.lock().await.incoming_offer = Some(offer.clone());
+        {
+            let mut state = self.state.lock().await;
+            state.cancelled_transfers.remove(transfer_id);
+            state.incoming_offer = Some(offer.clone());
+        }
         let _ = self.events.send(NativeInternetEvent {
             name: "internetIncomingFileOffer".to_owned(),
             payload: json!(offer),
@@ -737,6 +750,9 @@ impl NativeInternetSession {
             .ok_or_else(|| "The recipient sent an invalid resume offset.".to_owned())?;
         let (file_name, size) = {
             let mut state = self.state.lock().await;
+            if state.cancelled_transfers.contains(&transfer_id) {
+                return Ok(());
+            }
             let transfer = state.outgoing.as_mut()
                 .filter(|item| item.transfer_id == transfer_id)
                 .ok_or_else(|| "The peer accepted an unknown outgoing file offer.".to_owned())?;
@@ -787,16 +803,32 @@ impl NativeInternetSession {
             .filter(|length| *length > 0 && *length <= INTERNET_CHUNK_BYTES)
             .ok_or_else(|| "The remote peer sent an invalid file chunk length.".to_owned())?;
         let mut state = self.state.lock().await;
+        if state.pending_chunk.is_some() {
+            return Err("The remote peer sent a second file chunk header before its binary frame.".to_owned());
+        }
+        if state.cancelled_transfers.contains(&transfer_id) {
+            state.pending_chunk = Some(PendingChunk {
+                transfer_id,
+                offset,
+                length,
+                discard: true,
+            });
+            return Ok(());
+        }
         let transfer = state.incoming.as_ref()
             .filter(|item| item.transfer_id == transfer_id)
             .ok_or_else(|| "The remote peer sent file bytes for an unaccepted transfer.".to_owned())?;
-        if state.pending_chunk.is_some()
-            || offset != transfer.offset
+        if offset != transfer.offset
             || offset.checked_add(length as u64).is_none_or(|end| end > transfer.size)
         {
             return Err("The remote peer sent an invalid or out-of-order file chunk header.".to_owned());
         }
-        state.pending_chunk = Some(PendingChunk { transfer_id, offset, length });
+        state.pending_chunk = Some(PendingChunk {
+            transfer_id,
+            offset,
+            length,
+            discard: false,
+        });
         Ok(())
     }
 
@@ -806,6 +838,9 @@ impl NativeInternetSession {
             .ok_or_else(|| "The remote peer sent an invalid file acknowledgement.".to_owned())?;
         let (file_name, size) = {
             let mut state = self.state.lock().await;
+            if state.cancelled_transfers.contains(&transfer_id) {
+                return Ok(());
+            }
             let transfer = state.outgoing.as_mut()
                 .filter(|item| item.transfer_id == transfer_id)
                 .ok_or_else(|| "The remote peer acknowledged an unknown transfer.".to_owned())?;
@@ -883,6 +918,9 @@ impl NativeInternetSession {
         let transfer_id = value.get("transferId").and_then(Value::as_str).unwrap_or_default();
         let transfer = {
             let mut state = self.state.lock().await;
+            if state.cancelled_transfers.contains(&transfer_id) {
+                return Ok(());
+            }
             let transfer = state.outgoing.as_ref()
                 .filter(|item| item.transfer_id == transfer_id)
                 .ok_or_else(|| "The remote peer completed an unknown outgoing transfer.".to_owned())?;
@@ -912,7 +950,17 @@ impl NativeInternetSession {
             let offer = if state.incoming_offer.as_ref().is_some_and(|item| item.transfer_id == transfer_id) {
                 state.incoming_offer.take()
             } else { None };
-            state.pending_chunk = None;
+            state.cancelled_transfers.insert(transfer_id.clone());
+            if state.cancelled_transfers.len() > 128 {
+                if let Some(oldest) = state.cancelled_transfers.iter().next().cloned() {
+                    state.cancelled_transfers.remove(&oldest);
+                }
+            }
+            if state.pending_chunk.as_ref().is_some_and(|pending| pending.transfer_id == transfer_id) {
+                if let Some(pending) = state.pending_chunk.as_mut() {
+                    pending.discard = true;
+                }
+            }
             (outgoing, incoming, offer)
         };
         if let Some(transfer) = outgoing {
@@ -1115,6 +1163,7 @@ impl NativeInternetSession {
             if state.outgoing.is_some() || state.incoming.is_some() || state.incoming_offer.is_some() {
                 return Err("Another Internet transfer was started concurrently.".to_owned());
             }
+            state.cancelled_transfers.remove(&transfer_id);
             state.outgoing = Some(OutgoingTransfer {
                 transfer_id: transfer_id.clone(),
                 file_name: metadata.file_name.clone(),
@@ -1198,6 +1247,7 @@ impl NativeInternetSession {
     pub async fn reject_incoming_file(&self) -> Result<(), String> {
         let offer = self.state.lock().await.incoming_offer.take();
         if let Some(offer) = offer {
+            self.state.lock().await.cancelled_transfers.insert(offer.transfer_id.clone());
             self.send_control(json!({
                 "type": "file-reject",
                 "transferId": offer.transfer_id,
@@ -1218,7 +1268,26 @@ impl NativeInternetSession {
     pub async fn cancel_transfer(&self) -> Result<(), String> {
         let (outgoing, incoming, offer) = {
             let mut state = self.state.lock().await;
-            (state.outgoing.take(), state.incoming.take(), state.incoming_offer.take())
+            let outgoing = state.outgoing.take();
+            let incoming = state.incoming.take();
+            let offer = state.incoming_offer.take();
+            let cancelled_id = outgoing.as_ref().map(|item| item.transfer_id.as_str())
+                .or_else(|| incoming.as_ref().map(|item| item.transfer_id.as_str()))
+                .or_else(|| offer.as_ref().map(|item| item.transfer_id.as_str()));
+            if let Some(transfer_id) = cancelled_id {
+                state.cancelled_transfers.insert(transfer_id.to_owned());
+                if state.cancelled_transfers.len() > 128 {
+                    if let Some(oldest) = state.cancelled_transfers.iter().next().cloned() {
+                        state.cancelled_transfers.remove(&oldest);
+                    }
+                }
+                if state.pending_chunk.as_ref().is_some_and(|pending| pending.transfer_id == transfer_id) {
+                    if let Some(pending) = state.pending_chunk.as_mut() {
+                        pending.discard = true;
+                    }
+                }
+            }
+            (outgoing, incoming, offer)
         };
         if let Some(transfer) = outgoing {
             let _ = self.send_control(json!({
