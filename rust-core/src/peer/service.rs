@@ -664,6 +664,42 @@ impl PeerService {
             .await
     }
 
+    /// Receives one bounded range from a connected peer. The callback is invoked
+    /// for each ordered chunk, allowing the transfer layer to write directly to disk.
+    pub async fn download_file_range<F>(
+        &self,
+        remote_peer_id: Uuid,
+        file_name: &str,
+        file_size: i64,
+        sha256: &str,
+        offset: i64,
+        length: i64,
+        on_chunk: F,
+    ) -> Result<(), PeerError>
+    where
+        F: FnMut(&[u8]) -> Result<(), PeerError>,
+    {
+        if !SharedDirectoryService::is_safe_file_name(file_name)
+            || file_name.encode_utf16().count() > 255
+        {
+            return Err(PeerError::new("INVALID_FILE_NAME", "A safe file name is required."));
+        }
+        let connection = self
+            .inner
+            .active_connections
+            .read()
+            .await
+            .get(&remote_peer_id)
+            .cloned()
+            .filter(|connection| !connection.is_closed())
+            .ok_or_else(|| PeerError::new("PEER_NOT_CONNECTED", "The requested peer is not connected."))?;
+        connection
+            .download_file_range(
+                file_name, file_size, sha256, offset, length, Duration::from_secs(30), on_chunk,
+            )
+            .await
+    }
+
     pub async fn search_files(
         &self,
         keyword: Option<&str>,
