@@ -1,0 +1,7 @@
+//! File transfer lifecycle and crash-safe resumable download primitives.
+
+mod error;
+mod resume_manifest;
+
+pub use error::TransferError;
+pub use resume_manifest::{DEFAULT_CHUNK_BYTES, ResumeManifest, ResumeManifestStore};
