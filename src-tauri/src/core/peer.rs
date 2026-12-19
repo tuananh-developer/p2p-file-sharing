@@ -2,15 +2,15 @@ use std::{
     collections::HashMap,
     fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    path::Path,
-    sync::Arc,
-    time::Duration,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex as StdMutex},
+    time::{Duration, Instant},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use chrono::{SecondsFormat, Utc};
 use if_addrs::{IfAddr, get_if_addrs};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf, split},
@@ -134,11 +134,126 @@ pub struct UploadTransferSnapshot {
     pub updated_at: String,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedUploadHistory {
+    version: u32,
+    transfers: Vec<UploadTransferSnapshot>,
+}
+
+#[derive(Clone)]
+struct UploadTransferHistory {
+    path: Option<PathBuf>,
+    transfers: Arc<StdMutex<HashMap<String, UploadTransferSnapshot>>>,
+}
+
+impl UploadTransferHistory {
+    fn in_user_home() -> Self {
+        let path = dirs::home_dir().map(|home| home.join(".p2p-file-sharing").join("upload-history.json"));
+        Self::open(path)
+    }
+
+    fn open(path: Option<PathBuf>) -> Self {
+        let mut transfers = HashMap::new();
+        if let Some(path) = &path {
+            if let Ok(bytes) = fs::read(path) {
+                if let Ok(document) = serde_json::from_slice::<PersistedUploadHistory>(&bytes) {
+                    if document.version == 1 {
+                        for mut snapshot in document.transfers.into_iter().take(5000) {
+                            if Uuid::parse_str(&snapshot.peer_id).is_err()
+                                || snapshot.transfer_id.trim().is_empty()
+                                || snapshot.transfer_id.len() > 128
+                                || snapshot.file_name.trim().is_empty()
+                                || snapshot.file_name.len() > 255
+                                || !matches!(snapshot.status.as_str(), "TRANSFERRING" | "COMPLETED" | "FAILED" | "CANCELLED" | "PAUSED" | "INTERRUPTED")
+                            {
+                                continue;
+                            }
+                            if snapshot.status == "TRANSFERRING" {
+                                snapshot.status = "INTERRUPTED".to_owned();
+                                snapshot.detail = "The previous application session ended before this upload completed.".to_owned();
+                                snapshot.updated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+                            }
+                            transfers.insert(upload_history_key(&snapshot.transfer_id, &snapshot.peer_id), snapshot);
+                        }
+                    }
+                }
+            }
+        }
+        let store = Self { path, transfers: Arc::new(StdMutex::new(transfers)) };
+        store.persist_current();
+        store
+    }
+
+    fn upsert(&self, snapshot: UploadTransferSnapshot) {
+        let Ok(mut transfers) = self.transfers.lock() else { return; };
+        transfers.insert(upload_history_key(&snapshot.transfer_id, &snapshot.peer_id), snapshot);
+        if transfers.len() > 500 {
+            let mut oldest = transfers.values().cloned().collect::<Vec<_>>();
+            oldest.sort_by(|left, right| left.updated_at.cmp(&right.updated_at));
+            let remove_count = transfers.len() - 500;
+            for item in oldest.into_iter().take(remove_count) {
+                transfers.remove(&upload_history_key(&item.transfer_id, &item.peer_id));
+            }
+        }
+        let mut snapshots = transfers.values().cloned().collect::<Vec<_>>();
+        snapshots.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+        drop(transfers);
+        self.persist(&snapshots);
+    }
+
+    fn list(&self) -> Vec<UploadTransferSnapshot> {
+        let Ok(transfers) = self.transfers.lock() else { return Vec::new(); };
+        let mut snapshots = transfers.values().cloned().collect::<Vec<_>>();
+        snapshots.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+        snapshots
+    }
+
+    fn persist_current(&self) {
+        let snapshots = self.list();
+        self.persist(&snapshots);
+    }
+
+    fn persist(&self, snapshots: &[UploadTransferSnapshot]) {
+        let Some(path) = &self.path else { return; };
+        let Some(parent) = path.parent() else { return; };
+        if fs::create_dir_all(parent).is_err() { return; }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).is_err() {
+                return;
+            }
+        }
+        let Ok(mut temporary) = tempfile::NamedTempFile::new_in(parent) else { return; };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if temporary.as_file().set_permissions(fs::Permissions::from_mode(0o600)).is_err() {
+                return;
+            }
+        }
+        let document = PersistedUploadHistory { version: 1, transfers: snapshots.to_vec() };
+        if serde_json::to_writer(temporary.as_file_mut(), &document).is_err()
+            || temporary.as_file().sync_all().is_err()
+        {
+            return;
+        }
+        let _ = temporary.persist(path);
+    }
+}
+
+fn upload_history_key(transfer_id: &str, peer_id: &str) -> String {
+    format!("{}:{}", peer_id.to_ascii_lowercase(), transfer_id)
+}
+
 struct UploadTransferEntry {
     snapshot: UploadTransferSnapshot,
     cancellation: watch::Sender<bool>,
     active_requests: u32,
     failure: Option<(String, String)>,
+    last_persisted_bytes: u64,
+    last_persisted_at: Instant,
 }
 
 struct DownloadProgressContext<'a> {
@@ -176,11 +291,17 @@ struct ActivePeer {
     incoming_transfers: Mutex<HashMap<String, mpsc::Sender<Value>>>,
     upload_transfers: Mutex<HashMap<String, UploadTransferEntry>>,
     upload_events: broadcast::Sender<UploadTransferSnapshot>,
+    upload_history: UploadTransferHistory,
     request_slots: Arc<Semaphore>,
 }
 
 impl ActivePeer {
-    fn new(snapshot: RemotePeerSnapshot, writer: PeerWriter, upload_events: broadcast::Sender<UploadTransferSnapshot>) -> Self {
+    fn new(
+        snapshot: RemotePeerSnapshot,
+        writer: PeerWriter,
+        upload_events: broadcast::Sender<UploadTransferSnapshot>,
+        upload_history: UploadTransferHistory,
+    ) -> Self {
         Self {
             snapshot: RwLock::new(snapshot),
             writer: Mutex::new(writer),
@@ -189,6 +310,7 @@ impl ActivePeer {
             incoming_transfers: Mutex::new(HashMap::new()),
             upload_transfers: Mutex::new(HashMap::new()),
             upload_events,
+            upload_history,
             request_slots: Arc::new(Semaphore::new(MAX_ACTIVE_REQUESTS)),
         }
     }
@@ -219,6 +341,8 @@ impl ActivePeer {
                 cancellation,
                 active_requests: 0,
                 failure: None,
+                last_persisted_bytes: 0,
+                last_persisted_at: Instant::now(),
             }
         });
         if entry.snapshot.file_name != file_name || entry.snapshot.total_bytes != total_bytes {
@@ -229,6 +353,8 @@ impl ActivePeer {
             entry.cancellation = cancellation;
             entry.active_requests = 0;
             entry.failure = None;
+            entry.last_persisted_bytes = 0;
+            entry.last_persisted_at = Instant::now();
             entry.snapshot.sent_bytes = 0;
             entry.snapshot.status = "TRANSFERRING".to_owned();
             entry.snapshot.detail = "Sending shared file to the connected peer.".to_owned();
@@ -238,19 +364,28 @@ impl ActivePeer {
         entry.snapshot.updated_at = now;
         let snapshot = entry.snapshot.clone();
         let receiver = entry.cancellation.subscribe();
+        drop(transfers);
+        self.upload_history.upsert(snapshot.clone());
         let _ = self.upload_events.send(snapshot);
         Ok(receiver)
     }
 
     async fn record_upload_progress(&self, transfer_id: &str, sent_bytes: u64) {
-        let snapshot = {
+        let (snapshot, persist) = {
             let mut transfers = self.upload_transfers.lock().await;
             let Some(entry) = transfers.get_mut(transfer_id) else { return; };
             if entry.snapshot.status != "TRANSFERRING" { return; }
             entry.snapshot.sent_bytes = entry.snapshot.sent_bytes.saturating_add(sent_bytes).min(entry.snapshot.total_bytes);
             entry.snapshot.updated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-            entry.snapshot.clone()
+            let persist = entry.snapshot.sent_bytes.saturating_sub(entry.last_persisted_bytes) >= 1024 * 1024
+                || entry.last_persisted_at.elapsed() >= Duration::from_secs(2);
+            if persist {
+                entry.last_persisted_bytes = entry.snapshot.sent_bytes;
+                entry.last_persisted_at = Instant::now();
+            }
+            (entry.snapshot.clone(), persist)
         };
+        if persist { self.upload_history.upsert(snapshot.clone()); }
         let _ = self.upload_events.send(snapshot);
     }
 
@@ -275,6 +410,7 @@ impl ActivePeer {
             entry.snapshot.updated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
             entry.snapshot.clone()
         };
+        self.upload_history.upsert(snapshot.clone());
         let _ = self.upload_events.send(snapshot);
     }
 
@@ -291,15 +427,9 @@ impl ActivePeer {
             entry.snapshot.updated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
             entry.snapshot.clone()
         };
+        self.upload_history.upsert(snapshot.clone());
         let _ = self.upload_events.send(snapshot.clone());
         Ok(snapshot)
-    }
-
-    async fn list_uploads(&self) -> Vec<UploadTransferSnapshot> {
-        let transfers = self.upload_transfers.lock().await;
-        let mut snapshots = transfers.values().map(|entry| entry.snapshot.clone()).collect::<Vec<_>>();
-        snapshots.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
-        snapshots
     }
 
     async fn interrupt_uploads(&self) {
@@ -317,7 +447,10 @@ impl ActivePeer {
             }
             snapshots
         };
-        for snapshot in snapshots { let _ = self.upload_events.send(snapshot); }
+        for snapshot in snapshots {
+            self.upload_history.upsert(snapshot.clone());
+            let _ = self.upload_events.send(snapshot);
+        }
     }
 
     async fn snapshot(&self) -> RemotePeerSnapshot {
@@ -402,6 +535,7 @@ pub struct PeerService {
     shared_directory: Arc<RwLock<SharedDirectoryService>>,
     active_downloads: Mutex<HashMap<String, watch::Sender<bool>>>,
     upload_events: broadcast::Sender<UploadTransferSnapshot>,
+    upload_history: UploadTransferHistory,
 }
 
 impl PeerService {
@@ -415,6 +549,7 @@ impl PeerService {
             shared_directory,
             active_downloads: Mutex::new(HashMap::new()),
             upload_events: broadcast::channel(256).0,
+            upload_history: UploadTransferHistory::in_user_home(),
         }
     }
 
@@ -427,11 +562,7 @@ impl PeerService {
     }
 
     pub async fn list_upload_transfers(&self) -> Vec<UploadTransferSnapshot> {
-        let peers = self.connections.read().await;
-        let mut snapshots = Vec::new();
-        for peer in peers.values() { snapshots.extend(peer.list_uploads().await); }
-        snapshots.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
-        snapshots
+        self.upload_history.list()
     }
 
     pub async fn cancel_upload_transfer(&self, transfer_id: &str, peer_id: &str) -> Result<UploadTransferSnapshot, String> {
@@ -512,6 +643,7 @@ impl PeerService {
             connections: Arc::clone(&self.connections),
             shared_directory: Arc::clone(&self.shared_directory),
             upload_events: self.upload_events.clone(),
+            upload_history: self.upload_history.clone(),
         };
 
         let task = tokio::spawn(async move {
@@ -677,6 +809,7 @@ impl PeerService {
             },
             writer,
             self.upload_events.clone(),
+            self.upload_history.clone(),
         ));
         let snapshot = connection.snapshot().await;
         let inserted = {
@@ -1297,6 +1430,7 @@ struct IncomingPeerContext {
     connections: Arc<RwLock<HashMap<Uuid, Arc<ActivePeer>>>>,
     shared_directory: Arc<RwLock<SharedDirectoryService>>,
     upload_events: broadcast::Sender<UploadTransferSnapshot>,
+    upload_history: UploadTransferHistory,
 }
 
 async fn accept_loop(
@@ -1395,6 +1529,7 @@ async fn handle_incoming(
         },
         writer,
         context.upload_events.clone(),
+        context.upload_history.clone(),
     ));
 
     {
@@ -2276,6 +2411,7 @@ mod tests {
             },
             writer,
             events,
+            UploadTransferHistory::open(None),
         );
 
         let cancel_rx = peer.begin_upload("upload-cancel", "report.pdf", 10).await.unwrap();
@@ -2306,6 +2442,7 @@ mod tests {
             },
             writer,
             events,
+            UploadTransferHistory::open(None),
         );
 
         peer.begin_upload("upload-success", "archive.zip", 10).await.unwrap();
