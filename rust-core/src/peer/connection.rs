@@ -49,7 +49,7 @@ pub struct PeerConnection {
     writer: Arc<PeerWriter>,
     pending: Mutex<HashMap<String, oneshot::Sender<Result<Value, PeerError>>>>,
     incoming_transfers: Mutex<HashMap<String, mpsc::Sender<Value>>>,
-    outbound_transfers: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    outbound_transfers: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     closed: AtomicBool,
     close_notify: Notify,
 }
@@ -67,7 +67,7 @@ impl PeerConnection {
             writer: Arc::new(writer),
             pending: Mutex::new(HashMap::new()),
             incoming_transfers: Mutex::new(HashMap::new()),
-            outbound_transfers: Mutex::new(HashMap::new()),
+            outbound_transfers: Arc::new(Mutex::new(HashMap::new())),
             closed: AtomicBool::new(false),
             close_notify: Notify::new(),
         }
@@ -309,35 +309,40 @@ impl PeerConnection {
 
         let cancelled = Arc::new(AtomicBool::new(false));
         self.outbound_transfers.lock().await.insert(request_id.to_owned(), Arc::clone(&cancelled));
-        let mut sent = 0_i64;
-        let mut sequence = 0_i64;
-        let mut buffer = vec![0_u8; CHUNK_BYTES];
-        let outcome: Result<(), PeerError> = loop {
-            if cancelled.load(Ordering::Acquire) || self.is_closed() {
-                break Err(PeerError::new("TRANSFER_CANCELLED", "The range transfer was cancelled."));
-            }
-            if sent == length { break Ok(()); }
-            let capacity = buffer.len().min((length - sent) as usize);
-            let read = match source.read(&mut buffer[..capacity]) {
-                Ok(read) => read,
-                Err(error) => break Err(PeerError::with_cause("FILE_IO_ERROR", "Could not read the requested file range.", error)),
+        let writer = Arc::clone(&self.writer);
+        let active_transfers = Arc::clone(&self.outbound_transfers);
+        let request_id = request_id.to_owned();
+        tokio::spawn(async move {
+            let mut sent = 0_i64;
+            let mut sequence = 0_i64;
+            let mut buffer = vec![0_u8; CHUNK_BYTES];
+            let outcome: Result<(), PeerError> = loop {
+                if cancelled.load(Ordering::Acquire) {
+                    break Err(PeerError::new("TRANSFER_CANCELLED", "The range transfer was cancelled."));
+                }
+                if sent == length { break Ok(()); }
+                let capacity = buffer.len().min((length - sent) as usize);
+                let read = match source.read(&mut buffer[..capacity]) {
+                    Ok(read) => read,
+                    Err(error) => break Err(PeerError::with_cause("FILE_IO_ERROR", "Could not read the requested file range.", error)),
+                };
+                if read == 0 { break Err(PeerError::new("FILE_CHANGED", "The source file changed during range transfer.")); }
+                let encoded = BASE64.encode(&buffer[..read]);
+                if writer.write_json(&PeerProtocol::file_chunk(&request_id, sequence, &encoded)).await.is_err() {
+                    break Err(PeerError::new("CONNECTION_CLOSED", "Could not send file data to the peer."));
+                }
+                sent += read as i64;
+                sequence += 1;
             };
-            if read == 0 { break Err(PeerError::new("FILE_CHANGED", "The source file changed during range transfer.")); }
-            let encoded = BASE64.encode(&buffer[..read]);
-            if self.writer.write_json(&PeerProtocol::file_chunk(request_id, sequence, &encoded)).await.is_err() {
-                break Err(PeerError::new("CONNECTION_CLOSED", "Could not send file data to the peer."));
+            active_transfers.lock().await.remove(&request_id);
+            if outcome.is_ok() && source.current_size().ok() != Some(size) {
+                let _ = writer.write_json(&PeerProtocol::file_end(&request_id, false, sent, Some("FILE_CHANGED"), Some("The source file changed during range transfer."))).await;
+            } else if let Err(error) = outcome {
+                let _ = writer.write_json(&PeerProtocol::file_end(&request_id, false, sent, Some(error.code()), Some(error.message()))).await;
+            } else {
+                let _ = writer.write_json(&PeerProtocol::file_end(&request_id, true, sent, None, None)).await;
             }
-            sent += read as i64;
-            sequence += 1;
-        };
-        self.outbound_transfers.lock().await.remove(request_id);
-        if outcome.is_ok() && source.current_size().ok() != Some(size) {
-            let _ = self.writer.write_json(&PeerProtocol::file_end(request_id, false, sent, Some("FILE_CHANGED"), Some("The source file changed during range transfer."))).await;
-        } else if let Err(error) = outcome {
-            let _ = self.writer.write_json(&PeerProtocol::file_end(request_id, false, sent, Some(error.code()), Some(error.message()))).await;
-        } else {
-            let _ = self.writer.write_json(&PeerProtocol::file_end(request_id, true, sent, None, None)).await;
-        }
+        });
     }
 
     pub async fn close(&self) {
