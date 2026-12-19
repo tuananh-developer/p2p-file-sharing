@@ -14,8 +14,10 @@ PR #33 remains open and is not merged by this work.
 | Internet rendezvous | Existing Cloudflare Worker + optional TURN | Short-lived room creation, SDP/ICE messages and TURN credentials; file bytes never go through signaling |
 
 The intended runtime does not need Electron or a separately installed JVM.
-Electron + Java are retained on this branch as the behavior reference until
-migration parity and cross-device validation are complete.
+The default `dev`, `build`, `test` and Linux packaging scripts now target
+Tauri/Rust. Electron + Java remain available only through explicit
+`legacy:*` scripts as a temporary behavior reference until cross-device
+interoperability gates pass.
 
 ## Implemented in the Rust/Tauri branch
 
@@ -44,7 +46,9 @@ migration parity and cross-device validation are complete.
 - Resumable LAN downloads keep verified per-range checkpoints and can restore
   partial transfers after restart.
 - Incoming upload tracking, progress events and cancellation are implemented
-  in the Rust peer service and exposed to the UI.
+  in the Rust peer service and exposed to the UI. Multi-range uploads remain
+  active across idle gaps and are marked complete only after the receiver
+  verifies the assembled file and confirms completion.
 - Completed files are hash-verified and published without overwriting an
   existing destination.
 
@@ -75,9 +79,8 @@ The implementation is not declared release-ready until all of these gates pass:
 
 1. TypeScript typecheck and production renderer build.
 2. Rust formatting, unit tests and Clippy with warnings denied.
-3. Tauri Linux bundle generation with the committed source icon.
-4. Windows and macOS builds/bundles on their native runners.
-5. Two-device LAN testing: discovery, trust prompt, multi-source download,
+3. Tauri Linux, Windows and macOS bundle generation with the committed source icon.
+4. Two-device LAN testing: discovery, trust prompt, multi-source download,
    upload progress/cancel, interrupted resume and no-overwrite behavior.
 6. Internet testing across independent networks in both Auto and relay-only
    modes, including wrong safety code, transfer cancellation, hash mismatch,
@@ -101,14 +104,23 @@ Install the OS prerequisites from the official
 ```bash
 pnpm install --frozen-lockfile
 cargo install tauri-cli --version "^2.0.0" --locked
-pnpm run tauri:dev
+pnpm run dev
 ```
 
-Build the Linux desktop package:
+Build the native desktop app for the current OS:
 
 ```bash
-pnpm run tauri:build
+pnpm run build
 ```
+
+Build the Linux `.deb` package:
+
+```bash
+pnpm run package:linux
+```
+
+The CI matrix builds Linux `.deb`, Windows NSIS `.exe` and macOS `.dmg`
+artifacts on native GitHub-hosted runners.
 
 Run Rust checks:
 
