@@ -199,11 +199,15 @@ async fn download_one_range(
     let mut last_error = None;
     for peer_id in peer_order {
         let mut bytes = Vec::with_capacity(range.length as usize);
+        let (file_name, total_bytes, sha256) = {
+            let state = manifest.lock().map_err(|_| TransferError::new("TRANSFER_INTERNAL", "Resume manifest lock was poisoned."))?;
+            (state.file_name.clone(), state.total_bytes, state.sha256.clone())
+        };
         let result = service.peer.download_file_range(
             peer_id,
-            &manifest.lock().map_err(|_| TransferError::new("TRANSFER_INTERNAL", "Resume manifest lock was poisoned."))?.file_name,
-            manifest.lock().map_err(|_| TransferError::new("TRANSFER_INTERNAL", "Resume manifest lock was poisoned."))?.total_bytes as i64,
-            &manifest.lock().map_err(|_| TransferError::new("TRANSFER_INTERNAL", "Resume manifest lock was poisoned."))?.sha256,
+            &file_name,
+            total_bytes as i64,
+            &sha256,
             range.offset as i64,
             range.length as i64,
             |chunk| {
