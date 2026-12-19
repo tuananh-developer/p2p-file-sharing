@@ -328,6 +328,7 @@ impl TransferManager {
     fn insert_task(&self, snapshot: TransferSnapshot, destination: PathBuf, cancellation: watch::Sender<bool>) -> Result<(), TransferError> {
         let mut tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
         tasks.insert(snapshot.task_id, ManagedTask { snapshot: snapshot.clone(), destination, handle: None, cancellation, events: self.events.clone(), created_at: Instant::now() });
+        let _ = self.events.send(TransferEvent::StatusChanged(snapshot));
         Ok(())
     }
 
@@ -546,6 +547,7 @@ mod tests {
             destination: PathBuf::from("/tmp"),
             handle: None,
             cancellation: watch::channel(false).0,
+            events: broadcast::channel(EVENT_BUFFER).0,
             created_at: Instant::now(),
         });
         let tasks = Arc::new(Mutex::new(tasks));
