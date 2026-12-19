@@ -1730,10 +1730,6 @@ async fn stream_shared_file(
             return;
         }
     };
-    if connection.write_value(&response).await.is_err() {
-        return;
-    }
-
     let transfer_id = payload.get("transferId")
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty() && value.len() <= 128)
@@ -1746,6 +1742,14 @@ async fn stream_shared_file(
             return;
         }
     };
+
+    if connection.write_value(&response).await.is_err() {
+        connection.finish_upload(
+            &transfer_id,
+            Some(("PEER_IO_ERROR".to_owned(), "Could not send file metadata to the peer.".to_owned())),
+        ).await;
+        return;
+    }
 
     let (cancel_tx, cancel_rx) = watch::channel(false);
     connection
