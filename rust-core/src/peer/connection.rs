@@ -571,7 +571,12 @@ impl PeerConnection {
 
         self.interrupt_uploads().await;
         self.mark_closed();
-        for cancelled in self.outbound_transfers.lock().await.values() { cancelled.store(true, Ordering::Release); }
+        {
+            let mut active = self.outbound_transfers.lock().await;
+            for cancelled in active.values() { cancelled.store(true, Ordering::Release); }
+            active.clear();
+        }
+        self.outbound_transfer_ids.lock().await.clear();
         self.incoming_transfers.lock().await.clear();
         let mut pending = self.pending.lock().await;
         for (_, sender) in pending.drain() {
