@@ -47,6 +47,103 @@ impl TransferService {
         Self { peer }
     }
 
+    /// Resumes a previously interrupted download after validating every
+    /// persisted completed range against the partial file on disk.
+    pub async fn resume_download(
+        &self,
+        candidate_peer_ids: &[Uuid],
+        manifest_path: &Path,
+    ) -> Result<TransferResult, TransferError> {
+        if candidate_peer_ids.is_empty() || candidate_peer_ids.len() > 16 {
+            return Err(TransferError::new("INVALID_ARGUMENT", "Between 1 and 16 source peers are required."));
+        }
+        let mut manifest = ResumeManifestStore::load_and_verify(manifest_path)?;
+        if manifest.chunk_bytes as u64 != DEFAULT_CHUNK_BYTES as u64 {
+            return Err(TransferError::new("RESUME_METADATA_INVALID", "This transfer uses an unsupported range size."));
+        }
+        if manifest.total_bytes > i64::MAX as u64 {
+            return Err(TransferError::new("FILE_TOO_LARGE", "The source file exceeds the supported protocol size."));
+        }
+
+        let mut peers = candidate_peer_ids.to_vec();
+        peers.sort_by_key(|peer| peer.to_string());
+        peers.dedup();
+        let mut matching = Vec::new();
+        for peer_id in peers {
+            if let Ok(info) = self.peer.request_file_info(peer_id, &manifest.file_name).await {
+                if info.get("size").and_then(Value::as_u64) == Some(manifest.total_bytes)
+                    && info.get("sha256").and_then(Value::as_str)
+                        .is_some_and(|hash| hash.eq_ignore_ascii_case(&manifest.sha256)) {
+                    matching.push(peer_id);
+                }
+            }
+        }
+        if matching.is_empty() {
+            return Err(TransferError::new(
+                "SOURCE_MISMATCH",
+                "No connected peer has the same file size and SHA-256 as the saved download.",
+            ));
+        }
+
+        let directory = manifest_path.parent()
+            .ok_or_else(|| TransferError::new("RESUME_METADATA_INVALID", "Resume directory is unavailable."))?;
+        let destination = DestinationReservation::resume(
+            directory,
+            &manifest.target_file_name,
+            manifest.total_bytes,
+            &manifest.sha256,
+        )?;
+        let completed: Vec<usize> = manifest.chunk_hashes.iter().enumerate()
+            .filter_map(|(index, hash)| hash.as_ref().map(|_| index))
+            .collect();
+        let mut scheduler = RangeScheduler::new(
+            manifest.total_bytes,
+            manifest.chunk_bytes as u64,
+            &matching,
+            completed,
+        )?;
+        let total_bytes = manifest.total_bytes;
+        let file_name = manifest.file_name.clone();
+        let target_file_name = manifest.target_file_name.clone();
+        let sha256 = manifest.sha256.clone();
+        let task_id = manifest.task_id;
+        let destination = Arc::new(Mutex::new(destination));
+        let manifest = Arc::new(Mutex::new(manifest));
+        let mut running = JoinSet::new();
+
+        for range in scheduler.pending_ranges() {
+            let service = self.clone();
+            let destination = Arc::clone(&destination);
+            let manifest = Arc::clone(&manifest);
+            let peers_for_range = rotate_peers(&matching, range.peer_id);
+            let manifest_path = manifest_path.to_path_buf();
+            running.spawn(async move {
+                download_one_range(service, range, peers_for_range, destination, manifest, manifest_path).await
+            });
+            if running.len() >= MAX_PARALLEL_RANGES {
+                collect_range_result(&mut running, &mut scheduler).await?;
+            }
+        }
+        while !running.is_empty() {
+            collect_range_result(&mut running, &mut scheduler).await?;
+        }
+
+        let destination = Arc::try_unwrap(destination)
+            .map_err(|_| TransferError::new("TRANSFER_INTERNAL", "Download workers did not release the destination."))?
+            .into_inner()
+            .map_err(|_| TransferError::new("TRANSFER_INTERNAL", "Destination lock was poisoned."))?;
+        let target_path = destination.finalize()?;
+        let _ = std::fs::remove_file(manifest_path);
+        Ok(TransferResult {
+            task_id,
+            source_peer_ids: matching,
+            file_name: target_file_name,
+            target_path,
+            total_bytes,
+            sha256,
+        })
+    }
+
     /// Downloads a file from one or more connected peers that advertise the
     /// exact same size and SHA-256. Conflicting source groups are rejected.
     pub async fn download_from_peers(
