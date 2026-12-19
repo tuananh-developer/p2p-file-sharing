@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
-use tokio::sync::{mpsc, watch, Mutex, Notify, oneshot};
+use tokio::sync::{broadcast, mpsc, watch, Mutex, Notify, oneshot};
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -19,7 +19,7 @@ use crate::protocol::{
 };
 
 use super::error::PeerError;
-use super::service::PeerServiceInner;
+use super::service::{PeerEvent, PeerServiceInner};
 
 pub(super) type PeerReader =
     FramedJsonReader<BufReader<Box<dyn AsyncRead + Send + Unpin>>>;
@@ -78,6 +78,7 @@ pub struct PeerConnection {
     pub(super) remote: RemotePeerSnapshot,
     direction: ConnectionDirection,
     writer: Arc<PeerWriter>,
+    events: broadcast::Sender<PeerEvent>,
     pending: Mutex<HashMap<String, oneshot::Sender<Result<Value, PeerError>>>>,
     incoming_transfers: Mutex<HashMap<String, mpsc::Sender<Value>>>,
     outbound_transfers: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
@@ -92,12 +93,14 @@ impl PeerConnection {
         remote: RemotePeerSnapshot,
         direction: ConnectionDirection,
         writer: PeerWriter,
+        events: broadcast::Sender<PeerEvent>,
     ) -> Self {
         Self {
             connection_id: Uuid::new_v4(),
             remote,
             direction,
             writer: Arc::new(writer),
+            events,
             pending: Mutex::new(HashMap::new()),
             incoming_transfers: Mutex::new(HashMap::new()),
             outbound_transfers: Arc::new(Mutex::new(HashMap::new())),
@@ -113,7 +116,6 @@ impl PeerConnection {
     pub async fn cancel_upload_transfer(
         &self,
         transfer_id: Uuid,
-        service: &PeerServiceInner,
     ) -> Result<Value, PeerError> {
         let session = self.upload_transfers.lock().await.get(&transfer_id).cloned()
             .ok_or_else(|| PeerError::new("UNKNOWN_UPLOAD", "No outgoing upload exists with this ID."))?;
@@ -135,7 +137,7 @@ impl PeerConnection {
         }
         drop(active);
         let detail = "Upload stopped by this device. The receiver can resume from its saved ranges.";
-        self.publish_upload_status(service, &session, "CANCELLED", detail);
+        self.publish_upload_status(&session, "CANCELLED", detail);
         Ok(self.upload_snapshot(&session, detail))
     }
 
@@ -542,14 +544,13 @@ impl PeerConnection {
         ));
         self.upload_transfers.lock().await.insert(transfer_id, Arc::clone(&session));
         self.publish_upload_status(
-            service, &session, "TRANSFERRING",
+            &session, "TRANSFERRING",
             &format!("{} ({}) requested {}.", self.remote.device_name, self.remote.host, file_name),
         );
     }
 
     fn record_upload_progress(
         &self,
-        service: &PeerServiceInner,
         session: Option<&Arc<UploadTransferSession>>,
         bytes: u64,
     ) {
@@ -558,12 +559,11 @@ impl PeerConnection {
             return;
         }
         session.sent_bytes.fetch_add(bytes, Ordering::AcqRel);
-        self.publish_upload_progress(service, session, false);
+        self.publish_upload_progress(session, false);
     }
 
     fn publish_upload_progress(
         &self,
-        service: &PeerServiceInner,
         session: &Arc<UploadTransferSession>,
         force: bool,
     ) {
@@ -584,14 +584,16 @@ impl PeerConnection {
         session.last_published_bytes.store(sent, Ordering::Release);
         *last_at = now;
         drop(last_at);
-        service.publish("uploadTransferProgress", &self.upload_snapshot(
+        let _ = self.events.send(PeerEvent {
+            name: "uploadTransferProgress".to_owned(),
+            data: self.upload_snapshot(
             session, &format!("Transferring {} to {}.", session.file_name, session.peer_name),
-        ));
+            ),
+        });
     }
 
     fn publish_upload_status(
         &self,
-        service: &PeerServiceInner,
         session: &Arc<UploadTransferSession>,
         status: &str,
         detail: &str,
@@ -602,12 +604,14 @@ impl PeerConnection {
         }
         *current = status.to_owned();
         drop(current);
-        service.publish("uploadTransferStatusChanged", &self.upload_snapshot(session, detail));
+        let _ = self.events.send(PeerEvent {
+            name: "uploadTransferStatusChanged".to_owned(),
+            data: self.upload_snapshot(session, detail),
+        });
     }
 
     async fn apply_remote_transfer_status(
         &self,
-        service: &PeerServiceInner,
         payload: &Value,
     ) {
         let Some(transfer_id) = payload.get("transferId").and_then(Value::as_str)
@@ -620,7 +624,7 @@ impl PeerConnection {
         let session = self.upload_transfers.lock().await.get(&transfer_id).cloned();
         if let Some(session) = session {
             if session.file_name == file_name {
-                self.publish_upload_status(service, &session, status, detail);
+                self.publish_upload_status(&session, status, detail);
             }
         }
     }
@@ -642,11 +646,11 @@ impl PeerConnection {
         })
     }
 
-    async fn interrupt_uploads(&self, service: &PeerServiceInner) {
+    async fn interrupt_uploads(&self) {
         let sessions = self.upload_transfers.lock().await.values().cloned().collect::<Vec<_>>();
         for session in sessions {
             self.publish_upload_status(
-                service, &session, "INTERRUPTED",
+                &session, "INTERRUPTED",
                 &format!("Connection to {} ({}) was interrupted.", session.peer_name, session.peer_host),
             );
         }
