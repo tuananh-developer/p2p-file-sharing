@@ -74,6 +74,14 @@ function ensureNativeEvents(): void {
           publish("transferStatusChanged", payload);
         },
       ),
+      window.__TAURI__.event.listen<Record<string, unknown>>(
+        "uploadTransferProgress",
+        ({ payload }) => publish("uploadTransferProgress", payload),
+      ),
+      window.__TAURI__.event.listen<Record<string, unknown>>(
+        "uploadTransferStatusChanged",
+        ({ payload }) => publish("uploadTransferStatusChanged", payload),
+      ),
     ]);
 
     // The root React application lives for the lifetime of this WebView.
@@ -372,8 +380,11 @@ export function installTauriBridge(): void {
       },
     },
     uploadTransfers: {
-      list: async (): Promise<UploadTransferSnapshot[]> => [],
-      cancel: async (_transferId, _peerId) => unsupported<UploadTransferSnapshot>("Outgoing upload cancellation"),
+      list: () => invoke<UploadTransferSnapshot[]>("list_peer_upload_transfers"),
+      cancel: (transferId, peerId) => invoke<UploadTransferSnapshot>(
+        "cancel_peer_upload_transfer",
+        { transferId, peerId },
+      ),
     },
     internet: {
       openSharedFile: async (_fileName) => unsupported<never>("Internet file sending"),
