@@ -2,21 +2,18 @@
   "name": "p2p-file-sharing-desktop",
   "version": "1.0.0",
   "private": true,
-  "description": "Tauri 2 and Electron desktop shells for the Rust P2P core and legacy Java backend",
-  "main": "dist/electron/main.js",
+  "description": "P2P file sharing desktop app powered by Tauri 2 and Rust",
   "engines": {
     "node": ">=24.0.0",
     "pnpm": ">=12.17.0"
   },
   "scripts": {
-    "dev": "node scripts/dev.mjs",
-    "typecheck": "tsc -p tsconfig.electron.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
-    "build:electron": "tsc -p tsconfig.electron.json",
+    "dev": "cargo tauri dev",
+    "typecheck": "tsc -p tsconfig.renderer.json --noEmit",
     "build:renderer": "vite build",
-    "build": "pnpm run typecheck && pnpm run build:electron && pnpm run build:renderer",
-    "test": "pnpm run build:electron && node --test tests/*.test.mjs",
+    "build": "pnpm run typecheck && pnpm run build:renderer",
+    "test": "pnpm run test:tauri-bridge",
     "test:tauri-bridge": "node --experimental-strip-types --test tests/tauri-bridge.test.mjs",
-    "package:linux": "pnpm run build && electron-builder --linux dir",
     "dev:renderer": "vite --host 127.0.0.1",
     "dev:tauri": "cargo tauri dev",
     "build:tauri": "cargo tauri build",
@@ -31,34 +28,8 @@
     "@types/react": "19.3.0",
     "@types/react-dom": "19.2.3",
     "@vitejs/plugin-react": "6.1.2",
-    "electron": "45.2.1",
-    "electron-builder": "26.18.0",
     "typescript": "6.0.3",
     "vite": "8.3.5"
-  },
-  "build": {
-    "appId": "com.tanh.p2pfilesharing",
-    "productName": "P2P File Sharing",
-    "asar": true,
-    "directories": {
-      "output": "release"
-    },
-    "files": [
-      "dist/**/*",
-      "package.json"
-    ],
-    "extraResources": [
-      {
-        "from": "build/install/file_sharing/lib",
-        "to": "backend/lib"
-      }
-    ],
-    "linux": {
-      "target": [
-        "dir"
-      ],
-      "category": "Network"
-    }
   },
   "packageManager": "pnpm@12.17.0"
 }
