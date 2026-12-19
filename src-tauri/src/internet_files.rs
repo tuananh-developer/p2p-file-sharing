@@ -443,7 +443,7 @@ impl InternetFileStore {
         let target_name = receive.target_path.file_name().and_then(|name| name.to_str())
             .ok_or_else(|| "Destination filename is invalid.".to_owned())?;
         let temporary = parent.join(format!(".{target_name}.{}.{}.part", receive.transfer_id, Uuid::new_v4()));
-        let result = (|| -> Result<(), String> {
+        let result = (|| -> Result<PathBuf, String> {
             let part_info = fs::symlink_metadata(&receive.part_path).map_err(io_message)?;
             if part_info.file_type().is_symlink() || !part_info.is_file() {
                 return Err("The staged Internet transfer is not a regular file.".to_owned());
