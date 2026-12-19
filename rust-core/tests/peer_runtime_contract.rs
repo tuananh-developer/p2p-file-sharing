@@ -362,6 +362,7 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
     let paused = pause_manager.list_transfers().unwrap()
         .into_iter().find(|task| task.task_id == queued.task_id).unwrap();
     assert_eq!(paused.status, p2p_core::model::TransferStatus::Paused);
+    fs::write(pause_directory.join("large.bin"), b"created while transfer was paused").unwrap();
     let resumable = pause_manager.list_resumable_downloads(&pause_directory).unwrap();
     assert_eq!(resumable.len(), 1);
     assert_eq!(resumable[0].task_id, queued.task_id);
@@ -369,6 +370,7 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
         .resume(queued.task_id, &[first.peer_id()], &pause_directory)
         .expect("resume paused managed task by task ID");
     assert_eq!(resumed_task.task_id, queued.task_id);
+    assert_eq!(resumed_task.target_file_name, "large (1).bin");
     let completed = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let snapshot = pause_manager.list_transfers().unwrap().into_iter()
@@ -382,7 +384,8 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
     }).await.expect("resumed transfer finishes");
     assert_eq!(completed.status, p2p_core::model::TransferStatus::Completed);
     assert_eq!(completed.source_peer_ids, vec![first.peer_id()]);
-    assert_eq!(fs::read(pause_directory.join("large.bin")).unwrap(), large_payload);
+    assert_eq!(fs::read(pause_directory.join("large (1).bin")).unwrap(), large_payload);
+    assert_eq!(fs::read(pause_directory.join("large.bin")).unwrap(), b"created while transfer was paused");
 
     let search = second
         .search_files(Some("REPORT"), None)
