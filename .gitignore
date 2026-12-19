@@ -1,64 +1,27 @@
-HELP.md
-.gradle
-build/
-!gradle/wrapper/gradle-wrapper.jar
-!**/src/main/**/build/
-!**/src/test/**/build/
-
-### STS ###
-.apt_generated
-.classpath
-.factorypath
-.project
-.settings
-.springBeans
-.sts4-cache
-bin/
-!**/src/main/**/bin/
-!**/src/test/**/bin/
-
-### IntelliJ IDEA ###
-.idea
-*.iws
-*.iml
-*.ipr
-out/
-!**/src/main/**/out/
-!**/src/test/**/out/
-
-### NetBeans ###
-/nbproject/private/
-/nbbuild/
-/dist/
-/nbdist/
-/.nb-gradle/
-
-### VS Code ###
-.vscode/
-
-### Electron / Node desktop
+# Node / frontend
 node_modules/
 dist/
 release/
 coverage/
 .npm/
 
-# NAT traversal deployment secrets
-infra/nat-traversal/.env
-infra/nat-traversal/turnserver.conf
-infra/nat-traversal/certs/
+# Rust / Tauri
+/target/
+/rust-core/target/
+/src-tauri/target/
+/src-tauri/gen/
+/src-tauri/icons/icon.png
 
-# Local environment configuration
+# IDEs
+.idea/
+.vscode/
+*.iml
+*.swp
+
+# Local environment and deployment secrets
 .env
 .env.local
 .env.*.local
-
-# Rust Core build output
-/rust-core/target/
-
-# Tauri desktop build output
-/src-tauri/target/
-/src-tauri/gen/
-
-# Generated Tauri app icon
-/src-tauri/icons/
+infra/nat-traversal/.env
+infra/nat-traversal/turnserver.conf
+infra/nat-traversal/certs/
