@@ -1,0 +1,295 @@
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
+use tokio::net::UdpSocket;
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+const DISCOVERY_PORT: u16 = 37_612;
+const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(3);
+const PEER_TTL: Duration = Duration::from_secs(15);
+const MAX_DATAGRAM_BYTES: usize = 4_096;
+const MAX_DISCOVERED_PEERS: usize = 100;
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredPeerSnapshot {
+    pub peer_id: String,
+    pub device_name: String,
+    pub host: String,
+    pub port: i32,
+    pub last_seen_at: String,
+}
+
+#[derive(Clone)]
+struct DiscoveryIdentity {
+    peer_id: Uuid,
+    device_name: String,
+    port: u16,
+}
+
+#[derive(Deserialize)]
+struct DiscoveryAnnouncement {
+    protocol: String,
+    version: u8,
+    #[serde(rename = "type")]
+    message_type: String,
+    peer_id: String,
+    device_name: String,
+    port: u16,
+}
+
+struct DiscoveredPeer {
+    snapshot: DiscoveredPeerSnapshot,
+    last_seen: Instant,
+    last_published: Instant,
+}
+
+#[derive(Default)]
+struct DiscoveryState {
+    identity: Option<DiscoveryIdentity>,
+    peers: HashMap<Uuid, DiscoveredPeer>,
+    last_error_at: Option<Instant>,
+}
+
+pub struct DiscoveryService {
+    state: Arc<Mutex<DiscoveryState>>,
+    task: Mutex<Option<JoinHandle<()>>>,
+    publish: Arc<dyn Fn(String, Value) + Send + Sync>,
+}
+
+impl DiscoveryService {
+    pub fn new(publish: Arc<dyn Fn(String, Value) + Send + Sync>) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(DiscoveryState::default())),
+            task: Mutex::new(None),
+            publish,
+        }
+    }
+
+    pub async fn start(&self, peer_id: Uuid, device_name: String, port: i32) -> Result<(), String> {
+        if !safe_device_name(&device_name) || !(1..=65_535).contains(&port) {
+            return Err("Invalid local identity for LAN peer discovery.".to_owned());
+        }
+        self.stop().await;
+
+        let socket = UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)).await
+            .map_err(|error| format!("Could not bind LAN discovery UDP port {DISCOVERY_PORT}: {error}"))?;
+        socket.set_broadcast(true)
+            .map_err(|error| format!("Could not enable LAN discovery broadcast: {error}"))?;
+
+        let identity = DiscoveryIdentity {
+            peer_id,
+            device_name: device_name.trim().to_owned(),
+            port: port as u16,
+        };
+        {
+            let mut state = self.state.lock().await;
+            state.identity = Some(identity.clone());
+            state.last_error_at = None;
+        }
+        (self.publish)("peerDiscoveryChanged".to_owned(), json!({ "peers": [] }));
+
+        let state = Arc::clone(&self.state);
+        let publish = Arc::clone(&self.publish);
+        let task = tokio::spawn(async move {
+            let mut announce = tokio::time::interval(ANNOUNCE_INTERVAL);
+            let mut expire = tokio::time::interval(ANNOUNCE_INTERVAL);
+            let mut buffer = [0_u8; MAX_DATAGRAM_BYTES + 1];
+            loop {
+                tokio::select! {
+                    _ = announce.tick() => {
+                        let packet = json!({
+                            "protocol": "p2p-file-sharing",
+                            "version": 1,
+                            "type": "announce",
+                            "peerId": identity.peer_id.to_string(),
+                            "deviceName": identity.device_name,
+                            "port": identity.port,
+                        }).to_string();
+                        if packet.len() <= MAX_DATAGRAM_BYTES {
+                            if let Err(error) = socket.send_to(packet.as_bytes(), ("255.255.255.255", DISCOVERY_PORT)).await {
+                                report_error(&state, &publish, error.to_string()).await;
+                            }
+                        }
+                    }
+                    _ = expire.tick() => {
+                        expire_stale_peers(&state, &publish, true).await;
+                    }
+                    received = socket.recv_from(&mut buffer) => {
+                        match received {
+                            Ok((length, remote)) => {
+                                handle_message(&state, &publish, &buffer[..length], remote).await;
+                            }
+                            Err(error) => {
+                                report_error(&state, &publish, error.to_string()).await;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        *self.task.lock().await = Some(task);
+        Ok(())
+    }
+
+    pub async fn update_device_name(&self, device_name: &str) {
+        if !safe_device_name(device_name) { return; }
+        let mut state = self.state.lock().await;
+        if let Some(identity) = state.identity.as_mut() {
+            identity.device_name = device_name.trim().to_owned();
+        }
+    }
+
+    pub async fn list(&self) -> Vec<DiscoveredPeerSnapshot> {
+        expire_stale_peers(&self.state, &self.publish, false).await;
+        let state = self.state.lock().await;
+        let mut peers = state.peers.values().map(|peer| peer.snapshot.clone()).collect::<Vec<_>>();
+        peers.sort_by(|left, right| {
+            left.device_name.cmp(&right.device_name).then_with(|| left.host.cmp(&right.host))
+        });
+        peers
+    }
+
+    pub async fn stop(&self) {
+        if let Some(task) = self.task.lock().await.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        let had_peers = {
+            let mut state = self.state.lock().await;
+            state.identity = None;
+            let had_peers = !state.peers.is_empty();
+            state.peers.clear();
+            had_peers
+        };
+        if had_peers {
+            (self.publish)("peerDiscoveryChanged".to_owned(), json!({ "peers": [] }));
+        }
+    }
+}
+
+async fn handle_message(
+    state: &Arc<Mutex<DiscoveryState>>,
+    publish: &Arc<dyn Fn(String, Value) + Send + Sync>,
+    message: &[u8],
+    remote: SocketAddr,
+) {
+    if message.is_empty() || message.len() > MAX_DATAGRAM_BYTES || !remote.is_ipv4() {
+        return;
+    }
+    let Ok(announcement) = serde_json::from_slice::<DiscoveryAnnouncement>(message) else { return; };
+    if announcement.protocol != "p2p-file-sharing"
+        || announcement.version != 1
+        || announcement.message_type != "announce"
+        || !safe_device_name(&announcement.device_name)
+        || !(1..=65_535).contains(&announcement.port) {
+        return;
+    }
+    let Ok(peer_id) = Uuid::parse_str(&announcement.peer_id) else { return; };
+    let now = Instant::now();
+    let last_seen_at = OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_default();
+    let mut changed = false;
+    {
+        let mut state = state.lock().await;
+        let Some(identity) = state.identity.as_ref() else { return; };
+        if peer_id == identity.peer_id { return; }
+        let host = remote.ip().to_string();
+        let existing = state.peers.get(&peer_id);
+        if existing.is_none() && state.peers.len() >= MAX_DISCOVERED_PEERS { return; }
+        if let Some(existing) = existing {
+            changed = existing.snapshot.device_name != announcement.device_name.trim()
+                || existing.snapshot.host != host
+                || existing.snapshot.port != announcement.port as i32;
+            if !changed && now.duration_since(existing.last_published) < Duration::from_secs(1) {
+                if let Some(existing) = state.peers.get_mut(&peer_id) {
+                    existing.last_seen = now;
+                }
+                return;
+            }
+        } else {
+            changed = true;
+        }
+        state.peers.insert(peer_id, DiscoveredPeer {
+            snapshot: DiscoveredPeerSnapshot {
+                peer_id: peer_id.to_string(),
+                device_name: announcement.device_name.trim().to_owned(),
+                host,
+                port: announcement.port as i32,
+                last_seen_at,
+            },
+            last_seen: now,
+            last_published: now,
+        });
+    }
+    if changed {
+        publish_snapshot(state, publish).await;
+    }
+}
+
+async fn expire_stale_peers(
+    state: &Arc<Mutex<DiscoveryState>>,
+    publish: &Arc<dyn Fn(String, Value) + Send + Sync>,
+    emit: bool,
+) {
+    let now = Instant::now();
+    let changed = {
+        let mut state = state.lock().await;
+        let before = state.peers.len();
+        state.peers.retain(|_, peer| now.duration_since(peer.last_seen) <= PEER_TTL);
+        before != state.peers.len()
+    };
+    if changed && emit {
+        publish_snapshot(state, publish).await;
+    }
+}
+
+async fn publish_snapshot(
+    state: &Arc<Mutex<DiscoveryState>>,
+    publish: &Arc<dyn Fn(String, Value) + Send + Sync>,
+) {
+    let peers = {
+        let state = state.lock().await;
+        let mut peers = state.peers.values().map(|peer| peer.snapshot.clone()).collect::<Vec<_>>();
+        peers.sort_by(|left, right| {
+            left.device_name.cmp(&right.device_name).then_with(|| left.host.cmp(&right.host))
+        });
+        peers
+    };
+    publish("peerDiscoveryChanged".to_owned(), json!({ "peers": peers }));
+}
+
+async fn report_error(
+    state: &Arc<Mutex<DiscoveryState>>,
+    publish: &Arc<dyn Fn(String, Value) + Send + Sync>,
+    message: String,
+) {
+    let should_publish = {
+        let mut state = state.lock().await;
+        let now = Instant::now();
+        if state.last_error_at.is_some_and(|last| now.duration_since(last) < Duration::from_secs(10)) {
+            false
+        } else {
+            state.last_error_at = Some(now);
+            true
+        }
+    };
+    if should_publish {
+        publish("peerDiscoveryError".to_owned(), json!({ "message": message }));
+    }
+}
+
+fn safe_device_name(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.chars().count() <= 64
+        && !value.chars().any(char::is_control)
+}
+
