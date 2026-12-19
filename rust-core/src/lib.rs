@@ -1,7 +1,8 @@
 //! Rust implementation foundation for the P2P file-sharing core.
 //!
-//! The first migration slice contains only wire-compatible domain models.
-//! Runtime, networking, persistence, and Electron process integration remain
-//! in the Java implementation until their dedicated migration steps.
+//! Domain models and TCP protocol contracts are migrated first. The peer
+//! runtime, TLS identity, file catalog, transfer scheduler, and Tauri shell
+//! remain separate migration slices.
 
 pub mod model;
+pub mod protocol;
