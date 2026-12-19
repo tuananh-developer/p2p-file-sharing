@@ -839,6 +839,15 @@ impl PeerServiceInner {
         Ok(())
     }
 
+    pub(super) fn open_shared_file_range(
+        &self,
+        file_name: &str,
+        expected_size: i64,
+    ) -> Result<SharedFileSource, PeerError> {
+        self.ensure_running()?;
+        self.shared_directory.open_file_range(file_name, expected_size).map_err(Into::into)
+    }
+
     pub(super) fn handle_remote_request(
         &self,
         operation: &str,
