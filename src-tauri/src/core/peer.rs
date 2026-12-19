@@ -989,7 +989,7 @@ impl PeerService {
         result
     }
 
-    pub async fn search_files(&self, keyword: &str) -> PeerFileSearchResponse {&self, keyword: &str) -> PeerFileSearchResponse {
+    pub async fn search_files(&self, keyword: &str) -> PeerFileSearchResponse {
         let normalized = keyword.trim().to_lowercase();
         let peers = self.list().await;
         let mut results = Vec::new();
