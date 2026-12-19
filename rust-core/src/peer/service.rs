@@ -1065,7 +1065,7 @@ impl PeerServiceInner {
             .cloned()
     }
 
-    fn publish<T: serde::Serialize>(&self, name: &str, data: &T) {
+    pub(super) fn publish<T: serde::Serialize>(&self, name: &str, data: &T) {
         let value = serde_json::to_value(data).unwrap_or(Value::Null);
         let _ = self.events.send(PeerEvent {
             name: name.to_owned(),
@@ -1231,7 +1231,7 @@ fn is_iso_control(character: char) -> bool {
     code <= 0x1f || (0x7f..=0x9f).contains(&code)
 }
 
-fn now_rfc3339() -> String {
+pub(super) fn now_rfc3339() -> String {
     use time::format_description::well_known::Rfc3339;
     time::OffsetDateTime::now_utc()
         .format(&Rfc3339)
