@@ -146,14 +146,6 @@ impl SignalingClient {
         Ok((client, invite))
     }
 
-    pub fn local_peer_id(&self) -> &str {
-        &self.local_peer_id
-    }
-
-    pub fn room_id(&self) -> &str {
-        &self.room_id
-    }
-
     pub async fn turn_credentials(&self) -> Result<Vec<IceServer>, String> {
         let response: Value = self.authorized_request(
             Method::POST,
@@ -399,10 +391,10 @@ fn validate_ice_servers(servers: &[IceServer]) -> Result<(), String> {
             {
                 return Err("ICE server URL uses an unsupported scheme.".to_owned());
             }
-            if lower.starts_with("turn:") || lower.starts_with("turns:") {
-                if server.username.is_empty() || server.credential.is_empty() {
-                    return Err("TURN server is missing its required credentials.".to_owned());
-                }
+            if (lower.starts_with("turn:") || lower.starts_with("turns:"))
+                && (server.username.is_empty() || server.credential.is_empty())
+            {
+                return Err("TURN server is missing its required credentials.".to_owned());
             }
         }
     }

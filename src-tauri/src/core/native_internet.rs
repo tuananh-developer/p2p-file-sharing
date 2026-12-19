@@ -122,6 +122,18 @@ struct SessionState {
     closed: bool,
 }
 
+struct SessionBuildConfig {
+    local_peer_id: String,
+    signaling: SignalingClient,
+    invite_code: Option<String>,
+    invite: Option<InternetInvite>,
+    is_host: bool,
+    ice_policy: String,
+    shared_directory: Arc<tokio::sync::RwLock<crate::core::shared_directory::SharedDirectoryService>>,
+    receive_store: Arc<StdMutex<Option<crate::core::internet_receive::InternetReceiveStore>>>,
+    events: broadcast::Sender<NativeInternetEvent>,
+}
+
 pub struct NativeInternetSession {
     local_peer_id: String,
     shared_directory: Arc<tokio::sync::RwLock<crate::core::shared_directory::SharedDirectoryService>>,
@@ -157,17 +169,17 @@ impl NativeInternetSession {
         let mut invite = signaling::decode_invite(&default_invite)?;
         invite.ice_transport_policy = ice_policy.to_owned();
         let invite_code = signaling::encode_invite(&invite)?;
-        let session = Self::build(
-            local_peer_id,
+        let session = Self::build(SessionBuildConfig {
+            local_peer_id: local_peer_id.to_owned(),
             signaling,
-            Some(invite_code.clone()),
-            None,
-            true,
-            ice_policy,
+            invite_code: Some(invite_code.clone()),
+            invite: None,
+            is_host: true,
+            ice_policy: ice_policy.to_owned(),
             shared_directory,
             receive_store,
             events,
-        ).await?;
+        }).await?;
         Ok((session, invite_code))
     }
 
@@ -180,31 +192,32 @@ impl NativeInternetSession {
     ) -> Result<Arc<Self>, String> {
         let (signaling, invite) = SignalingClient::join_invite(invite_code, local_peer_id).await?;
         let policy = invite.ice_transport_policy.clone();
-        let session = Self::build(
-            local_peer_id,
+        let session = Self::build(SessionBuildConfig {
+            local_peer_id: local_peer_id.to_owned(),
             signaling,
-            Some(invite_code.to_owned()),
-            Some(invite),
-            false,
-            &policy,
+            invite_code: Some(invite_code.to_owned()),
+            invite: Some(invite),
+            is_host: false,
+            ice_policy: policy,
             shared_directory,
             receive_store,
             events,
-        ).await?;
+        }).await?;
         Ok(session)
     }
 
-    async fn build(
-        local_peer_id: &str,
-        signaling: SignalingClient,
-        invite_code: Option<String>,
-        invite: Option<InternetInvite>,
-        is_host: bool,
-        ice_policy: &str,
-        shared_directory: Arc<tokio::sync::RwLock<crate::core::shared_directory::SharedDirectoryService>>,
-        receive_store: Arc<StdMutex<Option<crate::core::internet_receive::InternetReceiveStore>>>,
-        events: broadcast::Sender<NativeInternetEvent>,
-    ) -> Result<Arc<Self>, String> {
+    async fn build(config: SessionBuildConfig) -> Result<Arc<Self>, String> {
+        let SessionBuildConfig {
+            local_peer_id,
+            signaling,
+            invite_code,
+            invite,
+            is_host,
+            ice_policy,
+            shared_directory,
+            receive_store,
+            events,
+        } = config;
         let relay_only = ice_policy == "relay";
         let ice_servers = match signaling.turn_credentials().await {
             Ok(servers) => {
@@ -232,7 +245,7 @@ impl NativeInternetSession {
         } else {
             "Joined the signaling room. Waiting for the host offer."
         };
-        let mut snapshot = InternetSessionSnapshot::new(invite_code, ice_policy, initial_detail);
+        let mut snapshot = InternetSessionSnapshot::new(invite_code, &ice_policy, initial_detail);
         snapshot.status = initial_status.to_owned();
         let session = Arc::new(Self {
             local_peer_id: local_peer_id.to_ascii_lowercase(),
@@ -1285,11 +1298,7 @@ impl NativeInternetSession {
         let mut state = self.state.lock().await;
         if state.snapshot.authentication_code.is_none() {
             state.snapshot.authentication_code = Some(code);
-            state.snapshot.status = if state.snapshot.local_confirmed || state.snapshot.remote_confirmed {
-                "VERIFYING"
-            } else {
-                "VERIFYING"
-            }.to_owned();
+            state.snapshot.status = "VERIFYING".to_owned();
             state.snapshot.detail = "Compare the 8-digit DTLS safety code on both devices before confirming.".to_owned();
         }
     }
@@ -1479,7 +1488,7 @@ fn strip_ice_candidates(sdp: &str) -> String {
 }
 
 fn safety_code(local_sdp: &str, remote_sdp: &str) -> Option<String> {
-    let mut fingerprints = vec![
+    let mut fingerprints = [
         extract_dtls_fingerprint(local_sdp)?,
         extract_dtls_fingerprint(remote_sdp)?,
     ];
@@ -1492,7 +1501,7 @@ fn safety_code(local_sdp: &str, remote_sdp: &str) -> Option<String> {
 
 fn extract_dtls_fingerprint(sdp: &str) -> Option<String> {
     sdp.lines().find_map(|line| {
-        let mut parts = line.trim().split_whitespace();
+        let mut parts = line.split_whitespace();
         let attribute = parts.next()?;
         let value = parts.next()?;
         if !attribute.eq_ignore_ascii_case("a=fingerprint:sha-256") { return None; }
