@@ -297,3 +297,70 @@ fn safe_device_name(value: &str) -> bool {
         && !value.chars().any(char::is_control)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::UdpSocket;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn accepts_valid_lan_announcement_and_ignores_own_identity() {
+        let events = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let captured = Arc::clone(&events);
+        let service = DiscoveryService::new(Arc::new(move |name, data| {
+            if let Ok(mut events) = captured.try_lock() {
+                events.push((name, data));
+            }
+        }));
+        let local_id = Uuid::new_v4();
+        service.start(local_id, "Local device".to_owned(), 37_611).await.unwrap();
+
+        let sender = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let remote_id = Uuid::new_v4();
+        let announcement = json!({
+            "protocol": "p2p-file-sharing",
+            "version": 1,
+            "type": "announce",
+            "peerId": remote_id.to_string(),
+            "deviceName": "Remote device",
+            "port": 37_612,
+        }).to_string();
+        sender.send_to(announcement.as_bytes(), ("127.0.0.1", DISCOVERY_PORT)).await.unwrap();
+
+        let discovered = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let peers = service.list().await;
+                if !peers.is_empty() { break peers; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("valid LAN announcement should be discovered");
+
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].peer_id, remote_id.to_string());
+        assert_eq!(discovered[0].device_name, "Remote device");
+        assert_eq!(discovered[0].host, "127.0.0.1");
+        assert_eq!(discovered[0].port, 37_612);
+
+        let own = json!({
+            "protocol": "p2p-file-sharing",
+            "version": 1,
+            "type": "announce",
+            "peerId": local_id.to_string(),
+            "deviceName": "Local device",
+            "port": 37_611,
+        }).to_string();
+        sender.send_to(own.as_bytes(), ("127.0.0.1", DISCOVERY_PORT)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(service.list().await.len(), 1);
+        service.stop().await;
+    }
+
+    #[test]
+    fn rejects_invalid_device_names() {
+        assert!(!safe_device_name("  "));
+        assert!(!safe_device_name("device\nname"));
+        assert!(!safe_device_name(&"x".repeat(65)));
+        assert!(safe_device_name("P2P Desktop"));
+    }
+}
+
