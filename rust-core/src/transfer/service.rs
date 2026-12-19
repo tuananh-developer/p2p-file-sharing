@@ -299,6 +299,7 @@ impl TransferService {
 
         for range in scheduler.pending_ranges() {
             let service = self.clone();
+            let progress = Arc::clone(&on_range_completed);
             let destination = Arc::clone(&destination);
             let manifest = Arc::clone(&manifest);
             let peers_for_range = rotate_peers(&source_peers, range.peer_id);
@@ -311,7 +312,7 @@ impl TransferService {
                     destination,
                     manifest,
                     manifest_path,
-                    Arc::clone(&on_range_completed),
+                    progress,
                 ).await
             });
 
