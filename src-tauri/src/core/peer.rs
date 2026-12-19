@@ -269,8 +269,7 @@ impl ActivePeer {
                     entry.snapshot.detail = message;
                 } else {
                     entry.snapshot.status = "COMPLETED".to_owned();
-                    entry.snapshot.sent_bytes = entry.snapshot.total_bytes;
-                    entry.snapshot.detail = "The peer received all requested file bytes.".to_owned();
+                    entry.snapshot.detail = "Finished sending the file data requested from this peer.".to_owned();
                 }
             }
             entry.snapshot.updated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
@@ -2195,6 +2194,13 @@ mod tests {
         assert_eq!(downloaded.size, 11);
         assert_eq!(fs::read(&downloaded.path).unwrap(), b"from peer B");
 
+        let uploads = peer_b.list_upload_transfers().await;
+        let upload = uploads.iter().find(|item| item.file_name == "b-image.png")
+            .expect("peer B records its outgoing upload");
+        assert_eq!(upload.peer_id, snapshot_a.peer_id);
+        assert_eq!(upload.status, "COMPLETED");
+        assert_eq!(upload.sent_bytes, upload.total_bytes);
+
         let duplicate = peer_a
             .download_file(&snapshot_b.peer_id, "b-image.png", &downloads.to_string_lossy())
             .await;
@@ -2247,5 +2253,62 @@ mod tests {
 
         peer_a.stop().await.expect("stop A");
         peer_b.stop().await.expect("stop B");
+    }
+
+    #[tokio::test]
+    async fn upload_registry_reports_progress_and_cancellation() {
+        let (stream, _remote) = tokio::io::duplex(1024);
+        let (_, writer) = split(Box::new(stream) as BoxedPeerStream);
+        let events = broadcast::channel(16).0;
+        let peer = ActivePeer::new(
+            RemotePeerSnapshot {
+                peer_id: Uuid::new_v4().to_string(),
+                host: "127.0.0.1".to_owned(),
+                port: 37611,
+                direction: "INCOMING".to_owned(),
+                status: "CONNECTED".to_owned(),
+                connected_at: Utc::now().to_rfc3339(),
+                device_name: "Test peer".to_owned(),
+            },
+            writer,
+            events,
+        );
+
+        let cancel_rx = peer.begin_upload("upload-cancel", "report.pdf", 10).await.unwrap();
+        peer.record_upload_progress("upload-cancel", 4).await;
+        let progress = peer.list_uploads().await;
+        assert_eq!(progress[0].sent_bytes, 4);
+        assert_eq!(progress[0].status, "TRANSFERRING");
+
+        let cancelled = peer.cancel_upload("upload-cancel").await.unwrap();
+        assert_eq!(cancelled.status, "CANCELLED");
+        assert!(*cancel_rx.borrow());
+    }
+
+    #[tokio::test]
+    async fn upload_registry_marks_successful_streams_completed() {
+        let (stream, _remote) = tokio::io::duplex(1024);
+        let (_, writer) = split(Box::new(stream) as BoxedPeerStream);
+        let events = broadcast::channel(16).0;
+        let peer = ActivePeer::new(
+            RemotePeerSnapshot {
+                peer_id: Uuid::new_v4().to_string(),
+                host: "127.0.0.1".to_owned(),
+                port: 37611,
+                direction: "INCOMING".to_owned(),
+                status: "CONNECTED".to_owned(),
+                connected_at: Utc::now().to_rfc3339(),
+                device_name: "Test peer".to_owned(),
+            },
+            writer,
+            events,
+        );
+
+        peer.begin_upload("upload-success", "archive.zip", 10).await.unwrap();
+        peer.record_upload_progress("upload-success", 10).await;
+        peer.finish_upload("upload-success", None).await;
+        let uploads = peer.list_uploads().await;
+        assert_eq!(uploads[0].status, "COMPLETED");
+        assert_eq!(uploads[0].sent_bytes, 10);
     }
 }
