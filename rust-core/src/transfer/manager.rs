@@ -112,10 +112,19 @@ impl TransferManager {
         let name = file_name.to_owned();
         let directory = destination.clone();
         let progress = progress_callback(Arc::clone(&tasks), task_id);
+        let source_tasks = Arc::clone(&tasks);
+        let source_update: Arc<dyn Fn(Vec<Uuid>) + Send + Sync> = Arc::new(move |source_ids| {
+            if let Ok(mut registry) = source_tasks.lock() {
+                if let Some(task) = registry.get_mut(&task_id) {
+                    task.snapshot.source_peer_ids = source_ids;
+                    let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
+                }
+            }
+        });
         let handle = tokio::spawn(async move {
             set_status(&tasks, task_id, TransferStatus::Connecting, "Checking source metadata.");
             match service.download_from_peers_with_task_id_and_cancel(
-                task_id, &peers, &name, &directory, progress, cancel_rx,
+                task_id, &peers, &name, &directory, progress, source_update, cancel_rx,
             ).await {
                 Ok(result) => {
                     update_finished(&tasks, task_id, result.total_bytes, result.total_bytes,
@@ -135,9 +144,15 @@ impl TransferManager {
                 Err(error) => {
                     set_stopped_or_failed(&tasks, task_id, &error);
                     let status = task_status(&tasks, task_id);
+                    let selected = task_source_peers(&tasks, task_id);
                     for peer_id in &peers {
+                        let (remote_status, detail) = if selected.contains(peer_id) {
+                            (status_name(status), error.to_string())
+                        } else {
+                            ("CANCELLED", "This peer was not selected as a source.".to_owned())
+                        };
                         let _ = service.notify_remote_transfer_status(
-                            *peer_id, task_id, &name, status_name(status), &error.to_string(),
+                            *peer_id, task_id, &name, remote_status, &detail,
                         ).await;
                     }
                 }
@@ -220,9 +235,18 @@ impl TransferManager {
         let file_name = manifest.file_name.clone();
         let path = manifest_path.to_path_buf();
         let progress = progress_callback(Arc::clone(&tasks), task_id);
+        let source_tasks = Arc::clone(&tasks);
+        let source_update: Arc<dyn Fn(Vec<Uuid>) + Send + Sync> = Arc::new(move |source_ids| {
+            if let Ok(mut registry) = source_tasks.lock() {
+                if let Some(task) = registry.get_mut(&task_id) {
+                    task.snapshot.source_peer_ids = source_ids;
+                    let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
+                }
+            }
+        });
         let handle = tokio::spawn(async move {
             set_status(&tasks, task_id, TransferStatus::Connecting, "Revalidating source metadata.");
-            match service.resume_download_with_progress_and_cancel(&peers, &path, progress, cancel_rx).await {
+            match service.resume_download_with_progress_and_cancel(&peers, &path, progress, source_update, cancel_rx).await {
                 Ok(result) => {
                     update_finished(&tasks, task_id, result.total_bytes, result.total_bytes,
                         result.target_file_name, result.source_peer_ids.clone(), TransferStatus::Completed,
@@ -241,9 +265,15 @@ impl TransferManager {
                 Err(error) => {
                     set_stopped_or_failed(&tasks, task_id, &error);
                     let status = task_status(&tasks, task_id);
+                    let selected = task_source_peers(&tasks, task_id);
                     for peer_id in &peers {
+                        let (remote_status, detail) = if selected.contains(peer_id) {
+                            (status_name(status), error.to_string())
+                        } else {
+                            ("CANCELLED", "This peer was not selected as a source.".to_owned())
+                        };
                         let _ = service.notify_remote_transfer_status(
-                            *peer_id, task_id, &file_name, status_name(status), &error.to_string(),
+                            *peer_id, task_id, &file_name, remote_status, &detail,
                         ).await;
                     }
                 }
