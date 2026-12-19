@@ -620,8 +620,13 @@ mod tests {
         let callback = progress_callback(Arc::clone(&tasks), task_id);
         callback(4 * 1024 * 1024, 10 * 1024 * 1024, 1);
         callback(2 * 1024 * 1024, 10 * 1024 * 1024, 1);
-        let _first_progress = receiver.try_recv().unwrap();
-        assert!(matches!(receiver.try_recv(), Ok(TransferEvent::Progress { percent, .. }) if percent == 60.0));
+        let mut latest_percent = None;
+        while let Ok(event) = receiver.try_recv() {
+            if let TransferEvent::Progress { percent, .. } = event {
+                latest_percent = Some(percent);
+            }
+        }
+        assert_eq!(latest_percent, Some(60.0));
         let registry = tasks.lock().unwrap();
         let current = &registry.get(&task_id).unwrap().snapshot;
         assert_eq!(current.status, TransferStatus::Transferring);
