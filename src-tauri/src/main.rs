@@ -177,9 +177,15 @@ fn emit_transfer_events(app: AppHandle, transfers: TransferManager, history: Arc
                         data,
                     }
                 },
-                TransferEvent::ActivityLogged { message, level, .. } => BackendEvent {
+                TransferEvent::ActivityLogged { id, timestamp, category, message, level } => BackendEvent {
                     event: "activityLogged".to_owned(),
-                    data: json!({ "message": message, "level": level }),
+                    data: json!({
+                        "id": id.to_string(),
+                        "timestamp": timestamp,
+                        "category": category,
+                        "message": message,
+                        "level": level,
+                    }),
                 },
             };
             let _ = app.emit("p2p:event", payload);
