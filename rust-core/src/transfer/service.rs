@@ -124,7 +124,7 @@ impl TransferService {
         if candidate_peer_ids.is_empty() || candidate_peer_ids.len() > 16 {
             return Err(TransferError::new("INVALID_ARGUMENT", "Between 1 and 16 source peers are required."));
         }
-        let mut manifest = ResumeManifestStore::load_and_verify(manifest_path)?;
+        let manifest = ResumeManifestStore::load_and_verify(manifest_path)?;
         if manifest.chunk_bytes as u64 != DEFAULT_CHUNK_BYTES as u64 {
             return Err(TransferError::new("RESUME_METADATA_INVALID", "This transfer uses an unsupported range size."));
         }
