@@ -323,23 +323,72 @@ impl TransferService {
             return Err(TransferError::new("INVALID_ARGUMENT", "At least one source peer is required."));
         }
 
+        if *cancellation.borrow() {
+            return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
+        }
+
+        // Request metadata concurrently, as the Java transfer executor does.
+        // Each request has its own cancellation receiver so pause/cancel drains
+        // pending requests instead of waiting for their network timeout.
+        let mut metadata_requests = JoinSet::new();
+        for peer_id in peers.iter().copied() {
+            let peer = self.peer.clone();
+            let requested_name = file_name.to_owned();
+            let request_cancellation = cancellation.clone();
+            metadata_requests.spawn(async move {
+                let result = peer.request_file_info_for_transfer_with_cancel(
+                    peer_id,
+                    &requested_name,
+                    Some(task_id),
+                    request_cancellation,
+                ).await;
+                (peer_id, result)
+            });
+        }
+
+        let mut metadata_results = Vec::with_capacity(peers.len());
+        let mut cancelled = false;
+        while !metadata_requests.is_empty() {
+            tokio::select! {
+                changed = cancellation.changed() => {
+                    let _ = changed;
+                    cancelled = true;
+                    // Child requests observe the same watch update and remove
+                    // their pending request IDs before these tasks are joined.
+                    while let Some(result) = metadata_requests.join_next().await {
+                        if let Ok(value) = result {
+                            metadata_results.push(value);
+                        }
+                    }
+                }
+                result = metadata_requests.join_next() => {
+                    if let Some(result) = result {
+                        match result {
+                            Ok(value) => metadata_results.push(value),
+                            Err(error) => {
+                                // Keep draining the remaining metadata requests.
+                                let _ = error;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if cancelled || *cancellation.borrow() {
+            return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
+        }
+
+        metadata_results.sort_by_key(|(peer_id, _)| peer_id.to_string());
         let mut groups: HashMap<(u64, String), Vec<Uuid>> = HashMap::new();
         let mut last_error = None;
-        for peer_id in &peers {
-            if *cancellation.borrow() {
-                return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
-            }
-            let info = self.peer.request_file_info_for_transfer(*peer_id, file_name, Some(task_id)).await;
-            if *cancellation.borrow() {
-                return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
-            }
+        for (peer_id, info) in metadata_results {
             match info {
                 Ok(info) => {
                     let size = info.get("size").and_then(Value::as_u64);
                     let sha256 = info.get("sha256").and_then(Value::as_str);
                     match (size, sha256) {
                         (Some(size), Some(hash)) if valid_sha256(hash) => {
-                            groups.entry((size, hash.to_ascii_lowercase())).or_default().push(*peer_id);
+                            groups.entry((size, hash.to_ascii_lowercase())).or_default().push(peer_id);
                         }
                         _ => last_error = Some(TransferError::new(
                             "INVALID_PEER_RESPONSE",
@@ -347,10 +396,7 @@ impl TransferService {
                         )),
                     }
                 }
-                Err(error) if error.code() == "TRANSFER_CANCELLED" => {
-                    return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
-                }
-            Err(error) => last_error = Some(peer_error(error)),
+                Err(error) => last_error = Some(peer_error(error)),
             }
         }
 
