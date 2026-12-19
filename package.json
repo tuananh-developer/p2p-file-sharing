@@ -14,7 +14,7 @@
     "build:electron": "tsc -p tsconfig.electron.json",
     "build:renderer": "vite build",
     "build": "pnpm run typecheck && pnpm run tauri:build",
-    "test": "pnpm run typecheck && node --test tests/*.test.mjs && node --test infra/nat-traversal/signaling/server.test.mjs infra/cloudflare-signaling/test/signaling.test.mjs && cargo test --manifest-path src-tauri/Cargo.toml",
+    "test": "pnpm run typecheck && pnpm run build:electron && node --test tests/*.test.mjs && node --test infra/nat-traversal/signaling/server.test.mjs infra/cloudflare-signaling/test/signaling.test.mjs && cargo test --manifest-path src-tauri/Cargo.toml",
     "package:linux": "pnpm run tauri:build:linux",
     "dev:renderer": "vite --host 127.0.0.1",
     "tauri:dev": "cargo tauri dev",
