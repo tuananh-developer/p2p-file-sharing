@@ -5,8 +5,11 @@ on:
     branches: [rewrite/rust-tauri-desktop]
     paths:
       - "src-tauri/**"
-      - "docs/**"
       - "src/renderer/**"
+      - "electron/shared/**"
+      - "infra/cloudflare-signaling/**"
+      - "infra/nat-traversal/**"
+      - "docs/**"
       - "vite.config.ts"
       - "package.json"
       - "pnpm-lock.yaml"
@@ -15,6 +18,10 @@ on:
     paths:
       - "src-tauri/**"
       - "src/renderer/**"
+      - "electron/shared/**"
+      - "infra/cloudflare-signaling/**"
+      - "infra/nat-traversal/**"
+      - "docs/**"
       - "vite.config.ts"
       - "package.json"
       - "pnpm-lock.yaml"
@@ -28,13 +35,31 @@ permissions:
   contents: read
 
 jobs:
-  rust-tauri:
-    runs-on: ubuntu-24.04
+  desktop:
+    name: Tauri bundle (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            os: ubuntu-24.04
+            bundle: deb
+            artifact: src-tauri/target/release/bundle/deb/*.deb
+          - platform: windows
+            os: windows-latest
+            bundle: nsis
+            artifact: src-tauri/target/release/bundle/nsis/*.exe
+          - platform: macos
+            os: macos-latest
+            bundle: dmg
+            artifact: src-tauri/target/release/bundle/dmg/*.dmg
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Install Tauri Linux prerequisites
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -46,6 +71,10 @@ jobs:
             libwebkit2gtk-4.1-dev \
             librsvg2-dev \
             libxdo-dev
+
+      - name: Install NSIS
+        if: runner.os == 'Windows'
+        run: choco install nsis -y --no-progress
 
       - name: Set up Node.js 24
         uses: actions/setup-node@v4
@@ -67,19 +96,31 @@ jobs:
       - name: Build React renderer
         run: pnpm run build:renderer
 
+      - name: Test legacy bridge and signaling services
+        run: |
+          node --test tests/*.test.mjs
+          node --test infra/nat-traversal/signaling/server.test.mjs infra/cloudflare-signaling/test/signaling.test.mjs
+
+      - name: Validate Cloudflare Worker bundle
+        if: runner.os == 'Linux'
+        working-directory: infra/cloudflare-signaling
+        run: pnpm dlx wrangler@latest deploy --dry-run --config wrangler.jsonc
+
       - name: Set up Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
 
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2.0.0" --locked
 
       - name: Generate platform icons required by Tauri context
         run: cargo tauri icon src-tauri/icons/app-icon.svg --output src-tauri/icons
-
-      - name: Format Rust workspace
-        run: cargo fmt --manifest-path src-tauri/Cargo.toml
 
       - name: Verify Rust formatting
         run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
@@ -88,14 +129,15 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
       - name: Run Rust Clippy
+        if: runner.os == 'Linux'
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --all-features -- -D warnings
 
-      - name: Build and bundle the Tauri Linux desktop app
-        run: cargo tauri build
+      - name: Build and bundle the Tauri desktop app
+        run: cargo tauri build --bundles ${{ matrix.bundle }}
 
-      - name: Upload Linux package
+      - name: Upload desktop package
         uses: actions/upload-artifact@v4
         with:
-          name: p2p-file-sharing-linux-deb
-          path: src-tauri/target/release/bundle/deb/*.deb
+          name: p2p-file-sharing-${{ matrix.platform }}
+          path: ${{ matrix.artifact }}
           if-no-files-found: error
