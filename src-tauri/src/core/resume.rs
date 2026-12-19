@@ -76,7 +76,7 @@ impl ResumableDownloadStore {
         }
 
         let chunks = chunk_count(total_bytes, chunk_bytes)?;
-        let mut file = create_private_file(&part_path)?;
+        let file = create_private_file(&part_path)?;
         file.set_len(total_bytes)
             .map_err(|error| format!("Could not reserve the partial download file: {error}"))?;
         file.sync_all()
@@ -301,12 +301,9 @@ impl ResumableDownloadStore {
     }
 
     pub fn mark_range_complete(&mut self, index: u64) -> Result<(), String> {
-        let slot = self
-            .manifest
-            .chunk_hashes
-            .get(index as usize)
-            .ok_or_else(|| "The completed range index is invalid.".to_owned())?;
-        let _ = slot;
+        if index as usize >= self.manifest.chunk_hashes.len() {
+            return Err("The completed range index is invalid.".to_owned());
+        }
         self.file
             .sync_data()
             .map_err(|error| format!("Could not flush a completed range: {error}"))?;
@@ -332,10 +329,11 @@ impl ResumableDownloadStore {
         }
 
         let expected_hash = self.manifest.sha256.clone();
-        let actual_hash = {
-            let mut file = &self.file;
-            hash_file(&mut file)?
-        };
+        let mut verification_file = self
+            .file
+            .try_clone()
+            .map_err(|error| format!("Could not duplicate the partial file for verification: {error}"))?;
+        let actual_hash = hash_file(&mut verification_file)?;
         if !actual_hash.eq_ignore_ascii_case(&expected_hash) {
             return Err("The assembled file SHA-256 does not match the source metadata.".to_owned());
         }

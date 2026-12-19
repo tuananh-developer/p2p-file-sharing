@@ -1,7 +1,6 @@
 use std::{
     collections::HashMap,
     fs,
-    io::Write,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     sync::Arc,
@@ -850,7 +849,7 @@ impl PeerService {
                 return Err("The download destination must be an existing directory.".to_owned());
             }
 
-            let mut resume_store = if resume_existing {
+            let resume_store = if resume_existing {
                 ResumableDownloadStore::open_by_task_id(
                     &destination.to_string_lossy(),
                     &task_id,
@@ -892,7 +891,7 @@ impl PeerService {
                 progress_events.as_ref(),
                 &progress_context,
                 "TRANSFERRING",
-                0,
+                completed_bytes,
                 expected_size,
                 format!(
                     "Downloading {} remaining of {total_chunks} verified ranges from {} matching peer(s).",

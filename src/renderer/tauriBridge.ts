@@ -291,10 +291,12 @@ export function installTauriBridge(): void {
       list: async () => [...transfers.values()].sort((a, b) => b.taskId.localeCompare(a.taskId)),
       listResumable: async (promptForDirectory = true): Promise<ResumableDownloadSnapshot[] | null> => {
         let destinationDirectory = lastDownloadDirectory;
-        if (promptForDirectory || !destinationDirectory) {
+        if (promptForDirectory) {
           destinationDirectory = await pickDirectory("Choose the download folder to scan");
           if (!destinationDirectory) return null;
           lastDownloadDirectory = destinationDirectory;
+        } else if (!destinationDirectory) {
+          return [];
         }
         const snapshots = await invoke<ResumableDownloadSnapshot[]>(
           "list_resumable_peer_downloads",
