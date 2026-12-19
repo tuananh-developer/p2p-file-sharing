@@ -146,7 +146,7 @@ impl TransferManager {
                         "Resumed download completed and SHA-256 verified.");
                 }
                 Err(error) => {
-                    set_status(&tasks, task_id, TransferStatus::Failed, &error.to_string());
+                    set_stopped_or_failed(&tasks, task_id, &error);
                 }
             }
         });
