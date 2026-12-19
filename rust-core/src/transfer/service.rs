@@ -136,15 +136,51 @@ impl TransferService {
         let mut peers = candidate_peer_ids.to_vec();
         peers.sort_by_key(|peer| peer.to_string());
         peers.dedup();
-        let mut matching = Vec::new();
+        if *cancellation.borrow() {
+            return Err(TransferError::new("TRANSFER_CANCELLED", "The resume operation was cancelled."));
+        }
+        let mut metadata_requests = JoinSet::new();
         for peer_id in peers {
-            if *cancellation.borrow() {
-                return Err(TransferError::new("TRANSFER_CANCELLED", "The resume operation was cancelled."));
+            let peer = self.peer.clone();
+            let file_name = manifest.file_name.clone();
+            let task_id = manifest.task_id;
+            let request_cancellation = cancellation.clone();
+            metadata_requests.spawn(async move {
+                let info = peer.request_file_info_for_transfer_with_cancel(
+                    peer_id,
+                    &file_name,
+                    Some(task_id),
+                    request_cancellation,
+                ).await;
+                (peer_id, info)
+            });
+        }
+        let mut metadata_results = Vec::new();
+        let mut cancelled = false;
+        while !metadata_requests.is_empty() {
+            tokio::select! {
+                changed = cancellation.changed() => {
+                    let _ = changed;
+                    cancelled = true;
+                    while let Some(result) = metadata_requests.join_next().await {
+                        if let Ok(value) = result {
+                            metadata_results.push(value);
+                        }
+                    }
+                }
+                result = metadata_requests.join_next() => {
+                    if let Some(Ok(value)) = result {
+                        metadata_results.push(value);
+                    }
+                }
             }
-            let info = self.peer.request_file_info_for_transfer(peer_id, &manifest.file_name, Some(manifest.task_id)).await;
-            if *cancellation.borrow() {
-                return Err(TransferError::new("TRANSFER_CANCELLED", "The resume operation was cancelled."));
-            }
+        }
+        if cancelled || *cancellation.borrow() {
+            return Err(TransferError::new("TRANSFER_CANCELLED", "The resume operation was cancelled."));
+        }
+        metadata_results.sort_by_key(|(peer_id, _)| peer_id.to_string());
+        let mut matching = Vec::new();
+        for (peer_id, info) in metadata_results {
             if let Ok(info) = info {
                 if info.get("size").and_then(Value::as_u64) == Some(manifest.total_bytes)
                     && info.get("sha256").and_then(Value::as_str)
