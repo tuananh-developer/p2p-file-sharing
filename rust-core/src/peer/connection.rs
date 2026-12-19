@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
-use tokio::sync::{mpsc, Mutex, Notify, oneshot};
+use tokio::sync::{mpsc, watch, Mutex, Notify, oneshot};
 use tokio::time::timeout;
 use uuid::Uuid;
 
