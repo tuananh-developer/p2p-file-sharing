@@ -99,8 +99,13 @@ export function createTauriBridge(): P2PBridgeApi {
       openSharedFile: (fileName) => invoke("internet_open_shared_file", { fileName }),
       getResumeOffset: (input) => invoke("internet_get_resume_offset", input),
       readSharedFileChunk: async (input) => {
-        const bytes = await invoke<number[]>("internet_read_shared_file_chunk", input);
-        return new Uint8Array(bytes);
+        const encoded = await invoke<string>("internet_read_shared_file_chunk", input);
+        const binary = atob(encoded);
+        const bytes = new Uint8Array(binary.length);
+        for (let index = 0; index < binary.length; index += 1) {
+          bytes[index] = binary.charCodeAt(index);
+        }
+        return bytes;
       },
       closeSharedFile: (handleId) => invoke("internet_close_shared_file", { handleId }),
       beginReceive: async (input) => {
@@ -112,11 +117,17 @@ export function createTauriBridge(): P2PBridgeApi {
         if (!targetPath) return null;
         return invoke("internet_begin_receive", { ...input, targetPath });
       },
-      writeReceivedChunk: (input) => invoke("internet_write_received_chunk", {
-        handleId: input.handleId,
-        offset: input.offset,
-        chunk: Array.from(input.chunk),
-      }),
+      writeReceivedChunk: (input) => {
+        let binary = "";
+        for (let index = 0; index < input.chunk.length; index += 1) {
+          binary += String.fromCharCode(input.chunk[index]);
+        }
+        return invoke("internet_write_received_chunk", {
+          handleId: input.handleId,
+          offset: input.offset,
+          chunkBase64: btoa(binary),
+        });
+      },
       completeReceive: (input) => invoke("internet_complete_receive", input),
       abortReceive: (handleId) => invoke("internet_abort_receive", { handleId }),
       suspendReceive: (handleId) => invoke("internet_suspend_receive", { handleId }),
