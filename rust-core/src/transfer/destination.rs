@@ -108,6 +108,36 @@ impl DestinationReservation {
     pub fn part_path(&self) -> &Path { &self.part_path }
     pub fn target_path(&self) -> &Path { &self.target_path }
 
+    fn reserve_alternate_target(&mut self, original_name: &str, start_suffix: usize) -> Result<(), TransferError> {
+        let directory = self.target_path.parent()
+            .ok_or_else(|| TransferError::new("INVALID_DESTINATION", "The destination directory is unavailable."))?;
+        for suffix in start_suffix..10_000 {
+            let candidate = candidate_name(original_name, suffix);
+            let target = directory.join(&candidate);
+            let candidate_part = directory.join(format!("{candidate}.part"));
+            let candidate_manifest = directory.join(format!("{candidate}.part.resume"));
+            if path_exists(&target)? || path_exists(&candidate_part)? || path_exists(&candidate_manifest)? {
+                continue;
+            }
+            let reservation = directory.join(format!(".{candidate}.reserve"));
+            match OpenOptions::new().write(true).create_new(true).open(&reservation) {
+                Ok(file) => drop(file),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(io_error("Could not reserve an alternate destination filename.", error)),
+            }
+            // Recheck after acquiring the lock to close the check/create race.
+            if path_exists(&target)? || path_exists(&candidate_part)? || path_exists(&candidate_manifest)? {
+                let _ = fs::remove_file(&reservation);
+                continue;
+            }
+            let old_reservation = std::mem::replace(&mut self.reservation_path, reservation);
+            self.target_path = target;
+            let _ = fs::remove_file(old_reservation);
+            return Ok(());
+        }
+        Err(TransferError::new("DESTINATION_NAME_EXHAUSTED", "Could not allocate a unique destination filename during finalization."))
+    }
+
     /// Write one already-validated range at its absolute offset.
     pub fn write_range(&mut self, offset: u64, bytes: &[u8]) -> Result<(), TransferError> {
         let end = offset.checked_add(bytes.len() as u64)
@@ -151,14 +181,26 @@ impl DestinationReservation {
         }
         // Close the handle before unlinking the partial path (required on Windows).
         drop(self.file.take());
-        // hard_link is an atomic create-if-absent operation on the same filesystem.
-        fs::hard_link(&self.part_path, &self.target_path).map_err(|error| {
-            if error.kind() == io::ErrorKind::AlreadyExists {
-                TransferError::new("DESTINATION_CONFLICT", "The destination appeared before finalization; it was not overwritten.")
-            } else {
-                io_error("Could not publish the verified download.", error)
+
+        // A different process may create the reserved target while the transfer
+        // is running. Never overwrite it: atomically reserve the next available
+        // name and retry publication while keeping the verified partial bytes.
+        let original_name = self.target_path.file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| TransferError::new("INVALID_DESTINATION", "The destination filename is not valid UTF-8."))?
+            .to_owned();
+        let mut suffix = 1;
+        loop {
+            match fs::hard_link(&self.part_path, &self.target_path) {
+                Ok(()) => break,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    self.reserve_alternate_target(&original_name, suffix)?;
+                    suffix += 1;
+                }
+                Err(error) => return Err(io_error("Could not publish the verified download.", error)),
             }
-        })?;
+        }
+
         // Publication is already committed. Cleanup failures must not report
         // a failed download after the verified target became visible.
         self.finalized = true;
@@ -177,6 +219,21 @@ impl Drop for DestinationReservation {
                 let _ = file.flush();
             }
         }
+    }
+}
+
+fn path_exists(path: &Path) -> Result<bool, TransferError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_error("Could not inspect an alternate destination path.", error)),
+    }
+}
+
+fn candidate_name(original: &str, suffix: usize) -> String {
+    match original.rfind('.') {
+        Some(dot) if dot > 0 => format!("{} ({suffix}){}", &original[..dot], &original[dot..]),
+        _ => format!("{original} ({suffix})"),
     }
 }
 
