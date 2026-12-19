@@ -53,3 +53,5 @@ infra/nat-traversal/certs/
 .env.local
 .env.*.local
 
+# Rust Core build output
+/rust-core/target/
