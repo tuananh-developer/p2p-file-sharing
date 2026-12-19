@@ -12,6 +12,9 @@ fn main() {
     let icon = base64::engine::general_purpose::STANDARD
         .decode(ICON_PNG_BASE64)
         .expect("decode bundled Tauri icon");
-    fs::write(icon_dir.join("icon.png"), icon).expect("write bundled Tauri icon");
+    let icon_path = icon_dir.join("icon.png");
+    if fs::read(&icon_path).ok().as_deref() != Some(icon.as_slice()) {
+        fs::write(icon_path, icon).expect("write bundled Tauri icon");
+    }
     tauri_build::build()
 }
