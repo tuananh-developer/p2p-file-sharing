@@ -196,3 +196,59 @@ fn upsert(history: &mut Vec<Value>, snapshot: Value) -> bool {
     history.truncate(MAX_HISTORY_ITEMS);
     true
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_persists_progress_and_recovers_active_tasks_as_paused() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("transfer-history.json");
+        let store = TransferHistoryStore::new(path.clone());
+        store.load().unwrap();
+
+        store.upsert(serde_json::json!({
+            "taskId": "f9a2f1e1-2b72-4b3d-bfcb-75c4e4ad2f22",
+            "peerId": "b89d8a4f-6c36-4ad2-8c6b-9d1a7c6b65a4",
+            "fileName": "movie.mkv",
+            "targetFileName": "movie.mkv",
+            "status": "TRANSFERRING",
+            "receivedBytes": 48_000,
+            "totalBytes": 120_000,
+            "detail": "Receiving",
+            "sourcePeerIds": ["b89d8a4f-6c36-4ad2-8c6b-9d1a7c6b65a4"],
+            "totalChunks": 3,
+            "completedChunks": 1
+        })).unwrap();
+        store.record_progress(&serde_json::json!({
+            "taskId": "f9a2f1e1-2b72-4b3d-bfcb-75c4e4ad2f22",
+            "receivedBytes": 96_000,
+            "completedChunks": 2
+        })).unwrap();
+        store.flush().unwrap();
+
+        let recovered = TransferHistoryStore::new(path);
+        recovered.load().unwrap();
+        let entries = recovered.list(Vec::new()).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["status"], "PAUSED");
+        assert_eq!(entries[0]["receivedBytes"], 96_000);
+        assert_eq!(entries[0]["completedChunks"], 2);
+        assert!(entries[0]["detail"].as_str().unwrap().contains("previous app session"));
+    }
+
+    #[test]
+    fn history_rejects_incomplete_or_invalid_snapshots() {
+        assert!(normalize_snapshot(serde_json::json!({
+            "taskId": "task",
+            "peerId": "peer",
+            "fileName": "file.bin",
+            "targetFileName": "file.bin",
+            "status": "UNKNOWN",
+            "receivedBytes": 0,
+            "totalBytes": 1,
+            "detail": ""
+        })).is_none());
+    }
+}
