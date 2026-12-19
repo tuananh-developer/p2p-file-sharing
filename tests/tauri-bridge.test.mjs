@@ -106,7 +106,7 @@ test("Tauri bridge maps every public bridge method to the native API", async (t)
     "files_list_remote", "files_search",
     "security_get_status", "security_trust_peer", "security_untrust_peer",
     "transfer_download", "transfer_download_multi", "transfer_cancel", "transfer_list",
-    "transfer_list_resumable", "transfer_list_resumable", "transfer_resume",
+    "transfer_list_resumable", "download_directories_list", "transfer_list_resumable", "transfer_resume",
     "upload_transfer_list", "upload_transfer_cancel",
     "internet_open_shared_file", "internet_get_resume_offset", "internet_read_shared_file_chunk",
     "internet_close_shared_file", "internet_begin_receive", "internet_write_received_chunk",
@@ -218,6 +218,7 @@ test("resuming a discovered download reuses its remembered destination directory
       core: {
         invoke: async (command, args) => {
           calls.push({ command, args });
+          if (command === "download_directories_list") return ["/tmp/remembered-downloads"];
           if (command === "transfer_list_resumable") {
             return [{
               taskId: "resume-task",
@@ -246,7 +247,7 @@ test("resuming a discovered download reuses its remembered destination directory
   t.after(() => { delete globalThis.window; });
 
   const api = createTauriBridge();
-  const resumable = await api.transfer.listResumable(false);
+  const resumable = await api.transfer.listResumable(true);
   assert.equal(resumable[0].destinationDir, "/tmp/remembered-downloads");
 
   await api.transfer.resume("resume-task", ["peer-a"]);
