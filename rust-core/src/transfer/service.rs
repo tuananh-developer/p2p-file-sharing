@@ -301,6 +301,7 @@ impl TransferService {
         destination_directory: &Path,
         on_range_completed: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
         on_sources_selected: Arc<dyn Fn(Vec<Uuid>) + Send + Sync>,
+        on_target_selected: Arc<dyn Fn(String) + Send + Sync>,
         mut cancellation: watch::Receiver<bool>,
     ) -> Result<TransferResult, TransferError> {
         if candidate_peer_ids.is_empty() || candidate_peer_ids.len() > 16 || !safe_name(file_name) {
