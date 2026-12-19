@@ -110,7 +110,7 @@ impl TransferService {
         on_range_completed: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
     ) -> Result<TransferResult, TransferError> {
         let (_cancel_tx, cancel_rx) = watch::channel(false);
-        self.resume_download_with_progress_and_cancel(candidate_peer_ids, manifest_path, on_range_completed, Arc::new(|_| {}), cancel_rx).await
+        self.resume_download_with_progress_and_cancel(candidate_peer_ids, manifest_path, on_range_completed, Arc::new(|_| {}), Arc::new(|_| {}), cancel_rx).await
     }
 
     pub async fn resume_download_with_progress_and_cancel(
@@ -119,6 +119,7 @@ impl TransferService {
         manifest_path: &Path,
         on_range_completed: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
         on_sources_selected: Arc<dyn Fn(Vec<Uuid>) + Send + Sync>,
+        on_target_selected: Arc<dyn Fn(String) + Send + Sync>,
         mut cancellation: watch::Receiver<bool>,
     ) -> Result<TransferResult, TransferError> {
         if candidate_peer_ids.is_empty() || candidate_peer_ids.len() > 16 {
@@ -171,6 +172,11 @@ impl TransferService {
             manifest.total_bytes,
             &manifest.sha256,
         )?;
+        let reserved_target_file_name = destination.target_path().file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&manifest.target_file_name)
+            .to_owned();
+        on_target_selected(reserved_target_file_name.clone());
         let completed_bytes = manifest.completed_bytes();
         if completed_bytes > 0 {
             on_range_completed(completed_bytes, manifest.total_bytes, manifest.completed_chunks());
@@ -186,7 +192,7 @@ impl TransferService {
         )?;
         let total_bytes = manifest.total_bytes;
         let file_name = manifest.file_name.clone();
-        let target_file_name = manifest.target_file_name.clone();
+        let target_file_name = reserved_target_file_name;
         let sha256 = manifest.sha256.clone();
         let task_id = manifest.task_id;
         let destination = Arc::new(Mutex::new(destination));
