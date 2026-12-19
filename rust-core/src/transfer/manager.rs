@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{broadcast, watch};
@@ -31,6 +32,7 @@ struct ManagedTask {
     destination: PathBuf,
     handle: Option<JoinHandle<()>>,
     cancellation: watch::Sender<bool>,
+    worker_running: Arc<AtomicBool>,
     events: broadcast::Sender<TransferEvent>,
     created_at: Instant,
 }
@@ -268,6 +270,7 @@ impl TransferManager {
             }
         });
         let handle = tokio::spawn(async move {
+            let _worker_guard = WorkerRunningGuard(worker_running);
             set_status(&tasks, task_id, TransferStatus::Connecting, "Revalidating source metadata.");
             match service.resume_download_with_progress_and_cancel(&peers, &path, progress, source_update, target_update, cancel_rx).await {
                 Ok(result) => {
@@ -493,7 +496,7 @@ impl TransferManager {
         Ok(())
     }
 
-    fn insert_task(&self, snapshot: TransferSnapshot, destination: PathBuf, cancellation: watch::Sender<bool>) -> Result<(), TransferError> {
+    fn insert_task(&self, snapshot: TransferSnapshot, destination: PathBuf, cancellation: watch::Sender<bool>, worker_running: Arc<AtomicBool>) -> Result<(), TransferError> {
         let mut tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
         if tasks.values().filter(|task| task_is_running(task)).count() >= MAX_TASKS {
             return Err(TransferError::new("TRANSFER_LIMIT_REACHED", "Too many active transfer tasks."));
@@ -507,7 +510,7 @@ impl TransferManager {
         Ok(())
     }
 
-    fn insert_or_replace_task(&self, snapshot: TransferSnapshot, destination: PathBuf, cancellation: watch::Sender<bool>) -> Result<(), TransferError> {
+    fn insert_or_replace_task(&self, snapshot: TransferSnapshot, destination: PathBuf, cancellation: watch::Sender<bool>, worker_running: Arc<AtomicBool>) -> Result<(), TransferError> {
         let mut tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
         let replacing_active = tasks.get(&snapshot.task_id)
             .is_some_and(task_is_running);
@@ -784,7 +787,16 @@ fn update_finished(
 
 fn task_is_running(task: &ManagedTask) -> bool {
     !task.snapshot.status.is_terminal()
+        || task.worker_running.load(Ordering::Acquire)
         || task.handle.as_ref().is_some_and(|handle| !handle.is_finished())
+}
+
+struct WorkerRunningGuard(Arc<AtomicBool>);
+
+impl Drop for WorkerRunningGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 fn activity_event(message: String, level: &str) -> TransferEvent {
@@ -916,6 +928,7 @@ mod tests {
             destination: directory.clone(),
             handle: None,
             cancellation: watch::channel(false).0,
+            worker_running: Arc::new(AtomicBool::new(false)),
             events,
             created_at: Instant::now(),
         });
