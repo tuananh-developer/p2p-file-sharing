@@ -289,7 +289,7 @@ fn handshake_numeric_validation_matches_jackson_integer_conversion() {
 #[test]
 fn handshake_text_validation_matches_java_is_blank_semantics() {
     let mut java_control_whitespace = legacy_handshake();
-    java_control_whitespace["peerId"] = json!("\\u001c");
+    java_control_whitespace["peerId"] = json!("\u{001c}");
     assert_eq!(
         PeerProtocol::parse_handshake(&java_control_whitespace)
             .unwrap_err()
@@ -300,7 +300,7 @@ fn handshake_text_validation_matches_java_is_blank_semantics() {
     // Java Character.isWhitespace() deliberately does not classify NBSP as
     // whitespace, so UUID parsing is attempted and produces the UUID error.
     let mut non_breaking_space = legacy_handshake();
-    non_breaking_space["peerId"] = json!("\\u00a0");
+    non_breaking_space["peerId"] = json!("\u{00a0}");
     assert_eq!(
         PeerProtocol::parse_handshake(&non_breaking_space)
             .unwrap_err()
