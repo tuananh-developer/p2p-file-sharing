@@ -390,17 +390,20 @@ impl TransferManager {
             }
             (ids, pending)
         };
-        for (_, _, cancellation) in &pending {
+        for (_, _, cancellation, _) in &pending {
             let _ = cancellation.send(true);
         }
 
         let deadline = Instant::now() + timeout;
-        for (_, handle, _) in pending {
+        for (_, handle, _, worker_running) in pending {
             if let Some(handle) = handle {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() || tokio::time::timeout(remaining, handle).await.is_err() {
                     return Ok(false);
                 }
+            }
+            if !wait_for_worker(worker_running, deadline).await {
+                return Ok(false);
             }
         }
         for task_id in task_ids {
@@ -433,16 +436,19 @@ impl TransferManager {
             }).collect::<Vec<_>>();
             (handles, ids)
         };
-        for (cancellation, _) in &handles {
+        for (cancellation, _, _) in &handles {
             let _ = cancellation.send(true);
         }
         let deadline = Instant::now() + timeout;
-        for (_, handle) in handles {
+        for (_, handle, worker_running) in handles {
             if let Some(handle) = handle {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() || tokio::time::timeout(remaining, handle).await.is_err() {
                     return Ok(false);
                 }
+            }
+            if !wait_for_worker(worker_running, deadline).await {
+                return Ok(false);
             }
         }
         for task_id in task_ids {
