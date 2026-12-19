@@ -36,6 +36,7 @@ struct DiscoveryIdentity {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct DiscoveryAnnouncement {
     protocol: String,
     version: u8,
@@ -106,17 +107,20 @@ impl DiscoveryService {
             loop {
                 tokio::select! {
                     _ = announce.tick() => {
-                        let packet = json!({
-                            "protocol": "p2p-file-sharing",
-                            "version": 1,
-                            "type": "announce",
-                            "peerId": identity.peer_id.to_string(),
-                            "deviceName": identity.device_name,
-                            "port": identity.port,
-                        }).to_string();
-                        if packet.len() <= MAX_DATAGRAM_BYTES {
-                            if let Err(error) = socket.send_to(packet.as_bytes(), ("255.255.255.255", DISCOVERY_PORT)).await {
-                                report_error(&state, &publish, error.to_string()).await;
+                        let current_identity = state.lock().await.identity.clone();
+                        if let Some(identity) = current_identity {
+                            let packet = json!({
+                                "protocol": "p2p-file-sharing",
+                                "version": 1,
+                                "type": "announce",
+                                "peerId": identity.peer_id.to_string(),
+                                "deviceName": identity.device_name,
+                                "port": identity.port,
+                            }).to_string();
+                            if packet.len() <= MAX_DATAGRAM_BYTES {
+                                if let Err(error) = socket.send_to(packet.as_bytes(), ("255.255.255.255", DISCOVERY_PORT)).await {
+                                    report_error(&state, &publish, error.to_string()).await;
+                                }
                             }
                         }
                     }
