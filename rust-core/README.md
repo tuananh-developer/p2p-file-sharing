@@ -53,8 +53,9 @@ The Rust `transfer` module now contains the core download pipeline and task life
 - `RangeScheduler`: deterministic multi-source range partitioning, completed-range exclusion, byte accounting, and retry reassignment.
 - `DestinationReservation`: destination reservation, safe partial-file writes, no-overwrite publication, collision-safe filenames, whole-file size/SHA-256 verification, and atomic finalization.
 - `TransferService`: source metadata grouping, bounded parallel ranged downloads, alternate-peer failover, verified resume, and resumable-download discovery.
-- `TransferManager`: queued task registry, Java-compatible transfer states, snapshots, progress accounting, single-task and bulk cancellation, pause-all, task-ID resume, graceful shutdown, and history pruning.
-- `TransferEvent`: broadcast status, progress, and activity events for a future Tauri event bridge.
+- `TransferManager`: queued task registry, Java-compatible transfer states, snapshots, progress accounting, single-task and bulk cancellation, pause-all, task-ID resume, graceful shutdown, and history pruning. Interrupted downloads with a valid resume manifest transition to `PAUSED`; non-resumable integrity and file-I/O failures transition to `FAILED`.
+- `TransferEvent`: serializable camelCase broadcast status, progress, and activity events for a future Tauri event bridge.
+- Selected source peer IDs are reflected in task snapshots and terminal remote status notifications distinguish selected and unused candidate peers.
 
 The peer protocol streams bounded 24 KiB chunks over authenticated TCP + TLS. Cancellation is cooperative: range readers send protocol cancellation frames, clean up pending request state, and are drained before the destination is released. Multi-source range concurrency is capped at 8 to match the Java implementation.
 
