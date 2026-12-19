@@ -387,15 +387,28 @@ export function installTauriBridge(): void {
       ),
     },
     internet: {
-      openSharedFile: async (_fileName) => unsupported<never>("Internet file sending"),
-      getResumeOffset: async (_input) => unsupported("Internet transfer resume"),
-      readSharedFileChunk: async (_input) => unsupported("Internet file sending"),
-      closeSharedFile: async (_handleId) => unsupported("Internet file sending cleanup"),
-      beginReceive: async (_input) => unsupported("Internet file receiving"),
-      writeReceivedChunk: async (_input) => unsupported("Internet file receiving"),
-      completeReceive: async (_input) => unsupported("Internet file receiving"),
-      abortReceive: async (_handleId) => unsupported("Internet file receiving cleanup"),
-      suspendReceive: async (_handleId) => unsupported("Internet transfer checkpoint"),
+      openSharedFile: (fileName) => invoke("open_internet_shared_file", { fileName }),
+      getResumeOffset: (input) => invoke("get_internet_receive_resume_offset", input),
+      readSharedFileChunk: async (input) => {
+        const bytes = await invoke<number[]>("read_internet_shared_file_chunk", input);
+        return Uint8Array.from(bytes);
+      },
+      closeSharedFile: (handleId) => invoke("close_internet_shared_file", { handleId }),
+      beginReceive: async (input) => {
+        const targetPath = await (window as unknown as {
+          __TAURI__?: { dialog?: { save?: (options: Record<string, unknown>) => Promise<string | null> } }
+        }).__TAURI__?.dialog?.save?.({ defaultPath: input.fileName });
+        if (!targetPath) return null;
+        return invoke("begin_internet_receive", { ...input, targetPath });
+      },
+      writeReceivedChunk: (input) => invoke("write_internet_receive_chunk", {
+        handleId: input.handleId,
+        offset: input.offset,
+        chunk: Array.from(input.chunk),
+      }),
+      completeReceive: (input) => invoke("complete_internet_receive", input),
+      abortReceive: (handleId) => invoke("abort_internet_receive", { handleId }),
+      suspendReceive: (handleId) => invoke("suspend_internet_receive", { handleId }),
     },
     onEvent: (listener) => {
       eventSubscribers.add(listener);

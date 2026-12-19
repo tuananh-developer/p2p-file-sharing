@@ -162,6 +162,177 @@ pub async fn disconnect_peer(
     state.peer.read().await.disconnect(&peer_id).await
 }
 
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InternetSharedFileHandle {
+    handle_id: String,
+    file_name: String,
+    size: u64,
+    sha256: String,
+}
+
+#[tauri::command]
+pub async fn open_internet_shared_file(
+    file_name: String,
+    state: State<'_, AppState>,
+) -> Result<InternetSharedFileHandle, String> {
+    let metadata = state.shared_directory.read().await.file_metadata(&file_name)?;
+    let handle_id = uuid::Uuid::new_v4().to_string();
+    let handle = InternetSharedFileHandle {
+        handle_id: handle_id.clone(),
+        file_name,
+        size: metadata.size,
+        sha256: metadata.sha256,
+    };
+    state.internet_send_handles.lock()
+        .map_err(|_| "Internet send-handle state is poisoned.".to_owned())?
+        .insert(handle_id, handle.clone());
+    Ok(handle)
+}
+
+#[tauri::command]
+pub async fn read_internet_shared_file_chunk(
+    handle_id: String,
+    offset: u64,
+    length: usize,
+    state: State<'_, AppState>,
+) -> Result<Vec<u8>, String> {
+    const MAX_INTERNET_CHUNK: usize = 48 * 1024;
+    const DIRECTORY_CHUNK: usize = 24 * 1024;
+    if length == 0 || length > MAX_INTERNET_CHUNK {
+        return Err("Internet file chunks must be between 1 and 48 KiB.".to_owned());
+    }
+    let handle = state.internet_send_handles.lock()
+        .map_err(|_| "Internet send-handle state is poisoned.".to_owned())?
+        .get(&handle_id).cloned()
+        .ok_or_else(|| "The Internet shared-file handle is no longer available.".to_owned())?;
+    let end = offset.checked_add(length as u64)
+        .ok_or_else(|| "Internet file chunk offset overflowed.".to_owned())?;
+    if end > handle.size {
+        return Err("The requested Internet file chunk extends beyond the file size.".to_owned());
+    }
+    let shared = state.shared_directory.read().await;
+    let mut bytes = Vec::with_capacity(length);
+    let mut cursor = offset;
+    while bytes.len() < length {
+        let remaining = length - bytes.len();
+        let part_len = remaining.min(DIRECTORY_CHUNK);
+        let part = shared.read_file_range(&handle.file_name, cursor, part_len)?;
+        bytes.extend_from_slice(&part);
+        cursor += part_len as u64;
+    }
+    Ok(bytes)
+}
+
+#[tauri::command]
+pub fn close_internet_shared_file(
+    handle_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state.internet_send_handles.lock()
+        .map_err(|_| "Internet send-handle state is poisoned.".to_owned())?
+        .remove(&handle_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_internet_receive_resume_offset(
+    transfer_id: String,
+    file_name: String,
+    size: u64,
+    sha256: String,
+    state: State<'_, AppState>,
+) -> Result<u64, String> {
+    let identity = core::internet_receive::InternetReceiveIdentity {
+        transfer_id, file_name, size, sha256,
+    };
+    let guard = state.internet_receive.lock()
+        .map_err(|_| "Internet receive store state is poisoned.".to_owned())?;
+    guard.as_ref()
+        .ok_or_else(|| "Internet receive storage is not initialized.".to_owned())?
+        .inspect(&identity)
+}
+
+#[tauri::command]
+pub fn begin_internet_receive(
+    transfer_id: String,
+    file_name: String,
+    size: u64,
+    sha256: String,
+    target_path: String,
+    state: State<'_, AppState>,
+) -> Result<core::internet_receive::InternetReceiveHandle, String> {
+    let identity = core::internet_receive::InternetReceiveIdentity {
+        transfer_id, file_name, size, sha256,
+    };
+    let guard = state.internet_receive.lock()
+        .map_err(|_| "Internet receive store state is poisoned.".to_owned())?;
+    guard.as_ref()
+        .ok_or_else(|| "Internet receive storage is not initialized.".to_owned())?
+        .begin(identity, target_path)
+}
+
+#[tauri::command]
+pub fn write_internet_receive_chunk(
+    handle_id: String,
+    offset: u64,
+    chunk: Vec<u8>,
+    state: State<'_, AppState>,
+) -> Result<core::internet_receive::InternetReceiveWriteResult, String> {
+    let guard = state.internet_receive.lock()
+        .map_err(|_| "Internet receive store state is poisoned.".to_owned())?;
+    guard.as_ref()
+        .ok_or_else(|| "Internet receive storage is not initialized.".to_owned())?
+        .write(&handle_id, offset, &chunk)
+}
+
+#[tauri::command]
+pub fn complete_internet_receive(
+    handle_id: String,
+    sha256: String,
+    state: State<'_, AppState>,
+) -> Result<CompletedInternetReceive, String> {
+    let guard = state.internet_receive.lock()
+        .map_err(|_| "Internet receive store state is poisoned.".to_owned())?;
+    let (file_name, size, sha256) = guard.as_ref()
+        .ok_or_else(|| "Internet receive storage is not initialized.".to_owned())?
+        .complete(&handle_id, &sha256)?;
+    Ok(CompletedInternetReceive { file_name, size, sha256 })
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletedInternetReceive {
+    file_name: String,
+    size: u64,
+    sha256: String,
+}
+
+#[tauri::command]
+pub fn abort_internet_receive(
+    handle_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let guard = state.internet_receive.lock()
+        .map_err(|_| "Internet receive store state is poisoned.".to_owned())?;
+    guard.as_ref()
+        .ok_or_else(|| "Internet receive storage is not initialized.".to_owned())?
+        .abort(&handle_id)
+}
+
+#[tauri::command]
+pub fn suspend_internet_receive(
+    handle_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let guard = state.internet_receive.lock()
+        .map_err(|_| "Internet receive store state is poisoned.".to_owned())?;
+    guard.as_ref()
+        .ok_or_else(|| "Internet receive storage is not initialized.".to_owned())?
+        .suspend(&handle_id)
+}
+
 #[tauri::command]
 pub async fn list_remote_files(
     peer_id: String,

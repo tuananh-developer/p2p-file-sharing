@@ -17,6 +17,8 @@ pub struct AppState {
     pub discovery_events: broadcast::Sender<DiscoveryEvent>,
     pub transfer_events: broadcast::Sender<core::peer::DownloadProgressSnapshot>,
     pub upload_events: broadcast::Sender<core::peer::UploadTransferSnapshot>,
+    pub internet_receive: StdMutex<Option<core::internet_receive::InternetReceiveStore>>,
+    pub internet_send_handles: StdMutex<std::collections::HashMap<String, commands::InternetSharedFileHandle>>,
 }
 
 impl Default for AppState {
@@ -52,6 +54,8 @@ impl Default for AppState {
             discovery_events,
             transfer_events,
             upload_events,
+            internet_receive: StdMutex::new(None),
+            internet_send_handles: StdMutex::new(std::collections::HashMap::new()),
         }
     }
 }
@@ -70,7 +74,15 @@ pub fn run() {
                 )
             })?;
             let security = core::security::SecurityContext::open(home.join(".p2p-file-sharing"))?;
+            let receive_store = core::internet_receive::InternetReceiveStore::open(
+                home.join(".p2p-file-sharing").join("internet-receives"),
+            ).map_err(std::io::Error::other)?;
             let state = app.state::<AppState>();
+            {
+                let mut slot = state.internet_receive.lock()
+                    .map_err(|_| std::io::Error::other("Internet receive storage state is poisoned."))?;
+                *slot = Some(receive_store);
+            }
 
             {
                 let mut slot = state
@@ -163,6 +175,15 @@ pub fn run() {
             commands::cancel_peer_download,
             commands::list_peer_upload_transfers,
             commands::cancel_peer_upload_transfer,
+            commands::open_internet_shared_file,
+            commands::read_internet_shared_file_chunk,
+            commands::close_internet_shared_file,
+            commands::get_internet_receive_resume_offset,
+            commands::begin_internet_receive,
+            commands::write_internet_receive_chunk,
+            commands::complete_internet_receive,
+            commands::abort_internet_receive,
+            commands::suspend_internet_receive,
             commands::list_resumable_peer_downloads,
             commands::resume_peer_download,
             commands::search_peer_files,
