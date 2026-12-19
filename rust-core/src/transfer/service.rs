@@ -136,13 +136,13 @@ impl TransferService {
         peers.dedup();
         let mut matching = Vec::new();
         for peer_id in peers {
-            let info = tokio::select! {
-                changed = cancellation.changed() => {
-                    let _ = changed;
-                    return Err(TransferError::new("TRANSFER_CANCELLED", "The resume operation was cancelled."));
-                }
-                result = self.peer.request_file_info(peer_id, &manifest.file_name) => result,
-            };
+            if *cancellation.borrow() {
+                return Err(TransferError::new("TRANSFER_CANCELLED", "The resume operation was cancelled."));
+            }
+            let info = self.peer.request_file_info(peer_id, &manifest.file_name).await;
+            if *cancellation.borrow() {
+                return Err(TransferError::new("TRANSFER_CANCELLED", "The resume operation was cancelled."));
+            }
             if let Ok(info) = info {
                 if info.get("size").and_then(Value::as_u64) == Some(manifest.total_bytes)
                     && info.get("sha256").and_then(Value::as_str)
@@ -312,13 +312,13 @@ impl TransferService {
         let mut groups: HashMap<(u64, String), Vec<Uuid>> = HashMap::new();
         let mut last_error = None;
         for peer_id in &peers {
-            let info = tokio::select! {
-                changed = cancellation.changed() => {
-                    let _ = changed;
-                    return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
-                }
-                result = self.peer.request_file_info(*peer_id, file_name) => result,
-            };
+            if *cancellation.borrow() {
+                return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
+            }
+            let info = self.peer.request_file_info(*peer_id, file_name).await;
+            if *cancellation.borrow() {
+                return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
+            }
             match info {
                 Ok(info) => {
                     let size = info.get("size").and_then(Value::as_u64);
