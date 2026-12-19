@@ -189,7 +189,7 @@ fn broadcast_targets() -> Vec<Ipv4Addr> {
     let mut targets = BTreeSet::new();
     if let Ok(interfaces) = getifaddrs::getifaddrs() {
         for interface in interfaces {
-            if !interface.flags.is_up() || interface.flags.contains(getifaddrs::InterfaceFlags::LOOPBACK) {
+            if !interface.flags.contains(getifaddrs::InterfaceFlags::UP) || interface.flags.contains(getifaddrs::InterfaceFlags::LOOPBACK) {
                 continue;
             }
             let Some(IpAddr::V4(address)) = interface.address.ip_addr() else { continue; };
