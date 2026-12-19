@@ -46,13 +46,6 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
     let first = PeerService::with_security(Uuid::new_v4(), Arc::clone(&first_security));
     let second = PeerService::with_security(Uuid::new_v4(), Arc::clone(&second_security));
 
-    first
-        .trust_peer_fingerprint(second.get_security_snapshot().local_fingerprint.as_str())
-        .expect("first peer trusts second certificate");
-    second
-        .trust_peer_fingerprint(first.get_security_snapshot().local_fingerprint.as_str())
-        .expect("second peer trusts first certificate");
-
     let first_share = temp.child("first-share");
     fs::create_dir(&first_share).unwrap();
     fs::write(first_share.join("Report-Q4.pdf"), b"quarterly-report").unwrap();
@@ -69,9 +62,28 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
         .start_peer(Some("127.0.0.1"), 0)
         .await
         .expect("start second peer on an ephemeral port");
+
+    let untrusted = second
+        .connect_peer("127.0.0.1", first_started.port)
+        .await
+        .expect_err("a peer without an explicit fingerprint pin must be rejected");
+    assert_eq!(untrusted.code(), "PEER_AUTHENTICATION_FAILED");
+    assert!(second.list_peers().await.is_empty());
+
+    first
+        .trust_peer_fingerprint(second.get_security_snapshot().local_fingerprint.as_str())
+        .expect("first peer trusts second certificate");
+    second
+        .trust_peer_fingerprint(first.get_security_snapshot().local_fingerprint.as_str())
+        .expect("second peer trusts first certificate");
     first
         .set_shared_directory(first_share.to_str().unwrap())
         .expect("configure first peer shared directory");
+    let second_share = temp.child("second-share");
+    fs::create_dir(&second_share).unwrap();
+    second
+        .set_shared_directory(second_share.to_str().unwrap())
+        .expect("configure second peer with an empty shared directory");
 
     let remote = second
         .connect_peer("127.0.0.1", first_started.port)
@@ -81,6 +93,14 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
     assert_eq!(remote.status, ConnectionStatus::Connected);
 
     wait_for_peer_status(&first, second.peer_id(), ConnectionStatus::Connected).await;
+
+    // Requests can be active in both directions over the same full-duplex connection.
+    let (second_sees_first, first_sees_second) = tokio::join!(
+        second.list_remote_files(first.peer_id()),
+        first.list_remote_files(second.peer_id())
+    );
+    assert_eq!(second_sees_first.unwrap().len(), 2);
+    assert!(first_sees_second.unwrap().is_empty());
 
     let files = second
         .list_remote_files(first.peer_id())
@@ -117,6 +137,53 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
 
     second.close().await.unwrap();
     first.close().await.unwrap();
+
+    // stop_peer must await listener shutdown so the same port can be rebound.
+    let rebound = tokio::net::TcpListener::bind(("127.0.0.1", first_started.port as u16))
+        .await
+        .expect("peer listener released its port");
+    drop(rebound);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn simultaneous_connect_attempts_converge_to_one_preferred_connection() {
+    let temp = TestDirectory::new();
+    let first_security = Arc::new(PeerSecurityContext::new(temp.child("sim-first")).unwrap());
+    let second_security = Arc::new(PeerSecurityContext::new(temp.child("sim-second")).unwrap());
+    let first = PeerService::with_security(Uuid::new_v4(), Arc::clone(&first_security));
+    let second = PeerService::with_security(Uuid::new_v4(), Arc::clone(&second_security));
+
+    first.trust_peer_fingerprint(second.get_security_snapshot().local_fingerprint.as_str()).unwrap();
+    second.trust_peer_fingerprint(first.get_security_snapshot().local_fingerprint.as_str()).unwrap();
+
+    let first_started = first.start_peer(Some("127.0.0.1"), 0).await.unwrap();
+    let second_started = second.start_peer(Some("127.0.0.1"), 0).await.unwrap();
+
+    let (first_result, second_result) = tokio::join!(
+        first.connect_peer("127.0.0.1", second_started.port),
+        second.connect_peer("127.0.0.1", first_started.port)
+    );
+    assert!(first_result.is_ok(), "first simultaneous connect failed: {first_result:?}");
+    assert!(second_result.is_ok(), "second simultaneous connect failed: {second_result:?}");
+
+    wait_for_peer_status(&first, second.peer_id(), ConnectionStatus::Connected).await;
+    wait_for_peer_status(&second, first.peer_id(), ConnectionStatus::Connected).await;
+
+    let first_peers = first.list_peers().await;
+    let second_peers = second.list_peers().await;
+    assert_eq!(first_peers.len(), 1);
+    assert_eq!(second_peers.len(), 1);
+
+    if first.peer_id().to_string() < second.peer_id().to_string() {
+        assert_eq!(first_peers[0].direction, p2p_core::model::ConnectionDirection::Outgoing);
+        assert_eq!(second_peers[0].direction, p2p_core::model::ConnectionDirection::Incoming);
+    } else {
+        assert_eq!(first_peers[0].direction, p2p_core::model::ConnectionDirection::Incoming);
+        assert_eq!(second_peers[0].direction, p2p_core::model::ConnectionDirection::Outgoing);
+    }
+
+    first.close().await.unwrap();
+    second.close().await.unwrap();
 }
 
 async fn wait_for_peer_status(
