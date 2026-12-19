@@ -223,11 +223,6 @@ fn backend_get_status() -> BackendStatusSnapshot {
     BackendStatusSnapshot { status: "READY", runtime: "TAURI_IN_PROCESS" }
 }
 
-#[tauri::command]
-fn backend_restart() -> BackendStatusSnapshot {
-    BackendStatusSnapshot { status: "READY", runtime: "TAURI_IN_PROCESS" }
-}
-
 #[tauri::command(rename_all = "camelCase")]
 async fn peer_start(state: State<'_, AppState>, bind_address: Option<String>, port: i32) -> Result<PeerSnapshot, String> {
     let snapshot = state.peer.start_peer(bind_address.as_deref(), port).await.map_err(|error| error.to_string())?;
@@ -565,7 +560,6 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             backend_get_status,
-            backend_restart,
             peer_start,
             peer_stop,
             peer_get_status,
