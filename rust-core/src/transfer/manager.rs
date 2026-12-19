@@ -362,14 +362,22 @@ impl TransferManager {
     fn insert_task(&self, snapshot: TransferSnapshot, destination: PathBuf, cancellation: watch::Sender<bool>) -> Result<(), TransferError> {
         let mut tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
         tasks.insert(snapshot.task_id, ManagedTask { snapshot: snapshot.clone(), destination, handle: None, cancellation, events: self.events.clone(), created_at: Instant::now() });
-        let _ = self.events.send(TransferEvent::StatusChanged(snapshot));
+        let _ = self.events.send(TransferEvent::StatusChanged(snapshot.clone()));
+        let _ = self.events.send(TransferEvent::ActivityLogged {
+            message: format!("Download queued: {}", snapshot.target_file_name),
+            level: "INFO".to_owned(),
+        });
         Ok(())
     }
 
     fn insert_or_replace_task(&self, snapshot: TransferSnapshot, destination: PathBuf, cancellation: watch::Sender<bool>) -> Result<(), TransferError> {
         let mut tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
         tasks.insert(snapshot.task_id, ManagedTask { snapshot: snapshot.clone(), destination, handle: None, cancellation, events: self.events.clone(), created_at: Instant::now() });
-        let _ = self.events.send(TransferEvent::StatusChanged(snapshot));
+        let _ = self.events.send(TransferEvent::StatusChanged(snapshot.clone()));
+        let _ = self.events.send(TransferEvent::ActivityLogged {
+            message: format!("Resuming download: {}", snapshot.target_file_name),
+            level: "INFO".to_owned(),
+        });
         Ok(())
     }
 
@@ -459,14 +467,18 @@ fn progress_callback(
         if let Ok(mut tasks) = tasks.lock() {
             if let Some(task) = tasks.get_mut(&task_id) {
                 if task.snapshot.status.is_terminal() { return; }
-                let status_changed = task.snapshot.status != TransferStatus::Transferring;
-                task.snapshot.status = TransferStatus::Transferring;
+                let previous_status = task.snapshot.status;
                 task.snapshot.received_bytes = (task.snapshot.received_bytes as u64).saturating_add(bytes).min(total_bytes) as i64;
+                task.snapshot.status = if total_bytes > 0 && task.snapshot.received_bytes as u64 >= total_bytes {
+                    TransferStatus::Verifying
+                } else {
+                    TransferStatus::Transferring
+                };
                 task.snapshot.total_bytes = total_bytes as i64;
                 task.snapshot.completed_chunks = task.snapshot.completed_chunks.saturating_add(completed_chunks as i64);
                 task.snapshot.detail = "Receiving verified file ranges.".to_owned();
                 let percent = if total_bytes == 0 { 100.0 } else { (task.snapshot.received_bytes as f64 * 100.0 / total_bytes as f64).min(100.0) };
-                if status_changed {
+                if previous_status != task.snapshot.status {
                     let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
                 }
                 let _ = task.events.send(TransferEvent::Progress {
@@ -498,6 +510,11 @@ fn set_stopped_or_failed(
             };
             task.snapshot.detail = error.to_string();
             let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
+            let level = if task.snapshot.status == TransferStatus::Cancelled { "WARN" } else { "ERROR" };
+            let _ = task.events.send(TransferEvent::ActivityLogged {
+                message: format!("Transfer stopped: {}", task.snapshot.target_file_name),
+                level: level.to_owned(),
+            });
         }
     }
 }
@@ -542,6 +559,12 @@ fn update_finished(
             task.snapshot.target_file_name = target_name;
             task.snapshot.detail = detail.to_owned();
             let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
+            if status == TransferStatus::Cancelled || status == TransferStatus::Paused {
+                let _ = task.events.send(TransferEvent::ActivityLogged {
+                    message: format!("Download {}: {}", status_name(status).to_lowercase(), task.snapshot.target_file_name),
+                    level: "WARN".to_owned(),
+                });
+            }
         }
     }
 }
