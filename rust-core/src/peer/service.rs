@@ -697,6 +697,38 @@ impl PeerService {
             .await
     }
 
+    pub async fn request_file_info_for_transfer_with_cancel(
+        &self,
+        remote_peer_id: Uuid,
+        file_name: &str,
+        transfer_id: Option<Uuid>,
+        cancellation: watch::Receiver<bool>,
+    ) -> Result<Value, PeerError> {
+        if !SharedDirectoryService::is_safe_file_name(file_name)
+            || file_name.encode_utf16().count() > 255
+        {
+            return Err(PeerError::new("INVALID_FILE_NAME", "A safe file name is required."));
+        }
+        let connection = self
+            .inner
+            .active_connections
+            .read()
+            .await
+            .get(&remote_peer_id)
+            .cloned()
+            .filter(|connection| !connection.is_closed())
+            .ok_or_else(|| {
+                PeerError::new("PEER_NOT_CONNECTED", "The requested peer is not connected.")
+            })?;
+        let mut payload = json!({"fileName":file_name});
+        if let Some(transfer_id) = transfer_id {
+            payload["transferId"] = json!(transfer_id.to_string());
+        }
+        connection
+            .send_request_with_cancel(REQUEST_FILE_INFO, Some(payload), CONNECT_TIMEOUT, cancellation)
+            .await
+    }
+
     /// Receives one bounded range from a connected peer. The callback is invoked
     /// for each ordered chunk, allowing the transfer layer to write directly to disk.
     pub async fn download_file_range<F>(
