@@ -435,7 +435,7 @@ impl InternetFileStore {
             return Err("The received file failed SHA-256 verification.".to_owned());
         }
         drop(state);
-        let mut receive = receive;
+        let receive = receive;
         receive.file.sync_all().map_err(io_message)?;
         drop(receive.file);
 
