@@ -297,6 +297,7 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
         }
     }).await.expect("resumed transfer finishes");
     assert_eq!(completed.status, p2p_core::model::TransferStatus::Completed);
+    assert_eq!(completed.source_peer_ids, vec![first.peer_id()]);
     assert_eq!(fs::read(pause_directory.join("large.bin")).unwrap(), large_payload);
 
     let search = second
