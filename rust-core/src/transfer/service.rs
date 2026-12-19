@@ -110,7 +110,7 @@ impl TransferService {
         on_range_completed: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
     ) -> Result<TransferResult, TransferError> {
         let (_cancel_tx, cancel_rx) = watch::channel(false);
-        self.resume_download_with_progress_and_cancel(candidate_peer_ids, manifest_path, on_range_completed, cancel_rx).await
+        self.resume_download_with_progress_and_cancel(candidate_peer_ids, manifest_path, on_range_completed, Arc::new(|_| {}), cancel_rx).await
     }
 
     pub async fn resume_download_with_progress_and_cancel(
@@ -118,6 +118,7 @@ impl TransferService {
         candidate_peer_ids: &[Uuid],
         manifest_path: &Path,
         on_range_completed: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
+        on_sources_selected: Arc<dyn Fn(Vec<Uuid>) + Send + Sync>,
         mut cancellation: watch::Receiver<bool>,
     ) -> Result<TransferResult, TransferError> {
         if candidate_peer_ids.is_empty() || candidate_peer_ids.len() > 16 {
@@ -157,6 +158,7 @@ impl TransferService {
                 "No connected peer has the same file size and SHA-256 as the saved download.",
             ));
         }
+        on_sources_selected(matching.clone());
 
         if *cancellation.borrow() {
             return Err(TransferError::new("TRANSFER_CANCELLED", "The resume operation was cancelled."));
@@ -267,7 +269,7 @@ impl TransferService {
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         self.download_from_peers_with_task_id_and_cancel(
             Uuid::new_v4(), candidate_peer_ids, file_name, destination_directory,
-            Arc::new(|_, _, _| {}), cancel_rx,
+            Arc::new(|_, _, _| {}), Arc::new(|_| {}), cancel_rx,
         ).await
     }
 
@@ -282,7 +284,7 @@ impl TransferService {
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         self.download_from_peers_with_task_id_and_cancel(
             task_id, candidate_peer_ids, file_name, destination_directory,
-            on_range_completed, cancel_rx,
+            on_range_completed, Arc::new(|_| {}), cancel_rx,
         ).await
     }
 
@@ -293,6 +295,7 @@ impl TransferService {
         file_name: &str,
         destination_directory: &Path,
         on_range_completed: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
+        on_sources_selected: Arc<dyn Fn(Vec<Uuid>) + Send + Sync>,
         mut cancellation: watch::Receiver<bool>,
     ) -> Result<TransferResult, TransferError> {
         if candidate_peer_ids.is_empty() || candidate_peer_ids.len() > 16 || !safe_name(file_name) {
@@ -360,6 +363,7 @@ impl TransferService {
                 "Connected peers disagree about the file and no source group has a clear majority.",
             ));
         }
+        on_sources_selected(source_peers.clone());
 
         if *cancellation.borrow() {
             return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
