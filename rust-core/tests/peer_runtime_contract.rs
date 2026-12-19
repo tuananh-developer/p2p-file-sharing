@@ -170,7 +170,7 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
         first.peer_id(), "large.bin", Some(remote_cancelled_upload_id),
     ).await.expect("start upload session for remote cancellation");
     second.notify_transfer_status(
-        first.peer_id(), remote_cancelled_upload_id, "CANCELLED",
+        first.peer_id(), remote_cancelled_upload_id, "large.bin", "CANCELLED",
         "Receiver cancelled this download.",
     ).await.expect("notify uploader that receiver cancelled");
     let remote_cancelled = tokio::time::timeout(Duration::from_secs(2), async {
