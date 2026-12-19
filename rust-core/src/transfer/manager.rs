@@ -148,31 +148,29 @@ impl TransferManager {
                     update_finished(&tasks, task_id, result.total_bytes, result.total_bytes,
                         result.target_file_name, result.source_peer_ids.clone(), TransferStatus::Completed,
                         "Download completed and SHA-256 verified.");
-                    for peer_id in &peers {
-                        let (status, detail) = if result.source_peer_ids.contains(peer_id) {
-                            ("COMPLETED", "Download completed and SHA-256 verified.")
-                        } else {
-                            ("CANCELLED", "This peer was not selected as a source.")
-                        };
-                        let _ = service.notify_remote_transfer_status(
-                            *peer_id, task_id, &name, status, detail,
-                        ).await;
-                    }
+                    notify_remote_status_for_candidates(
+                        service.clone(),
+                        &peers,
+                        task_id,
+                        &name,
+                        &result.source_peer_ids,
+                        "COMPLETED",
+                        "Download completed and SHA-256 verified.",
+                    ).await;
                 }
                 Err(error) => {
                     set_stopped_or_failed(&tasks, task_id, &error);
                     let status = task_status(&tasks, task_id);
                     let selected = task_source_peers(&tasks, task_id);
-                    for peer_id in &peers {
-                        let (remote_status, detail) = if selected.contains(peer_id) {
-                            (status_name(status), error.to_string())
-                        } else {
-                            ("CANCELLED", "This peer was not selected as a source.".to_owned())
-                        };
-                        let _ = service.notify_remote_transfer_status(
-                            *peer_id, task_id, &name, remote_status, &detail,
-                        ).await;
-                    }
+                    notify_remote_status_for_candidates(
+                        service.clone(),
+                        &peers,
+                        task_id,
+                        &name,
+                        &selected,
+                        status_name(status),
+                        &error.to_string(),
+                    ).await;
                 }
             }
         });
@@ -280,31 +278,29 @@ impl TransferManager {
                     update_finished(&tasks, task_id, result.total_bytes, result.total_bytes,
                         result.target_file_name, result.source_peer_ids.clone(), TransferStatus::Completed,
                         "Resumed download completed and SHA-256 verified.");
-                    for peer_id in &peers {
-                        let (status, detail) = if result.source_peer_ids.contains(peer_id) {
-                            ("COMPLETED", "Resumed download completed and SHA-256 verified.")
-                        } else {
-                            ("CANCELLED", "This peer was not selected as a source.")
-                        };
-                        let _ = service.notify_remote_transfer_status(
-                            *peer_id, task_id, &result.file_name, status, detail,
-                        ).await;
-                    }
+                    notify_remote_status_for_candidates(
+                        service.clone(),
+                        &peers,
+                        task_id,
+                        &result.file_name,
+                        &result.source_peer_ids,
+                        "COMPLETED",
+                        "Resumed download completed and SHA-256 verified.",
+                    ).await;
                 }
                 Err(error) => {
                     set_stopped_or_failed(&tasks, task_id, &error);
                     let status = task_status(&tasks, task_id);
                     let selected = task_source_peers(&tasks, task_id);
-                    for peer_id in &peers {
-                        let (remote_status, detail) = if selected.contains(peer_id) {
-                            (status_name(status), error.to_string())
-                        } else {
-                            ("CANCELLED", "This peer was not selected as a source.".to_owned())
-                        };
-                        let _ = service.notify_remote_transfer_status(
-                            *peer_id, task_id, &file_name, remote_status, &detail,
-                        ).await;
-                    }
+                    notify_remote_status_for_candidates(
+                        service.clone(),
+                        &peers,
+                        task_id,
+                        &file_name,
+                        &selected,
+                        status_name(status),
+                        &error.to_string(),
+                    ).await;
                 }
             }
         });
@@ -796,6 +792,33 @@ fn update_finished(
             let _ = task.events.send(activity_event(message, level));
         }
     }
+}
+
+async fn notify_remote_status_for_candidates(
+    service: TransferService,
+    peer_ids: &[Uuid],
+    task_id: Uuid,
+    file_name: &str,
+    selected_peer_ids: &[Uuid],
+    selected_status: &str,
+    selected_detail: &str,
+) {
+    let mut notifications = JoinSet::new();
+    for peer_id in peer_ids.iter().copied() {
+        let service = service.clone();
+        let file_name = file_name.to_owned();
+        let selected = selected_peer_ids.contains(&peer_id);
+        let status = if selected { selected_status.to_owned() } else { "CANCELLED".to_owned() };
+        let detail = if selected {
+            selected_detail.to_owned()
+        } else {
+            "This peer was not selected as a source.".to_owned()
+        };
+        notifications.spawn(async move {
+            let _ = service.notify_remote_transfer_status(peer_id, task_id, &file_name, &status, &detail).await;
+        });
+    }
+    while notifications.join_next().await.is_some() {}
 }
 
 async fn wait_for_worker(worker_running: Arc<AtomicBool>, deadline: Instant) -> bool {
