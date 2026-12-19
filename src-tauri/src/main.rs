@@ -82,9 +82,7 @@ impl AppState {
     fn persist_config(&self) -> Result<(), String> {
         let config = self.config.lock().map_err(|_| "App configuration lock was poisoned.".to_owned())?.clone();
         let content = serde_json::to_vec_pretty(&config).map_err(|error| error.to_string())?;
-        let temporary = self.config_path.with_extension("json.tmp");
-        fs::write(&temporary, content).map_err(|error| error.to_string())?;
-        fs::rename(&temporary, self.config_path.as_ref()).map_err(|error| error.to_string())
+        fs::write(self.config_path.as_ref(), content).map_err(|error| error.to_string())
     }
 }
 
