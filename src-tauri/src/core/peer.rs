@@ -118,7 +118,7 @@ pub struct DownloadProgressSnapshot {
     pub detail: String,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct UploadTransferSnapshot {
     pub transfer_id: String,
@@ -414,6 +414,13 @@ impl ActivePeer {
         let _ = self.upload_events.send(snapshot);
     }
 
+    async fn list_uploads(&self) -> Vec<UploadTransferSnapshot> {
+        let transfers = self.upload_transfers.lock().await;
+        let mut snapshots = transfers.values().map(|entry| entry.snapshot.clone()).collect::<Vec<_>>();
+        snapshots.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+        snapshots
+    }
+
     async fn cancel_upload(&self, transfer_id: &str) -> Result<UploadTransferSnapshot, String> {
         let snapshot = {
             let mut transfers = self.upload_transfers.lock().await;
@@ -562,7 +569,18 @@ impl PeerService {
     }
 
     pub async fn list_upload_transfers(&self) -> Vec<UploadTransferSnapshot> {
-        self.upload_history.list()
+        let mut by_key = self.upload_history.list().into_iter()
+            .map(|item| (upload_history_key(&item.transfer_id, &item.peer_id), item))
+            .collect::<HashMap<_, _>>();
+        let peers = self.connections.read().await;
+        for peer in peers.values() {
+            for item in peer.list_uploads().await {
+                by_key.insert(upload_history_key(&item.transfer_id, &item.peer_id), item);
+            }
+        }
+        let mut snapshots = by_key.into_values().collect::<Vec<_>>();
+        snapshots.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+        snapshots
     }
 
     pub async fn cancel_upload_transfer(&self, transfer_id: &str, peer_id: &str) -> Result<UploadTransferSnapshot, String> {
