@@ -330,6 +330,26 @@ mod tests {
     }
 
     #[test]
+    fn resume_renames_when_original_target_was_created_while_paused() {
+        let directory = temp_dir();
+        let bytes = b"resumable bytes";
+        let hash = hex::encode(Sha256::digest(bytes));
+        let mut partial = DestinationReservation::create(&directory, "result.bin", bytes.len() as u64, &hash).unwrap();
+        partial.write_range(0, bytes).unwrap();
+        drop(partial);
+
+        fs::write(directory.join("result.bin"), b"new external file").unwrap();
+        let resumed = DestinationReservation::resume(&directory, "result.bin", bytes.len() as u64, &hash)
+            .expect("resume despite a newly occupied target");
+        let published = resumed.finalize().unwrap();
+
+        assert_eq!(published.file_name().unwrap(), "result (1).bin");
+        assert_eq!(fs::read(&published).unwrap(), bytes);
+        assert_eq!(fs::read(directory.join("result.bin")).unwrap(), b"new external file");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn hash_mismatch_never_publishes_partial_file() {
         let directory = temp_dir();
         let mut target = DestinationReservation::create(&directory, "result.bin", 4, &hex::encode(Sha256::digest(b"good"))).unwrap();
