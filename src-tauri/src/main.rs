@@ -5,6 +5,8 @@ use std::time::Duration;
 
 mod discovery;
 mod internet_files;
+mod transfer_history;
+use transfer_history::TransferHistoryStore;
 use discovery::{DiscoveredPeerSnapshot, DiscoveryService};
 use internet_files::{InternetFileStore, InternetReceiveCompleteResult, InternetReceiveHandle, InternetReceiveWriteResult, InternetSharedFileHandle};
 use p2p_core::model::{
@@ -28,6 +30,7 @@ struct AppState {
     peer_id: Uuid,
     discovery: Arc<DiscoveryService>,
     internet: Arc<InternetFileStore>,
+    history: Arc<TransferHistoryStore>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -75,6 +78,8 @@ impl AppState {
             let _ = app_handle.emit("p2p:event", payload);
         })));
         let internet = Arc::new(InternetFileStore::new(app_data.join("internet-transfer-resume")));
+        let history = Arc::new(TransferHistoryStore::new(app_data.join("transfer-history.json")));
+        let _ = history.load();
         Ok(Self {
             peer,
             transfers,
@@ -83,6 +88,7 @@ impl AppState {
             peer_id,
             discovery,
             internet,
+            history,
         })
     }
 
@@ -132,7 +138,7 @@ fn emit_peer_events(app: AppHandle, peer: PeerService) {
     });
 }
 
-fn emit_transfer_events(app: AppHandle, transfers: TransferManager) {
+fn emit_transfer_events(app: AppHandle, transfers: TransferManager, history: Arc<TransferHistoryStore>) {
     tauri::async_runtime::spawn(async move {
         let mut events = transfers.subscribe();
         loop {
@@ -142,22 +148,34 @@ fn emit_transfer_events(app: AppHandle, transfers: TransferManager) {
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             };
             let payload = match event {
-                TransferEvent::StatusChanged(snapshot) => BackendEvent {
-                    event: "transferStatusChanged".to_owned(),
-                    data: serde_json::to_value(snapshot).unwrap_or(Value::Null),
+                TransferEvent::StatusChanged(snapshot) => {
+                    let data = serde_json::to_value(snapshot).unwrap_or(Value::Null);
+                    let history = Arc::clone(&history);
+                    let persisted = data.clone();
+                    let _ = tauri::async_runtime::spawn_blocking(move || history.upsert(persisted)).await;
+                    BackendEvent {
+                        event: "transferStatusChanged".to_owned(),
+                        data,
+                    }
                 },
                 TransferEvent::Progress {
                     task_id, received_bytes, total_bytes, completed_chunks, total_chunks, percent,
-                } => BackendEvent {
-                    event: "transferProgress".to_owned(),
-                    data: json!({
+                } => {
+                    let data = json!({
                         "taskId": task_id.to_string(),
                         "receivedBytes": received_bytes,
                         "totalBytes": total_bytes,
                         "completedChunks": completed_chunks,
                         "totalChunks": total_chunks,
                         "percent": percent,
-                    }),
+                    });
+                    let history = Arc::clone(&history);
+                    let persisted = data.clone();
+                    let _ = tauri::async_runtime::spawn_blocking(move || history.record_progress(&persisted)).await;
+                    BackendEvent {
+                        event: "transferProgress".to_owned(),
+                        data,
+                    }
                 },
                 TransferEvent::ActivityLogged { message, level, .. } => BackendEvent {
                     event: "activityLogged".to_owned(),
@@ -320,8 +338,12 @@ async fn transfer_cancel(state: State<'_, AppState>, task_id: String) -> Result<
 }
 
 #[tauri::command]
-fn transfer_list(state: State<'_, AppState>) -> Result<Vec<TransferSnapshot>, String> {
-    state.transfers.list_transfers().map_err(|error| error.to_string())
+fn transfer_list(state: State<'_, AppState>) -> Result<Vec<Value>, String> {
+    let live = state.transfers.list_transfers().map_err(|error| error.to_string())?;
+    let live = live.into_iter()
+        .map(|snapshot| serde_json::to_value(snapshot).unwrap_or(Value::Null))
+        .collect::<Vec<_>>();
+    state.history.list(live)
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -518,8 +540,10 @@ fn main() {
                     let peer = state.peer.clone();
                     let discovery = state.discovery.clone();
                     let internet = state.internet.clone();
+                    let history = state.history.clone();
                     tauri::async_runtime::block_on(async move {
                         let _ = internet.suspend_all();
+                        let _ = tauri::async_runtime::spawn_blocking(move || history.flush()).await;
                         internet.close_all_shared_files();
                         let _ = transfers.shutdown(Duration::from_secs(5)).await;
                         discovery.stop().await;
