@@ -24,6 +24,23 @@ The Tauri runtime reports runtime=TAURI_IN_PROCESS. Rust Core is embedded in the
 - Peer, discovery, upload, transfer status/progress, and activity events are forwarded through p2p:event.
 - Device name and shared-directory settings are persisted in Tauri app data. Transfer history is persisted and active download snapshots recover as PAUSED on app restart.
 
+## Runtime parity audit
+
+The renderer-facing `window.p2p` contract is shared with the legacy Electron preload. The Tauri bridge maps all 36 native command invocations to Rust commands, and the bridge test checks that each invoked command is both implemented with `#[tauri::command]` and registered in `tauri::generate_handler!`.
+
+| Capability | Tauri/Rust implementation | Parity status |
+| --- | --- | --- |
+| Backend status | Reports the in-process Rust runtime; the UI checks status instead of restarting a child process | Adapted to in-process runtime |
+| Peer lifecycle and connections | Rust `PeerService` commands | Code path present; two-device validation pending |
+| LAN discovery | Rust IPv4 UDP discovery on active interfaces | Code path present; subnet/VPN/firewall validation pending |
+| Shared folders and file search | Rust sharing and peer commands | Code path present; two-device validation pending |
+| TLS trust | Rust TLS 1.3 fingerprint/trust commands | Code path present; trust/reconnect validation pending |
+| LAN transfers | Rust transfer manager, multi-source, cancel/resume, history | Code path present; fault/restart validation pending |
+| Internet transfers | Renderer WebRTC signaling/DataChannel with Rust file storage/checkpoint adapter | Not a full Rust transport port; WebKitGTK runtime validation pending |
+| Desktop packaging | Tauri Linux bundle targets configured | Linux native build and Windows/macOS packaging validation pending |
+
+This audit proves command wiring at source level, not behavioral equivalence. The final parity gate remains a real application run across at least two devices, plus WebRTC tests in the packaged Tauri WebView. Electron and Java must remain available until those checks pass.
+
 ## Development on Linux
 
 Install Node.js 24+, pnpm 12.17.0, stable Rust, and the Tauri Linux dependencies (WebKitGTK 4.1, AppIndicator, librsvg, and patchelf). Then run:
