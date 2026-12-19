@@ -79,6 +79,7 @@ struct ReceiveState {
 /// The staging directory is private to the current user. A checkpoint is only
 /// advanced after the partial file has been synced. On reopen, the file is
 /// truncated to that durable checkpoint and its SHA-256 prefix is rebuilt.
+#[derive(Clone)]
 pub struct InternetReceiveStore {
     root: PathBuf,
     state: Arc<Mutex<ReceiveState>>,
