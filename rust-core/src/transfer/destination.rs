@@ -126,7 +126,22 @@ impl DestinationReservation {
                 Err(error) => return Err(io_error("Could not reserve an alternate destination filename.", error)),
             }
             // Recheck after acquiring the lock to close the check/create race.
-            if path_exists(&target)? || path_exists(&candidate_part)? || path_exists(&candidate_manifest)? {
+            let occupied = match path_exists(&target)
+                .and_then(|target_exists| {
+                    if target_exists { return Ok(true); }
+                    path_exists(&candidate_part)
+                })
+                .and_then(|part_exists| {
+                    if part_exists { return Ok(true); }
+                    path_exists(&candidate_manifest)
+                }) {
+                Ok(occupied) => occupied,
+                Err(error) => {
+                    let _ = fs::remove_file(&reservation);
+                    return Err(error);
+                }
+            };
+            if occupied {
                 let _ = fs::remove_file(&reservation);
                 continue;
             }
