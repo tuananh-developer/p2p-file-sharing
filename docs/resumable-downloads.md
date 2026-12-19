@@ -2,7 +2,7 @@
 
 ## Files on disk
 
-Each ranged download writes a temporary file named `<target>.part` and a sidecar manifest named `<target>.part.resume` in the selected destination directory. The manifest is versioned and contains the task ID, source filename, destination filename, expected byte size, expected whole-file SHA-256, range size, and a SHA-256 for each completed range.
+Each ranged download writes a temporary file named `<target>.part` and a sidecar manifest named `<target>.part.resume.json` in the selected destination directory. The manifest is versioned and contains the task ID, source filename, destination filename, expected byte size, expected whole-file SHA-256, range size, and a SHA-256 for each completed range.
 
 The sidecar is written through a temporary file and atomic replacement. A range is marked complete only after its bytes have been forced to the partial file and the range hash has been calculated. A crash before the sidecar update causes that range to be fetched again; it does not cause the receiver to trust uncommitted bytes.
 
