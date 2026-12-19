@@ -159,7 +159,7 @@ fn emit_transfer_events(app: AppHandle, transfers: TransferManager) {
                         "percent": percent,
                     }),
                 },
-                TransferEvent::ActivityLogged { message, level } => BackendEvent {
+                TransferEvent::ActivityLogged { message, level, .. } => BackendEvent {
                     event: "activityLogged".to_owned(),
                     data: json!({ "message": message, "level": level }),
                 },
