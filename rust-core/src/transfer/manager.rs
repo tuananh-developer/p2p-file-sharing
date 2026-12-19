@@ -543,6 +543,12 @@ impl TransferManager {
 }
 
 
+fn task_source_peers(tasks: &Arc<Mutex<HashMap<Uuid, ManagedTask>>>, task_id: Uuid) -> Vec<Uuid> {
+    tasks.lock().ok()
+        .and_then(|registry| registry.get(&task_id).map(|task| task.snapshot.source_peer_ids.clone()))
+        .unwrap_or_default()
+}
+
 fn task_status(tasks: &Arc<Mutex<HashMap<Uuid, ManagedTask>>>, task_id: Uuid) -> TransferStatus {
     tasks.lock().ok()
         .and_then(|registry| registry.get(&task_id).map(|task| task.snapshot.status))
