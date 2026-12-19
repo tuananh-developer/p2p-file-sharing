@@ -1,4 +1,4 @@
-import type { P2PBridgeApi } from "../../electron/shared/contracts";
+import type { P2PBridgeApi } from "../shared/contracts";
 
 declare global {
   interface Window {
