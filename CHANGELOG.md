@@ -1,3 +1,10 @@
+## Unreleased — Rust + Tauri 2 migration
+
+- Java P2P backend and Electron desktop runtime removed; Tauri 2 is the only desktop shell.
+- Ported the model, protocol, sharing, peer, TLS and LAN transfer core into the independent Rust `p2p-core` package.
+- Added Rust/Tauri native commands, LAN discovery, persistent transfer/upload history, resumable destination tracking and safe Internet file operations.
+- Retained React + TypeScript for the UI and browser WebRTC signaling/DataChannel; no JDK/JVM or Gradle build is required.
+
 # Changelog
 
 Các thay đổi đáng chú ý của dự án được ghi lại tại đây.
