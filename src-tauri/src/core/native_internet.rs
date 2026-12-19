@@ -1465,7 +1465,7 @@ impl NativeInternetSession {
         {
             let _send_guard = self.send_lock.lock().await;
             if let (Some(remote), Some(channel)) = (remote.as_deref(), channel.as_ref()) {
-                let _ = channel.send_text(r#"{\"type\":\"hangup\"}"#).await;
+                let _ = channel.send_text(r#"{"type":"hangup"}"#).await;
                 let _ = signaling.send_message(remote, "hangup", json!({})).await;
             } else if let Some(remote) = remote.as_deref() {
                 let _ = signaling.send_message(remote, "hangup", json!({})).await;
