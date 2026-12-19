@@ -102,9 +102,25 @@ impl TransferManager {
                     update_finished(&tasks, task_id, result.total_bytes, result.total_bytes,
                         result.target_file_name, TransferStatus::Completed,
                         "Download completed and SHA-256 verified.");
+                    for peer_id in &peers {
+                        let (status, detail) = if result.source_peer_ids.contains(peer_id) {
+                            ("COMPLETED", "Download completed and SHA-256 verified.")
+                        } else {
+                            ("CANCELLED", "This peer was not selected as a source.")
+                        };
+                        let _ = service.notify_remote_transfer_status(
+                            *peer_id, task_id, &name, status, detail,
+                        ).await;
+                    }
                 }
                 Err(error) => {
                     set_stopped_or_failed(&tasks, task_id, &error);
+                    let status = task_status(&tasks, task_id);
+                    for peer_id in &peers {
+                        let _ = service.notify_remote_transfer_status(
+                            *peer_id, task_id, &name, status_name(status), &error.to_string(),
+                        ).await;
+                    }
                 }
             }
         });
@@ -161,9 +177,25 @@ impl TransferManager {
                     update_finished(&tasks, task_id, result.total_bytes, result.total_bytes,
                         result.target_file_name, TransferStatus::Completed,
                         "Resumed download completed and SHA-256 verified.");
+                    for peer_id in &peers {
+                        let (status, detail) = if result.source_peer_ids.contains(peer_id) {
+                            ("COMPLETED", "Resumed download completed and SHA-256 verified.")
+                        } else {
+                            ("CANCELLED", "This peer was not selected as a source.")
+                        };
+                        let _ = service.notify_remote_transfer_status(
+                            *peer_id, task_id, &result.file_name, status, detail,
+                        ).await;
+                    }
                 }
                 Err(error) => {
                     set_stopped_or_failed(&tasks, task_id, &error);
+                    let status = task_status(&tasks, task_id);
+                    for peer_id in &peers {
+                        let _ = service.notify_remote_transfer_status(
+                            *peer_id, task_id, "resumed-download", status_name(status), &error.to_string(),
+                        ).await;
+                    }
                 }
             }
         });
@@ -394,6 +426,26 @@ impl TransferManager {
             }
         }
         Ok(())
+    }
+}
+
+
+fn task_status(tasks: &Arc<Mutex<HashMap<Uuid, ManagedTask>>>, task_id: Uuid) -> TransferStatus {
+    tasks.lock().ok()
+        .and_then(|registry| registry.get(&task_id).map(|task| task.snapshot.status))
+        .unwrap_or(TransferStatus::Failed)
+}
+
+fn status_name(status: TransferStatus) -> &'static str {
+    match status {
+        TransferStatus::Queued => "QUEUED",
+        TransferStatus::Connecting => "CONNECTING",
+        TransferStatus::Transferring => "TRANSFERRING",
+        TransferStatus::Verifying => "VERIFYING",
+        TransferStatus::Completed => "COMPLETED",
+        TransferStatus::Failed => "FAILED",
+        TransferStatus::Cancelled => "CANCELLED",
+        TransferStatus::Paused => "PAUSED",
     }
 }
 
