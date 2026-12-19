@@ -15,6 +15,7 @@
     "build:renderer": "vite build",
     "build": "pnpm run typecheck && pnpm run build:electron && pnpm run build:renderer",
     "test": "pnpm run build:electron && node --test tests/*.test.mjs",
+    "test:tauri-bridge": "node --experimental-strip-types --experimental-default-type=module --test tests/tauri-bridge.test.mjs",
     "package:linux": "pnpm run build && electron-builder --linux dir",
     "dev:renderer": "vite --host 127.0.0.1",
     "dev:tauri": "cargo tauri dev",
