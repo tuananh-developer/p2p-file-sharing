@@ -70,8 +70,10 @@ impl DestinationReservation {
         drop(reservation_file);
 
         let result = (|| {
-            if fs::symlink_metadata(&target_path).is_ok() {
-                return Err(TransferError::new("DESTINATION_CONFLICT", "The destination file already exists."));
+            match fs::symlink_metadata(&target_path) {
+                Ok(_) => return Err(TransferError::new("DESTINATION_CONFLICT", "The destination file already exists.")),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io_error("Could not inspect the destination file.", error)),
             }
             let part_metadata = fs::symlink_metadata(&part_path);
             let file = match (resume, part_metadata) {
