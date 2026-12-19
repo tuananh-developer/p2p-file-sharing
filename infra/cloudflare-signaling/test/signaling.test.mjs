@@ -210,6 +210,26 @@ test("keeps joined rendezvous rooms alive for long transfers but preserves the s
   assert.equal((await poll()).status, 200);
 });
 
+test("does not let an unauthenticated request renew an active room lease", async () => {
+  const e = env({ ROOM_TTL_MS: "5000", ACTIVE_ROOM_TTL_MS: "800" });
+  const room = await createRoom(e);
+  assert.equal((await joinRoom(e, room)).status, 200);
+
+  await new Promise(resolve => setTimeout(resolve, 450));
+  const unauthorized = await worker.fetch(request(
+    `/v1/rooms/${room.roomId}/messages?after=0&wait=0`,
+    { headers: { "x-peer-id": A } }
+  ), e);
+  assert.equal(unauthorized.status, 401);
+
+  await new Promise(resolve => setTimeout(resolve, 400));
+  const expired = await worker.fetch(request(
+    `/v1/rooms/${room.roomId}/messages?after=0&wait=0`,
+    { headers: auth(room, A) }
+  ), e);
+  assert.equal(expired.status, 404);
+});
+
 test("limits room creation per client IP and expires rooms", async () => {
   const e = env();
   for (let i = 0; i < 10; i++) await createRoom(e, A, "198.51.100.24");
