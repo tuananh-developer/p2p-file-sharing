@@ -148,8 +148,10 @@ impl DestinationReservation {
                 io_error("Could not publish the verified download.", error)
             }
         })?;
-        fs::remove_file(&self.part_path).map_err(|error| io_error("The verified file was published but its partial-file link could not be removed.", error))?;
+        // Publication is already committed. Cleanup failures must not report
+        // a failed download after the verified target became visible.
         self.finalized = true;
+        let _ = fs::remove_file(&self.part_path);
         let _ = fs::remove_file(&self.reservation_path);
         Ok(self.target_path.clone())
     }
