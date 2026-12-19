@@ -186,6 +186,30 @@ test("returns STUN-only by default and short-lived TURN REST credentials when co
   assert.equal(JSON.stringify(body).includes("turn-shared-secret"), false);
 });
 
+test("keeps joined rendezvous rooms alive for long transfers but preserves the short invite window", async () => {
+  const e = env({ ROOM_TTL_MS: "40", ACTIVE_ROOM_TTL_MS: "500" });
+  const room = await createRoom(e);
+  const joined = await joinRoom(e, room);
+  assert.equal(joined.status, 200);
+  const joinedBody = await joined.json();
+  assert.ok(joinedBody.expiresAt > room.expiresAt);
+
+  const poll = () => worker.fetch(request(
+    `/v1/rooms/${room.roomId}/messages?after=100&wait=0`,
+    { headers: auth(room, A) }
+  ), e);
+
+  // The invite expires, but the authenticated two-peer session is active.
+  await new Promise(resolve => setTimeout(resolve, 80));
+  assert.equal((await poll()).status, 200);
+
+  // Long-lived sessions renew their lease as either peer continues polling.
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.equal((await poll()).status, 200);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.equal((await poll()).status, 200);
+});
+
 test("limits room creation per client IP and expires rooms", async () => {
   const e = env();
   for (let i = 0; i < 10; i++) await createRoom(e, A, "198.51.100.24");
