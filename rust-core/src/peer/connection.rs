@@ -192,9 +192,9 @@ impl PeerConnection {
             let response = timeout(timeout_duration, response_rx).await
                 .map_err(|_| PeerError::new("REQUEST_TIMEOUT", "The peer did not accept the file range in time."))?
                 .map_err(|_| PeerError::new("CONNECTION_CLOSED", "The peer disconnected before range metadata arrived."))??;
-            let data = response.get("data").filter(|value| value.is_object())
-                .ok_or_else(|| PeerError::new("INVALID_PEER_RESPONSE", "The peer returned malformed range metadata."))?;
-            if data.get("fileName").and_then(Value::as_str) != Some(file_name)
+            let data = &response;
+            if !data.is_object()
+                || data.get("fileName").and_then(Value::as_str) != Some(file_name)
                 || data.get("size").and_then(Value::as_i64) != Some(file_size)
                 || data.get("sha256").and_then(Value::as_str).map(|v| !v.eq_ignore_ascii_case(sha256)).unwrap_or(true)
                 || data.get("offset").and_then(Value::as_i64) != Some(offset)
