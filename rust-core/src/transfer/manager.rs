@@ -15,7 +15,8 @@ const MAX_TASKS: usize = 64;
 const EVENT_BUFFER: usize = 256;
 const MAX_HISTORY: usize = 100;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "camelCase")]
 pub enum TransferEvent {
     StatusChanged(TransferSnapshot),
     Progress { task_id: Uuid, received_bytes: i64, total_bytes: i64, completed_chunks: i64, total_chunks: i64, percent: f64 },
