@@ -22,7 +22,7 @@ import type {
   UploadTransferSnapshot,
   ResumableDownloadSnapshot,
   SecuritySnapshot,
-} from "../../electron/shared/contracts";
+} from "../shared/contracts";
 import {
   InternetPeerSession,
   type InternetIncomingFileOffer,
@@ -157,6 +157,7 @@ function mergeInternetTransferHistory(
 function App() {
   const [backend, setBackend] = useState<BackendStatusSnapshot>({
     status: "STARTING",
+    runtime: "TAURI_IN_PROCESS",
   });
   const [activePage, setActivePage] = useState<WorkspacePage>("home");
   const [fileLayout, setFileLayout] = useState<"list" | "grid">("list");
@@ -339,49 +340,6 @@ function App() {
     const handleEvent = (event: BackendEvent) => {
       const data = event.data;
       switch (event.event) {
-        case "backendProcessStatusChanged": {
-          const status = data.status;
-          if (
-            status === "READY" ||
-            status === "FAILED" ||
-            status === "STOPPED" ||
-            status === "STARTING"
-          ) {
-            setBackend({
-              status,
-              error: typeof data.error === "string" ? data.error : undefined,
-            });
-            if (status === "READY") {
-              void refreshAll().catch((error: unknown) =>
-                addActivity(errorMessage(error), "ERROR"),
-              );
-            } else {
-              setPeer(null);
-              setPeers([]);
-              setDiscoveredPeers([]);
-              setDirectory(null);
-              setLocalFiles([]);
-              setTransfers([]);
-            }
-          }
-          break;
-        }
-        case "backendProcessError":
-          setBackend({
-            status: "FAILED",
-            error:
-              typeof data.message === "string"
-                ? data.message
-                : "Java backend process failed.",
-          });
-          setPeer(null);
-          setPeers([]);
-          setDiscoveredPeers([]);
-          setDirectory(null);
-          setLocalFiles([]);
-          setTransfers([]);
-          addActivity("Java backend process failed.", "ERROR");
-          break;
         case "backendStatusChanged":
           if (data.status === "READY") {
             void refreshAll().catch((error: unknown) =>
@@ -451,21 +409,6 @@ function App() {
             typeof data.id === "string" ? data.id : undefined,
             typeof data.category === "string" ? data.category : "APPLICATION",
           );
-          break;
-        case "backendProcessExited":
-          if (data.expected !== true) {
-            setBackend({
-              status: "FAILED",
-              error: "Java backend exited unexpectedly.",
-            });
-            setPeer(null);
-            setPeers([]);
-            setDiscoveredPeers([]);
-            setDirectory(null);
-            setLocalFiles([]);
-            setTransfers([]);
-            addActivity("Java backend exited unexpectedly.", "ERROR");
-          }
           break;
         default:
           break;
@@ -854,22 +797,23 @@ function App() {
     });
   };
 
-  const handleRestartBackend = () => {
-    void runAction("backend-restart", async () => {
-      const status = await window.p2p.backend.restart();
+  const handleCheckBackend = () => {
+    void runAction("backend-check", async () => {
+      const status = await window.p2p.backend.getStatus();
       setBackend(status);
       if (status.status !== "READY") {
-        throw new Error(status.error ?? "Java backend did not become ready.");
+        throw new Error(status.error ?? "Rust Core is not ready.");
       }
       await refreshAll();
-      setNotice({ kind: "success", message: "Java backend is ready." });
+      setNotice({ kind: "success", message: "Rust Core is ready." });
     });
   };
 
   const createInternetSession = (): InternetPeerSession => {
     if (!peer?.peerId) {
+      const backendLabel = backend.runtime === "TAURI_IN_PROCESS" ? "Rust Core" : "Rust Core";
       throw new Error(
-        "The local peer identity is not available. Check that the Java backend is ready.",
+        "The local peer identity is not available. Check that the " + backendLabel + " is ready.",
       );
     }
     if (internetSession.current) {
@@ -1215,18 +1159,18 @@ function App() {
                 <strong>
                   {backend.status === "STARTING"
                     ? "Starting your desktop engine"
-                    : "Java Core is unavailable"}
+                    : "Rust Core is unavailable"}
                 </strong>
                 <p>
                   {backend.error ??
-                    "Waiting for the local Java service to become ready."}
+                    "Waiting for the native Rust service to become ready."}
                 </p>
               </div>
               {backend.status === "FAILED" && (
                 <button
                   className="button primary"
-                  onClick={handleRestartBackend}
-                  disabled={!!busy["backend-restart"]}
+                  onClick={handleCheckBackend}
+                  disabled={!!busy["backend-check"]}
                 >
                   Try again
                 </button>
@@ -2917,7 +2861,7 @@ function App() {
                 <div className="surface-heading">
                   <div>
                     <h2>Desktop engine</h2>
-                    <p>Local Java process and bridge status.</p>
+                    <p>Native Tauri runtime and Rust Core status.</p>
                   </div>
                   <span
                     className={
@@ -2929,9 +2873,9 @@ function App() {
                   </span>
                 </div>
                 <div className="detail-line">
-                  <small>Java P2P Core</small>
+                  <small>Rust P2P Core</small>
                   <span>
-                    {backend.error ?? "JSON Lines bridge is available."}
+                    {backend.error ?? "Tauri command bridge is available."}
                   </span>
                 </div>
                 <div className="detail-line">
@@ -2941,10 +2885,10 @@ function App() {
                 {backend.status === "FAILED" && (
                   <button
                     className="button primary"
-                    onClick={handleRestartBackend}
-                    disabled={!!busy["backend-restart"]}
+                    onClick={handleCheckBackend}
+                    disabled={!!busy["backend-check"]}
                   >
-                    Restart backend
+                    {backend.runtime === "TAURI_IN_PROCESS" ? "Check Rust Core" : "Restart backend"}
                   </button>
                 )}
               </section>
@@ -2953,7 +2897,7 @@ function App() {
           <footer className="workspace-footer">
             <span>Mesh · Files move directly between your devices</span>
             <span>
-              Java 27 <i /> TCP/TLS <i /> WebRTC
+              Rust + Tauri 2 <i /> TCP/TLS <i /> WebRTC
             </span>
           </footer>
         </main>

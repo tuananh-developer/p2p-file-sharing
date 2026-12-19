@@ -805,6 +805,19 @@ impl PeerService {
             .await
     }
 
+    pub async fn list_upload_transfers(&self) -> Vec<Value> {
+        let connections = self.inner.active_connections.read().await.values().cloned().collect::<Vec<_>>();
+        let mut uploads = Vec::new();
+        for connection in connections {
+            uploads.extend(connection.list_upload_transfers().await);
+        }
+        uploads.sort_by(|left, right| {
+            left.get("startedAt").and_then(Value::as_str)
+                .cmp(&right.get("startedAt").and_then(Value::as_str))
+        });
+        uploads
+    }
+
     pub async fn cancel_upload_transfer(
         &self,
         remote_peer_id: Uuid,
