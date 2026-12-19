@@ -77,10 +77,26 @@ impl ResumableDownloadStore {
 
         let chunks = chunk_count(total_bytes, chunk_bytes)?;
         let file = create_private_file(&part_path)?;
-        file.set_len(total_bytes)
-            .map_err(|error| format!("Could not reserve the partial download file: {error}"))?;
-        file.sync_all()
-            .map_err(|error| format!("Could not flush the partial download file: {error}"))?;
+        if let Err(error) = file.set_len(total_bytes) {
+            drop(file);
+            let detail = match fs::remove_file(&part_path) {
+                Ok(()) => format!("Could not reserve the partial download file: {error}"),
+                Err(cleanup) => format!(
+                    "Could not reserve the partial download file: {error}. The incomplete staging file could not be removed: {cleanup}"
+                ),
+            };
+            return Err(detail);
+        }
+        if let Err(error) = file.sync_all() {
+            drop(file);
+            let detail = match fs::remove_file(&part_path) {
+                Ok(()) => format!("Could not flush the partial download file: {error}"),
+                Err(cleanup) => format!(
+                    "Could not flush the partial download file: {error}. The incomplete staging file could not be removed: {cleanup}"
+                ),
+            };
+            return Err(detail);
+        }
 
         let manifest = ResumeManifest {
             version: FORMAT_VERSION,
@@ -94,8 +110,13 @@ impl ResumableDownloadStore {
         };
         if let Err(error) = save_manifest(&manifest_path, &manifest) {
             drop(file);
-            let _ = fs::remove_file(&part_path);
-            return Err(error);
+            let cleanup = fs::remove_file(&part_path);
+            return Err(match cleanup {
+                Ok(()) => error,
+                Err(cleanup) => format!(
+                    "{error}. The incomplete staging file could not be removed: {cleanup}"
+                ),
+            });
         }
 
         Ok(Self {
