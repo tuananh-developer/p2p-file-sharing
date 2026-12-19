@@ -701,9 +701,9 @@ mod tests {
         assert_eq!(completed.file_name, "received.bin");
         assert_eq!(completed.size, payload.len() as u64);
         assert_eq!(fs::read(&destination).unwrap(), payload);
-        assert!(resumed_store.get_resume_offset(
+        assert_eq!(resumed_store.get_resume_offset(
             &transfer_id, "source.bin", completed.size, &digest,
-        ).is_err());
+        ).unwrap(), 0);
     }
 
     #[test]
