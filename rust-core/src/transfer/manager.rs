@@ -570,24 +570,69 @@ fn set_stopped_or_failed(
     task_id: Uuid,
     error: &TransferError,
 ) {
+    let directory = tasks.lock().ok()
+        .and_then(|registry| registry.get(&task_id).map(|task| task.destination.clone()));
+    let resumable = directory.as_ref()
+        .is_some_and(|directory| has_valid_manifest_in_directory(directory, task_id));
+    let next_status = if error.code() == "TRANSFER_CANCELLED" {
+        TransferStatus::Cancelled
+    } else if ["INTEGRITY_CHECK_FAILED", "FILE_IO_ERROR", "TRANSFER_SIZE_MISMATCH"]
+        .contains(&error.code()) || !resumable {
+        TransferStatus::Failed
+    } else {
+        TransferStatus::Paused
+    };
+
     if let Ok(mut registry) = tasks.lock() {
         if let Some(task) = registry.get_mut(&task_id) {
             if task.snapshot.status == TransferStatus::Paused && error.code() == "TRANSFER_CANCELLED" {
                 return;
             }
             if task.snapshot.status.is_terminal() { return; }
-            task.snapshot.status = if error.code() == "TRANSFER_CANCELLED" {
-                TransferStatus::Cancelled
-            } else {
-                TransferStatus::Failed
-            };
+            task.snapshot.status = next_status;
             task.snapshot.detail = error.to_string();
             let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
-            let level = if task.snapshot.status == TransferStatus::Cancelled { "WARN" } else { "ERROR" };
+            let level = if matches!(next_status, TransferStatus::Cancelled | TransferStatus::Paused) { "WARN" } else { "ERROR" };
+            let message = if next_status == TransferStatus::Paused {
+                format!("Download paused: {}", task.snapshot.target_file_name)
+            } else {
+                format!("Transfer stopped: {}", task.snapshot.target_file_name)
+            };
             let _ = task.events.send(TransferEvent::ActivityLogged {
-                message: format!("Transfer stopped: {}", task.snapshot.target_file_name),
+                message,
                 level: level.to_owned(),
             });
+        }
+    }
+    if next_status == TransferStatus::Failed {
+        if let Some(directory) = directory {
+            cleanup_manifest_for_task(&directory, task_id);
+        }
+    }
+}
+
+
+fn has_valid_manifest_in_directory(directory: &Path, task_id: Uuid) -> bool {
+    let Ok(entries) = std::fs::read_dir(directory) else { return false; };
+    entries.filter_map(Result::ok).any(|entry| {
+        if !entry.file_name().to_string_lossy().ends_with(".part.resume") { return false; }
+        ResumeManifestStore::load_and_verify(&entry.path())
+            .is_ok_and(|manifest| manifest.task_id == task_id)
+    })
+}
+
+fn cleanup_manifest_for_task(directory: &Path, task_id: Uuid) {
+    let Ok(entries) = std::fs::read_dir(directory) else { return; };
+    for entry in entries.filter_map(Result::ok) {
+        if !entry.file_name().to_string_lossy().ends_with(".part.resume") { continue; }
+        if let Ok(manifest) = ResumeManifestStore::load_and_verify(&entry.path()) {
+            if manifest.task_id == task_id {
+                if let Ok(part) = ResumeManifestStore::part_path_for(&entry.path()) {
+                    let _ = std::fs::remove_file(part);
+                }
+                let _ = std::fs::remove_file(entry.path());
+                break;
+            }
         }
     }
 }
