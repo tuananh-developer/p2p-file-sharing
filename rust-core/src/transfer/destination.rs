@@ -288,6 +288,29 @@ mod tests {
     }
 
     #[test]
+    fn finalization_retries_with_next_name_if_target_appears_during_download() {
+        let directory = temp_dir();
+        let bytes = b"verified download";
+        let hash = hex::encode(Sha256::digest(bytes));
+        let mut target = DestinationReservation::create(&directory, "result.bin", bytes.len() as u64, &hash).unwrap();
+        target.write_range(0, bytes).unwrap();
+
+        // Simulate another process creating the target after our reservation.
+        fs::write(directory.join("result.bin"), b"external file one").unwrap();
+        fs::write(directory.join("result (1).bin"), b"external file two").unwrap();
+
+        let published = target.finalize().unwrap();
+        assert_eq!(published.file_name().unwrap(), "result (2).bin");
+        assert_eq!(fs::read(&published).unwrap(), bytes);
+        assert_eq!(fs::read(directory.join("result.bin")).unwrap(), b"external file one");
+        assert_eq!(fs::read(directory.join("result (1).bin")).unwrap(), b"external file two");
+        assert!(!directory.join("result.bin.part").exists());
+        assert!(!directory.join(".result.bin.reserve").exists());
+        assert!(!directory.join(".result (2).bin.reserve").exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn hash_mismatch_never_publishes_partial_file() {
         let directory = temp_dir();
         let mut target = DestinationReservation::create(&directory, "result.bin", 4, &hex::encode(Sha256::digest(b"good"))).unwrap();
