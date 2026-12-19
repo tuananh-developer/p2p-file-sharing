@@ -335,6 +335,7 @@ impl TransferManager {
     fn insert_or_replace_task(&self, snapshot: TransferSnapshot, destination: PathBuf, cancellation: watch::Sender<bool>) -> Result<(), TransferError> {
         let mut tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
         tasks.insert(snapshot.task_id, ManagedTask { snapshot: snapshot.clone(), destination, handle: None, cancellation, events: self.events.clone(), created_at: Instant::now() });
+        let _ = self.events.send(TransferEvent::StatusChanged(snapshot));
         Ok(())
     }
 
