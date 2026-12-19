@@ -110,11 +110,12 @@ impl TransferManager {
         let destination = manifest_path.parent()
             .ok_or_else(|| TransferError::new("INVALID_DESTINATION", "Resume directory is unavailable."))?
             .to_path_buf();
+        let resumed_target_name = manifest.target_file_name.clone();
         let snapshot = TransferSnapshot {
             task_id,
             peer_id: peer_ids[0],
             file_name: manifest.file_name.clone(),
-            target_file_name: manifest.target_file_name.clone(),
+            target_file_name: resumed_target_name.clone(),
             status: TransferStatus::Queued,
             received_bytes: 0,
             total_bytes: manifest.total_bytes as i64,
@@ -145,7 +146,7 @@ impl TransferManager {
         self.set_handle(task_id, handle)?;
         Ok(DownloadAccepted {
             task_id,
-            target_file_name: manifest.target_file_name,
+            target_file_name: resumed_target_name,
             status: TransferStatus::Queued,
         })
     }
