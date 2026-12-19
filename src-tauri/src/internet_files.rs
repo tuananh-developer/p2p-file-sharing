@@ -181,7 +181,7 @@ impl InternetFileStore {
         if length == 0 || length > MAX_CHUNK_BYTES {
             return Err("The requested file chunk must contain between 1 byte and 48 KiB.".to_owned());
         }
-        let mut outgoing = self.outgoing.blocking_lock();
+        let mut outgoing = self.outgoing.lock().map_err(|_| "Outgoing file lock was poisoned.".to_owned())?;
         let source = outgoing.get_mut(handle_id)
             .ok_or_else(|| "The shared file handle is no longer available.".to_owned())?;
         if offset.checked_add(length as u64).is_none_or(|end| end > source.size) {
@@ -199,11 +199,11 @@ impl InternetFileStore {
 
     pub fn close_shared_file(&self, handle_id: &str) {
         if validate_uuid(handle_id, "handleId").is_err() { return; }
-        self.outgoing.blocking_lock().remove(handle_id);
+        if let Ok(mut outgoing) = self.outgoing.lock() { outgoing.remove(handle_id); }
     }
 
     pub fn close_all_shared_files(&self) {
-        self.outgoing.blocking_lock().clear();
+        if let Ok(mut outgoing) = self.outgoing.lock() { outgoing.clear(); }
     }
 
     pub fn get_resume_offset(
@@ -327,7 +327,7 @@ impl InternetFileStore {
         if chunk.is_empty() || chunk.len() > MAX_CHUNK_BYTES {
             return Err("An incoming chunk must contain between 1 byte and 48 KiB.".to_owned());
         }
-        let mut state = self.receives.blocking_lock();
+        let mut state = self.receives.lock().map_err(|_| "Internet receive lock was poisoned.".to_owned())?;
         let receive = state.by_handle.get_mut(handle_id)
             .ok_or_else(|| "The incoming file handle is no longer available.".to_owned())?;
         if offset != receive.next_offset || offset.checked_add(chunk.len() as u64).is_none_or(|end| end > receive.size) {
@@ -367,7 +367,7 @@ impl InternetFileStore {
 
     pub fn suspend_receive(&self, handle_id: &str) -> Result<(), String> {
         validate_uuid(handle_id, "handleId")?;
-        let mut state = self.receives.blocking_lock();
+        let mut state = self.receives.lock().map_err(|_| "Internet receive lock was poisoned.".to_owned())?;
         let Some(mut receive) = state.by_handle.remove(handle_id) else { return Ok(()); };
         state.by_transfer.remove(&receive.transfer_id);
         if receive.next_offset > receive.persisted_offset {
@@ -387,7 +387,7 @@ impl InternetFileStore {
 
     pub fn abort_receive(&self, handle_id: &str) -> Result<(), String> {
         validate_uuid(handle_id, "handleId")?;
-        let mut state = self.receives.blocking_lock();
+        let mut state = self.receives.lock().map_err(|_| "Internet receive lock was poisoned.".to_owned())?;
         let Some(receive) = state.by_handle.remove(handle_id) else { return Ok(()); };
         state.by_transfer.remove(&receive.transfer_id);
         drop(receive);
@@ -406,7 +406,7 @@ impl InternetFileStore {
         if !valid_sha256(expected_hash) {
             return Err("The expected SHA-256 is invalid.".to_owned());
         }
-        let mut state = self.receives.blocking_lock();
+        let mut state = self.receives.lock().map_err(|_| "Internet receive lock was poisoned.".to_owned())?;
         let receive = state.by_handle.remove(handle_id)
             .ok_or_else(|| "The incoming file handle is no longer available.".to_owned())?;
         state.by_transfer.remove(&receive.transfer_id);
@@ -425,7 +425,7 @@ impl InternetFileStore {
         let actual_hash = hex::encode(receive.hash.clone().finalize());
         if actual_hash != receive.sha256 {
             drop(receive);
-            let (part_path, manifest_path) = self.paths(handle_id);
+            let (part_path, manifest_path) = self.paths(&receive.transfer_id);
             let _ = remove_if_exists(&part_path);
             let _ = remove_if_exists(&manifest_path);
             return Err("The received file failed SHA-256 verification.".to_owned());
@@ -480,7 +480,7 @@ impl InternetFileStore {
     }
 
     pub fn suspend_all(&self) -> Result<(), String> {
-        let handles = self.receives.blocking_lock().by_handle.keys().cloned().collect::<Vec<_>>();
+        let handles = self.receives.lock().map_err(|_| "Internet receive lock was poisoned.".to_owned())?.by_handle.keys().cloned().collect::<Vec<_>>();
         for handle in handles { self.suspend_receive(&handle)?; }
         Ok(())
     }
