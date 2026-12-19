@@ -404,8 +404,9 @@ fn transfer_list_resumable(
         if !directory.is_dir() {
             continue;
         }
-        let downloads = state.transfers.list_resumable_downloads(&directory)
-            .map_err(|error| error.to_string())?;
+        let Ok(downloads) = state.transfers.list_resumable_downloads(&directory) else {
+            continue;
+        };
         for download in downloads {
             let mut snapshot = serde_json::to_value(download).map_err(|error| error.to_string())?;
             if let Some(object) = snapshot.as_object_mut() {
