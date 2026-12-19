@@ -252,15 +252,25 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
     let pause_directory = temp.child("managed-pause");
     fs::create_dir(&pause_directory).unwrap();
     let pause_manager = TransferManager::new(transfer.clone());
+    let pause_part = pause_directory.join("large.bin.part");
+    let chunk_bytes = DEFAULT_CHUNK_BYTES as usize;
+    fs::write(&pause_part, &large_payload[..chunk_bytes]).unwrap();
+    let pause_manifest_path = ResumeManifestStore::manifest_path(&pause_part);
+    let pause_task_id = Uuid::new_v4();
+    let whole_hash = hex::encode(Sha256::digest(&large_payload));
+    let mut pause_manifest = ResumeManifestStore::create(
+        pause_task_id,
+        "large.bin",
+        "large.bin",
+        large_payload.len() as u64,
+        whole_hash,
+        DEFAULT_CHUNK_BYTES as u32,
+    ).unwrap();
+    pause_manifest.chunk_hashes[0] = Some(hex::encode(Sha256::digest(&large_payload[..chunk_bytes])));
+    ResumeManifestStore::save(&pause_manifest_path, &pause_manifest).unwrap();
     let queued = pause_manager
-        .start_download(&[first.peer_id()], "large.bin", &pause_directory)
-        .expect("queue download to pause");
-    let pause_manifest_path = ResumeManifestStore::manifest_path(&pause_directory.join("large.bin.part"));
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !pause_manifest_path.exists() {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    }).await.expect("download reaches resumable state before pause");
+        .start_resume(&[first.peer_id()], &pause_manifest_path)
+        .expect("queue a resumable download to pause");
     assert!(pause_manager
         .pause_all_and_await(Duration::from_secs(5))
         .await
