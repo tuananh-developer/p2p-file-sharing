@@ -389,7 +389,7 @@ impl TransferService {
                     manifest,
                     manifest_path,
                     progress,
-                    cancellation.clone(),
+                    range_cancellation,
                 ).await
             });
 
