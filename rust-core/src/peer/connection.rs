@@ -21,6 +21,8 @@ use crate::protocol::{
 use super::error::PeerError;
 use super::service::{PeerEvent, PeerServiceInner};
 
+const MAX_UPLOAD_HISTORY: usize = 100;
+
 pub(super) type PeerReader =
     FramedJsonReader<BufReader<Box<dyn AsyncRead + Send + Unpin>>>;
 pub(super) type PeerWriter = FramedJsonWriter<Box<dyn AsyncWrite + Send + Unpin>>;
@@ -599,7 +601,23 @@ impl PeerConnection {
             transfer_id, self.remote.peer_id, self.remote.device_name.clone(),
             self.remote.host.clone(), file_name.to_owned(), total_bytes,
         ));
-        self.upload_transfers.lock().await.insert(transfer_id, Arc::clone(&session));
+        let mut sessions = self.upload_transfers.lock().await;
+        sessions.insert(transfer_id, Arc::clone(&session));
+        if sessions.len() > MAX_UPLOAD_HISTORY {
+            let mut terminal: Vec<(Uuid, String)> = sessions.iter()
+                .filter_map(|(id, existing)| {
+                    let status = existing.status.lock().ok()?;
+                    matches!(status.as_str(), "COMPLETED" | "FAILED" | "CANCELLED" | "PAUSED" | "INTERRUPTED")
+                        .then(|| (*id, existing.started_at.clone()))
+                })
+                .collect();
+            terminal.sort_by(|left, right| left.1.cmp(&right.1));
+            for (id, _) in terminal {
+                if sessions.len() <= MAX_UPLOAD_HISTORY { break; }
+                sessions.remove(&id);
+            }
+        }
+        drop(sessions);
         self.publish_upload_status(
             &session, "TRANSFERRING",
             &format!("{} ({}) requested {}.", self.remote.device_name, self.remote.host, file_name),
