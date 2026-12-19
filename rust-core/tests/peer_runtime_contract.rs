@@ -302,15 +302,18 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
     // partial state when the user cancels a queued download.
     let managed_directory = temp.child("managed-cancel");
     fs::create_dir(&managed_directory).unwrap();
+    fs::write(managed_directory.join("large.bin"), b"preserve existing target").unwrap();
     let manager = TransferManager::new(transfer.clone());
     let accepted = manager
         .start_download(&[first.peer_id()], "large.bin", &managed_directory)
         .expect("queue managed download");
+    assert_eq!(accepted.target_file_name, "large (1).bin");
     let cancelled = manager.cancel(accepted.task_id).await.expect("cancel managed download");
     assert_eq!(cancelled.status, p2p_core::model::TransferStatus::Cancelled);
-    assert!(!managed_directory.join("large.bin").exists());
-    assert!(!managed_directory.join("large.bin.part").exists());
-    assert!(!managed_directory.join("large.bin.part.resume").exists());
+    assert_eq!(fs::read(managed_directory.join("large.bin")).unwrap(), b"preserve existing target");
+    assert!(!managed_directory.join("large (1).bin").exists());
+    assert!(!managed_directory.join("large (1).bin.part").exists());
+    assert!(!managed_directory.join("large (1).bin.part.resume").exists());
     assert!(manager.list_transfers().unwrap().iter().any(|task| task.task_id == accepted.task_id));
 
     let bulk_directory = temp.child("managed-bulk-cancel");
