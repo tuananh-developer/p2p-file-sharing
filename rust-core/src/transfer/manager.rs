@@ -168,6 +168,7 @@ impl TransferManager {
         let tasks = Arc::clone(&self.tasks);
         let service = self.service.clone();
         let peers = peer_ids.to_vec();
+        let file_name = manifest.file_name.clone();
         let path = manifest_path.to_path_buf();
         let progress = progress_callback(Arc::clone(&tasks), task_id);
         let handle = tokio::spawn(async move {
@@ -193,7 +194,7 @@ impl TransferManager {
                     let status = task_status(&tasks, task_id);
                     for peer_id in &peers {
                         let _ = service.notify_remote_transfer_status(
-                            *peer_id, task_id, "resumed-download", status_name(status), &error.to_string(),
+                            *peer_id, task_id, &file_name, status_name(status), &error.to_string(),
                         ).await;
                     }
                 }
