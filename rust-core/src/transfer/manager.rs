@@ -516,19 +516,22 @@ mod tests {
     #[test]
     fn progress_callback_tracks_bytes_and_chunks() {
         let task_id = Uuid::new_v4();
+        let (events, _) = broadcast::channel(EVENT_BUFFER);
+        let mut receiver = events.subscribe();
         let mut tasks = HashMap::new();
         tasks.insert(task_id, ManagedTask {
             snapshot: snapshot(task_id),
             destination: PathBuf::from("/tmp"),
             handle: None,
             cancellation: watch::channel(false).0,
-            events: broadcast::channel(EVENT_BUFFER).0,
+            events: events.clone(),
             created_at: Instant::now(),
         });
         let tasks = Arc::new(Mutex::new(tasks));
         let callback = progress_callback(Arc::clone(&tasks), task_id);
         callback(4 * 1024 * 1024, 10 * 1024 * 1024, 1);
         callback(2 * 1024 * 1024, 10 * 1024 * 1024, 1);
+        assert!(matches!(receiver.try_recv(), Ok(TransferEvent::Progress { percent, .. }) if percent == 60.0));
         let registry = tasks.lock().unwrap();
         let current = &registry.get(&task_id).unwrap().snapshot;
         assert_eq!(current.status, TransferStatus::Transferring);
