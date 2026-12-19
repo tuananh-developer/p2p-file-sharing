@@ -8,3 +8,9 @@ pub mod model;
 pub mod peer;
 pub mod protocol;
 pub mod sharing;
+pub mod transfer;
+
+pub use transfer::{
+    DestinationReservation, RangeScheduler, ResumeManifest, ResumeManifestStore,
+    TransferError, TransferEvent, TransferManager, TransferRange, TransferResult, TransferService, TransferSource,
+};

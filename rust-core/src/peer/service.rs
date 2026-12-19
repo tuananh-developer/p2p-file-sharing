@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::net::{TcpListener, TcpStream, lookup_host};
-use tokio::sync::{Mutex, RwLock, broadcast};
+use tokio::sync::{Mutex, RwLock, broadcast, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{timeout, timeout_at};
 use tokio_rustls::rustls::pki_types::ServerName;
@@ -19,7 +19,7 @@ use crate::model::{
     RemotePeerSnapshot, SecuritySnapshot, SharedDirectorySnapshot, SharedFileSnapshot,
 };
 use crate::protocol::{
-    PeerProtocol, ProtocolError, REQUEST_FILE_INFO, REQUEST_FILE_LIST,
+    PeerProtocol, ProtocolError, REQUEST_FILE_INFO, REQUEST_FILE_LIST, TRANSFER_STATUS,
 };
 use crate::sharing::{SharedDirectoryService, SharedFileSource};
 
@@ -415,6 +415,7 @@ impl PeerService {
             snapshot.clone(),
             ConnectionDirection::Outgoing,
             writer,
+            self.inner.events.clone(),
         ));
 
         if !self.inner.register_connection(Arc::clone(&connection)).await {
@@ -634,10 +635,42 @@ impl PeerService {
         Ok(result)
     }
 
+    /// Sends a terminal transfer status to a connected remote peer.
+    pub async fn notify_transfer_status(
+        &self,
+        peer_id: Uuid,
+        transfer_id: Uuid,
+        file_name: &str,
+        status: &str,
+        detail: &str,
+    ) -> Result<(), PeerError> {
+        let connection = self.inner.active_connections.read().await.get(&peer_id).cloned()
+            .ok_or_else(|| PeerError::new("PEER_NOT_CONNECTED", "The transfer source is no longer connected."))?;
+        connection.send_request(
+            TRANSFER_STATUS,
+            Some(json!({
+                "transferId": transfer_id.to_string(),
+                "fileName": file_name,
+                "status": status,
+                "detail": detail,
+            })),
+            Duration::from_millis(1_500),
+        ).await.map(|_| ())
+    }
+
     pub async fn request_file_info(
         &self,
         remote_peer_id: Uuid,
         file_name: &str,
+    ) -> Result<Value, PeerError> {
+        self.request_file_info_for_transfer(remote_peer_id, file_name, None).await
+    }
+
+    pub async fn request_file_info_for_transfer(
+        &self,
+        remote_peer_id: Uuid,
+        file_name: &str,
+        transfer_id: Option<Uuid>,
     ) -> Result<Value, PeerError> {
         if !SharedDirectoryService::is_safe_file_name(file_name)
             || file_name.encode_utf16().count() > 255
@@ -655,13 +688,132 @@ impl PeerService {
             .ok_or_else(|| {
                 PeerError::new("PEER_NOT_CONNECTED", "The requested peer is not connected.")
             })?;
+        let mut payload = json!({"fileName":file_name});
+        if let Some(transfer_id) = transfer_id {
+            payload["transferId"] = json!(transfer_id.to_string());
+        }
         connection
-            .send_request(
-                REQUEST_FILE_INFO,
-                Some(json!({"fileName":file_name})),
-                CONNECT_TIMEOUT,
+            .send_request(REQUEST_FILE_INFO, Some(payload), CONNECT_TIMEOUT)
+            .await
+    }
+
+    pub async fn request_file_info_for_transfer_with_cancel(
+        &self,
+        remote_peer_id: Uuid,
+        file_name: &str,
+        transfer_id: Option<Uuid>,
+        cancellation: watch::Receiver<bool>,
+    ) -> Result<Value, PeerError> {
+        if !SharedDirectoryService::is_safe_file_name(file_name)
+            || file_name.encode_utf16().count() > 255
+        {
+            return Err(PeerError::new("INVALID_FILE_NAME", "A safe file name is required."));
+        }
+        let connection = self
+            .inner
+            .active_connections
+            .read()
+            .await
+            .get(&remote_peer_id)
+            .cloned()
+            .filter(|connection| !connection.is_closed())
+            .ok_or_else(|| {
+                PeerError::new("PEER_NOT_CONNECTED", "The requested peer is not connected.")
+            })?;
+        let mut payload = json!({"fileName":file_name});
+        if let Some(transfer_id) = transfer_id {
+            payload["transferId"] = json!(transfer_id.to_string());
+        }
+        connection
+            .send_request_with_cancel(REQUEST_FILE_INFO, Some(payload), CONNECT_TIMEOUT, cancellation)
+            .await
+    }
+
+    /// Receives one bounded range from a connected peer. The callback is invoked
+    /// for each ordered chunk, allowing the transfer layer to write directly to disk.
+    pub async fn download_file_range<F>(
+        &self,
+        remote_peer_id: Uuid,
+        file_name: &str,
+        file_size: i64,
+        sha256: &str,
+        offset: i64,
+        length: i64,
+        on_chunk: F,
+    ) -> Result<(), PeerError>
+    where
+        F: FnMut(&[u8]) -> Result<(), PeerError>,
+    {
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        self.download_file_range_with_cancel(
+            remote_peer_id, file_name, file_size, sha256, offset, length, cancel_rx, on_chunk,
+        ).await
+    }
+
+    pub async fn download_file_range_with_cancel<F>(
+        &self,
+        remote_peer_id: Uuid,
+        file_name: &str,
+        file_size: i64,
+        sha256: &str,
+        offset: i64,
+        length: i64,
+        cancellation: watch::Receiver<bool>,
+        on_chunk: F,
+    ) -> Result<(), PeerError>
+    where
+        F: FnMut(&[u8]) -> Result<(), PeerError>,
+    {
+        self.download_file_range_for_transfer_with_cancel(
+            remote_peer_id, file_name, file_size, sha256, offset, length, None, cancellation, on_chunk,
+        ).await
+    }
+
+    pub async fn download_file_range_for_transfer_with_cancel<F>(
+        &self,
+        remote_peer_id: Uuid,
+        file_name: &str,
+        file_size: i64,
+        sha256: &str,
+        offset: i64,
+        length: i64,
+        transfer_id: Option<Uuid>,
+        cancellation: watch::Receiver<bool>,
+        on_chunk: F,
+    ) -> Result<(), PeerError>
+    where
+        F: FnMut(&[u8]) -> Result<(), PeerError>,
+    {
+        if !SharedDirectoryService::is_safe_file_name(file_name)
+            || file_name.encode_utf16().count() > 255
+        {
+            return Err(PeerError::new("INVALID_FILE_NAME", "A safe file name is required."));
+        }
+        let connection = self
+            .inner
+            .active_connections
+            .read()
+            .await
+            .get(&remote_peer_id)
+            .cloned()
+            .filter(|connection| !connection.is_closed())
+            .ok_or_else(|| PeerError::new("PEER_NOT_CONNECTED", "The requested peer is not connected."))?;
+        connection
+            .download_file_range_for_transfer_with_cancel(
+                file_name, file_size, sha256, offset, length, transfer_id, Duration::from_secs(30), cancellation, on_chunk,
             )
             .await
+    }
+
+    pub async fn cancel_upload_transfer(
+        &self,
+        remote_peer_id: Uuid,
+        transfer_id: Uuid,
+    ) -> Result<Value, PeerError> {
+        let connection = self.inner.active_connections.read().await.get(&remote_peer_id).cloned()
+            .filter(|connection| !connection.is_closed())
+            .ok_or_else(|| PeerError::new("PEER_NOT_CONNECTED", "The requested peer is not connected."))?;
+        connection.cancel_upload_transfer(transfer_id).await
     }
 
     pub async fn search_files(
@@ -839,6 +991,15 @@ impl PeerServiceInner {
         Ok(())
     }
 
+    pub(super) fn open_shared_file_range(
+        &self,
+        file_name: &str,
+        expected_size: i64,
+    ) -> Result<SharedFileSource, PeerError> {
+        self.ensure_running()?;
+        self.shared_directory.open_file_range(file_name, expected_size).map_err(Into::into)
+    }
+
     pub(super) fn handle_remote_request(
         &self,
         operation: &str,
@@ -855,6 +1016,22 @@ impl PeerServiceInner {
                         error,
                     )
                 })
+            }
+            TRANSFER_STATUS => {
+                let transfer_id = payload.get("transferId").and_then(Value::as_str)
+                    .ok_or_else(|| PeerError::new("INVALID_ARGUMENT", "A transfer ID is required."))?;
+                let file_name = payload.get("fileName").and_then(Value::as_str)
+                    .ok_or_else(|| PeerError::new("INVALID_ARGUMENT", "A file name is required."))?;
+                let status = payload.get("status").and_then(Value::as_str)
+                    .ok_or_else(|| PeerError::new("INVALID_ARGUMENT", "A transfer status is required."))?;
+                let detail = payload.get("detail").and_then(Value::as_str).unwrap_or("Transfer status updated.");
+                self.publish("transferStatusReceived", &json!({
+                    "transferId": transfer_id,
+                    "fileName": file_name,
+                    "status": status,
+                    "detail": detail,
+                }));
+                Ok(json!({}))
             }
             REQUEST_FILE_INFO => {
                 let name = payload
@@ -961,7 +1138,7 @@ impl PeerServiceInner {
             .cloned()
     }
 
-    fn publish<T: serde::Serialize>(&self, name: &str, data: &T) {
+    pub(super) fn publish<T: serde::Serialize>(&self, name: &str, data: &T) {
         let value = serde_json::to_value(data).unwrap_or(Value::Null);
         let _ = self.events.send(PeerEvent {
             name: name.to_owned(),
@@ -1063,6 +1240,7 @@ async fn handle_incoming(
         snapshot,
         ConnectionDirection::Incoming,
         writer,
+        inner.events.clone(),
     ));
 
     if !inner.register_connection(Arc::clone(&connection)).await {
@@ -1127,7 +1305,7 @@ fn is_iso_control(character: char) -> bool {
     code <= 0x1f || (0x7f..=0x9f).contains(&code)
 }
 
-fn now_rfc3339() -> String {
+pub(super) fn now_rfc3339() -> String {
     use time::format_description::well_known::Rfc3339;
     time::OffsetDateTime::now_utc()
         .format(&Rfc3339)

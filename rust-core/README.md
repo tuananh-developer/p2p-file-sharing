@@ -44,6 +44,23 @@ Compatibility and safety behavior:
 - Opening a full file computes SHA-256 and confirms the size did not change during hashing. Range opening skips the full hash and checks the expected size.
 - Final-component symlinks are not followed when opening file handles on Unix and Windows.
 
+### transfer
+
+The Rust `transfer` module now contains the core download pipeline and task lifecycle:
+
+- `TransferError`: stable transfer error codes, messages, and chained causes.
+- `ResumeManifestStore` / `ResumeManifest`: Java Properties-compatible persistence, atomic replacement, per-range SHA-256 validation, corrupt-range invalidation, and symlink rejection.
+- `RangeScheduler`: deterministic multi-source range partitioning, completed-range exclusion, byte accounting, and retry reassignment.
+- `DestinationReservation`: destination reservation, safe partial-file writes, no-overwrite publication, collision-safe filenames, whole-file size/SHA-256 verification, and atomic finalization. If another process creates the selected target during a download or while it is paused, publication/resume chooses the next available name without replacing the external file.
+- `TransferService`: concurrent cancellable source-metadata discovery, source grouping, bounded parallel ranged downloads, alternate-peer failover, verified resume, and resumable-download discovery.
+- `TransferManager`: queued task registry, Java-compatible transfer states, snapshots, progress accounting, single-task and bulk cancellation, pause-all, task-ID resume, graceful shutdown, and history pruning. The accepted target filename is selected before queuing and refreshed when the destination is actually reserved, including when resuming. `close()` rejects new work, pauses active tasks, and waits for worker completion, including remote status notifications. Worker lifetime is tracked independently from terminal task status so bulk shutdown does not return while a completed task is still notifying peers. Interrupted downloads with a valid resume manifest transition to `PAUSED`; whole-file size/hash mismatches and local file-I/O failures transition to `FAILED` and clean up invalid resume state.
+- `TransferEvent`: serializable broadcast events using the Java event names `transferStatusChanged`, `transferProgress`, and `activityLogged`; activity payloads retain IDs, RFC 3339 timestamps, category, level, and message.
+- Selected source peer IDs are reflected in task snapshots and terminal remote status notifications distinguish selected and unused candidate peers.
+
+The peer protocol streams bounded 24 KiB chunks over authenticated TCP + TLS. Requests carry the transfer task ID so the serving peer can track outgoing upload sessions, publish throttled byte-progress events, accept local upload cancellation, and apply the receiver's terminal transfer status. Upload sessions are marked interrupted when the peer connection closes. Metadata lookups run concurrently and are cancellable; cancelled requests remove their pending request IDs. Range cancellation is cooperative: readers send protocol cancellation frames, clean up pending request state, and are drained before the destination is released. Finalization rechecks cancellation after whole-file verification and immediately before the atomic no-overwrite publication point; once publication succeeds, completion wins. Fault-injection coverage includes a remote disconnect while a file-info request is pending, source mutation during an active range, and cancellation after verification but before publication. Multi-source range concurrency is capped at 8 to match the Java implementation.
+
+The desktop still uses the Java/Electron runtime. This crate-level transfer engine is not yet wired into Tauri commands or the existing UI.
+
 ### peer
 
 The `peer` module ports the non-streaming peer lifecycle and connection responsibilities:
@@ -51,10 +68,11 @@ The `peer` module ports the non-streaming peer lifecycle and connection responsi
 - `NetworkAddressResolver`: IPv4 endpoint discovery, interface categorization, and filtering of loopback, link-local, container, and Tailscale interfaces.
 - `PeerSecurityContext`: persistent RSA-3072 X.509 identity, SHA-256 certificate fingerprints, explicit trusted-peer pins, TLS 1.3 mutual authentication, and restrictive POSIX permissions.
 - `PeerService`: listener lifecycle, outgoing/incoming TLS connections, handshake, connection deduplication, peer status, device names, trust management, and concurrent remote file searching.
-- `PeerConnection`: concurrent request/response handling, connection close lifecycle, and remote file-list/file-info operations.
+- `PeerConnection`: concurrent request/response handling, connection close lifecycle, remote file-list/file-info operations, and cancellable ranged file streaming.
+- `transferStatus` request handling and outbound notifications let connected peers receive terminal transfer status updates.
 - `PeerError`: stable error codes and messages for the Rust peer runtime.
 
-The Java identity filenames and DER encoding are retained so the Rust implementation can reuse an existing RSA-3072 identity. File upload/download streaming, range scheduling, cancellation, transfer status messages, and durable resume manifests remain in the next `transfer` migration slice. The Java implementation remains active until that integration is complete.
+The Java identity filenames and DER encoding are retained so the Rust implementation can reuse an existing RSA-3072 identity. The Java implementation remains active until the Tauri desktop integration and migration validation are complete.
 
 ## Validation
 
@@ -68,6 +86,8 @@ The GitHub Actions workflow `.github/workflows/rust-core.yml` runs the same comm
 
 ## Remaining migration work
 
-The Rust crate does not replace the Java process yet. Transfer scheduling, multi-source ranged transfer, durable resume manifests, LAN discovery announcements, Tauri commands/events, native dialogs, desktop settings persistence, and WebRTC Internet transport remain separate migration slices.
+The Rust crate does not replace the Java process yet. Tauri commands/events, native dialogs, desktop settings persistence, LAN discovery announcements, and WebRTC Internet transport remain separate migration slices. The transfer core still needs broader cross-platform and failure/race validation before it can replace the Java desktop runtime.
+
+The Rust transfer core's Linux CI includes transport and finalization fault-injection coverage. Windows/macOS runtime and packaging validation, plus full end-to-end validation through the existing desktop UI, remain outstanding before the Java desktop runtime can be removed.
 
 The Java source remains temporarily because the existing Java transfer and desktop bridge packages still depend on Java peer/model/protocol/sharing classes. Remove those Java packages only after their Rust replacements and integration tests have taken ownership of the behavior.
