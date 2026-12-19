@@ -21,6 +21,17 @@ pub fn app_health() -> AppHealth {
 }
 
 #[tauri::command]
+pub async fn restart_native_app(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) {
+    // Best-effort graceful cleanup before Tauri relaunches the single-process
+    // Rust runtime. stop_peer drains transfers and closes signaling sessions.
+    let _ = stop_peer(state).await;
+    app.restart();
+}
+
+#[tauri::command]
 pub async fn get_device_name(state: State<'_, AppState>) -> Result<String, String> {
     Ok(state.device_name.read().await.clone())
 }
