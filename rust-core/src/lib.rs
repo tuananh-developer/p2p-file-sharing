@@ -1,9 +1,10 @@
 //! Rust implementation foundation for the P2P file-sharing core.
 //!
-//! Domain models, TCP protocol contracts, and safe shared-file access are
-//! migrated first. The peer runtime, TLS identity, transfer scheduler, and
-//! Tauri shell remain separate migration slices.
+//! Domain models, TCP protocol contracts, shared-file access, and TLS peer
+//! lifecycle are migrated as independent slices. Transfer streaming and the
+//! Tauri desktop shell remain separate migration stages.
 
 pub mod model;
+pub mod peer;
 pub mod protocol;
 pub mod sharing;

@@ -21,11 +21,12 @@ JSON field names use camelCase, enum values remain uppercase, UUIDs serialize as
 The `protocol` module ports the Java `protocol` package:
 
 - `FramedJsonChannel`: asynchronous LF-delimited UTF-8 JSON object framing, CRLF compatibility, 64 KiB frame limit, EOF handling, and serialized concurrent writes.
+- Split reader/writer handles allow a single connection read loop and concurrent request/response writes.
 - `PeerProtocol`: protocol-v1 handshake, accepted/rejected handshake, connection close, request/response, file chunk/end, and cancellation frames.
 - `HandshakeInfo`: parsed remote peer identity, listening port, and backward-compatible default device name.
 - `ProtocolError`: stable error code and message equivalent to Java `ProtocolException`.
 
-The frame names, JSON field names, protocol version, error codes, device-name rules, and default payload/error messages are preserved. The framing API is asynchronous and uses Tokio so it can be integrated directly with the Tauri/Rust runtime.
+The frame names, JSON field names, protocol version, error codes, device-name rules, and default payload/error messages are preserved.
 
 ### sharing
 
@@ -43,11 +44,21 @@ Compatibility and safety behavior:
 - Opening a full file computes SHA-256 and confirms the size did not change during hashing. Range opening skips the full hash and checks the expected size.
 - Final-component symlinks are not followed when opening file handles on Unix and Windows.
 
-The Electron `SharedDirectoryStore` that persists the selected path is intentionally not part of this Java package port. It belongs to desktop-shell settings and will be replaced when the Electron shell migrates to Tauri.
+### peer
+
+The `peer` module ports the non-streaming peer lifecycle and connection responsibilities:
+
+- `NetworkAddressResolver`: IPv4 endpoint discovery, interface categorization, and filtering of loopback, link-local, container, and Tailscale interfaces.
+- `PeerSecurityContext`: persistent RSA-3072 X.509 identity, SHA-256 certificate fingerprints, explicit trusted-peer pins, TLS 1.3 mutual authentication, and restrictive POSIX permissions.
+- `PeerService`: listener lifecycle, outgoing/incoming TLS connections, handshake, connection deduplication, peer status, device names, trust management, and concurrent remote file searching.
+- `PeerConnection`: concurrent request/response handling, connection close lifecycle, and remote file-list/file-info operations.
+- `PeerError`: stable error codes and messages for the Rust peer runtime.
+
+The Java identity filenames and DER encoding are retained so the Rust implementation can reuse an existing RSA-3072 identity. File upload/download streaming, range scheduling, cancellation, transfer status messages, and durable resume manifests remain in the next `transfer` migration slice. The Java implementation remains active until that integration is complete.
 
 ## Validation
 
-Run all Rust model, protocol, and sharing contract tests with:
+Run all Rust model, protocol, sharing, and peer contract tests with:
 
 ```bash
 cargo test --manifest-path rust-core/Cargo.toml
@@ -57,6 +68,6 @@ The GitHub Actions workflow `.github/workflows/rust-core.yml` runs the same comm
 
 ## Remaining migration work
 
-The Rust crate does not replace the Java process yet. The TCP/TLS peer lifecycle, certificate identity/trust store, peer request dispatcher, upload/download scheduler, multi-source ranged transfer, durable resume manifests, LAN discovery, Tauri commands/events, native dialogs, desktop settings persistence, and WebRTC Internet transport remain separate migration slices.
+The Rust crate does not replace the Java process yet. Transfer scheduling, multi-source ranged transfer, durable resume manifests, LAN discovery announcements, Tauri commands/events, native dialogs, desktop settings persistence, and WebRTC Internet transport remain separate migration slices.
 
-The Java source remains temporarily because the existing Java peer and transfer packages still depend on Java model/protocol/sharing classes. Remove those Java packages only after their Rust replacements and integration tests have taken ownership of the behavior.
+The Java source remains temporarily because the existing Java transfer and desktop bridge packages still depend on Java peer/model/protocol/sharing classes. Remove those Java packages only after their Rust replacements and integration tests have taken ownership of the behavior.
