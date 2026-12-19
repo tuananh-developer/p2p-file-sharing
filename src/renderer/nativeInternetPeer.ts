@@ -69,12 +69,15 @@ export class NativeInternetPeerSession implements InternetPeerSessionController 
     iceTransportPolicy: IceTransportPolicyMode = "all",
   ): Promise<string> {
     this.assertOpen();
-    return this.bridge.createInvite({ signalingUrl, iceTransportPolicy });
+    const invite = await this.bridge.createInvite({ signalingUrl, iceTransportPolicy });
+    await this.refreshSnapshot();
+    return invite;
   }
 
   async joinInvite(code: string): Promise<void> {
     this.assertOpen();
     await this.bridge.joinInvite(code);
+    await this.refreshSnapshot();
   }
 
   async confirmSafetyCode(): Promise<InternetSessionSnapshot> {
@@ -135,6 +138,17 @@ export class NativeInternetPeerSession implements InternetPeerSessionController 
 
   snapshot(): InternetSessionSnapshot {
     return this.snapshotValue;
+  }
+
+  private async refreshSnapshot(): Promise<void> {
+    try {
+      this.snapshotValue = await this.bridge.snapshot();
+      this.callbacks.onState(this.snapshotValue);
+    } catch (error) {
+      this.callbacks.onError(
+        error instanceof Error ? error.message : String(error),
+      );
+    }
   }
 
   private assertOpen(): void {

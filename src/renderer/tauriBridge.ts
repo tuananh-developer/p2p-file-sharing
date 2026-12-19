@@ -117,6 +117,11 @@ function ensureNativeEvents(): void {
   });
 }
 
+async function waitForNativeEvents(): Promise<void> {
+  ensureNativeEvents();
+  await nativeEventSetup;
+}
+
 function updateTransfer(snapshot: TransferSnapshot): void {
   transfers.set(snapshot.taskId, snapshot);
   publish("transferStatusChanged", snapshot as unknown as Record<string, unknown>);
@@ -409,11 +414,17 @@ export function installTauriBridge(): void {
       ),
     },
     internetSession: {
-      createInvite: (input) => invoke<string>("create_native_internet_session", {
-        signalingUrl: input.signalingUrl,
-        iceTransportPolicy: input.iceTransportPolicy,
-      }),
-      joinInvite: (inviteCode) => invoke("join_native_internet_session", { inviteCode }),
+      createInvite: async (input) => {
+        await waitForNativeEvents();
+        return invoke<string>("create_native_internet_session", {
+          signalingUrl: input.signalingUrl,
+          iceTransportPolicy: input.iceTransportPolicy,
+        });
+      },
+      joinInvite: async (inviteCode) => {
+        await waitForNativeEvents();
+        return invoke("join_native_internet_session", { inviteCode });
+      },
       confirmSafetyCode: () => invoke<InternetSessionSnapshot>("confirm_native_internet_safety_code"),
       snapshot: () => invoke<InternetSessionSnapshot>("get_native_internet_session_snapshot"),
       sendFile: (fileName) => invoke("send_native_internet_file", { fileName }),
