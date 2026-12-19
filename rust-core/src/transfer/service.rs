@@ -140,7 +140,7 @@ impl TransferService {
             if *cancellation.borrow() {
                 return Err(TransferError::new("TRANSFER_CANCELLED", "The resume operation was cancelled."));
             }
-            let info = self.peer.request_file_info(peer_id, &manifest.file_name).await;
+            let info = self.peer.request_file_info_for_transfer(peer_id, &manifest.file_name, Some(manifest.task_id)).await;
             if *cancellation.borrow() {
                 return Err(TransferError::new("TRANSFER_CANCELLED", "The resume operation was cancelled."));
             }
@@ -203,7 +203,7 @@ impl TransferService {
             let range_cancellation = cancellation.clone();
             running.spawn(async move {
                 download_one_range(
-                    service, range, peers_for_range, destination, manifest, manifest_path,
+                    service, task_id, range, peers_for_range, destination, manifest, manifest_path,
                     progress,
                     range_cancellation,
                 ).await
@@ -318,7 +318,7 @@ impl TransferService {
             if *cancellation.borrow() {
                 return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
             }
-            let info = self.peer.request_file_info(*peer_id, file_name).await;
+            let info = self.peer.request_file_info_for_transfer(*peer_id, file_name, Some(task_id)).await;
             if *cancellation.borrow() {
                 return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
             }
@@ -407,6 +407,7 @@ impl TransferService {
             running.spawn(async move {
                 download_one_range(
                     service,
+                    task_id,
                     range,
                     peers_for_range,
                     destination,
@@ -486,6 +487,7 @@ async fn collect_range_result(
 
 async fn download_one_range(
     service: TransferService,
+    task_id: Uuid,
     range: super::TransferRange,
     peer_order: Vec<Uuid>,
     destination: Arc<Mutex<DestinationReservation>>,
@@ -501,13 +503,14 @@ async fn download_one_range(
             let state = manifest.lock().map_err(|_| TransferError::new("TRANSFER_INTERNAL", "Resume manifest lock was poisoned."))?;
             (state.file_name.clone(), state.total_bytes, state.sha256.clone())
         };
-        let result = service.peer.download_file_range_with_cancel(
+        let result = service.peer.download_file_range_for_transfer_with_cancel(
             peer_id,
             &file_name,
             total_bytes as i64,
             &sha256,
             range.offset as i64,
             range.length as i64,
+            Some(task_id),
             cancellation.clone(),
             |chunk| {
                 bytes.extend_from_slice(chunk);
