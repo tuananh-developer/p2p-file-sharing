@@ -28,10 +28,6 @@ async function chooseDirectory(title: string): Promise<string | null> {
   return typeof selected === "string" ? selected : null;
 }
 
-function notMigrated(operation: string): never {
-  throw new Error(`The Internet transport operation "${operation}" has not been migrated to Rust yet.`);
-}
-
 export function createTauriBridge(): P2PBridgeApi {
   const api: P2PBridgeApi = {
     backend: {
@@ -100,15 +96,30 @@ export function createTauriBridge(): P2PBridgeApi {
       cancel: (transferId, peerId) => invoke("upload_transfer_cancel", { transferId, peerId }),
     },
     internet: {
-      openSharedFile: async () => notMigrated("openSharedFile"),
-      getResumeOffset: async () => notMigrated("getResumeOffset"),
-      readSharedFileChunk: async () => notMigrated("readSharedFileChunk"),
-      closeSharedFile: async () => notMigrated("closeSharedFile"),
-      beginReceive: async () => notMigrated("beginReceive"),
-      writeReceivedChunk: async () => notMigrated("writeReceivedChunk"),
-      completeReceive: async () => notMigrated("completeReceive"),
-      abortReceive: async () => notMigrated("abortReceive"),
-      suspendReceive: async () => notMigrated("suspendReceive"),
+      openSharedFile: (fileName) => invoke("internet_open_shared_file", { fileName }),
+      getResumeOffset: (input) => invoke("internet_get_resume_offset", input),
+      readSharedFileChunk: async (input) => {
+        const bytes = await invoke<number[]>("internet_read_shared_file_chunk", input);
+        return new Uint8Array(bytes);
+      },
+      closeSharedFile: (handleId) => invoke("internet_close_shared_file", { handleId }),
+      beginReceive: async (input) => {
+        const targetPath = await runtime().dialog.save({
+          title: "Save incoming peer file",
+          defaultPath: input.fileName,
+          buttonLabel: "Save file",
+        });
+        if (!targetPath) return null;
+        return invoke("internet_begin_receive", { ...input, targetPath });
+      },
+      writeReceivedChunk: (input) => invoke("internet_write_received_chunk", {
+        handleId: input.handleId,
+        offset: input.offset,
+        chunk: Array.from(input.chunk),
+      }),
+      completeReceive: (input) => invoke("internet_complete_receive", input),
+      abortReceive: (handleId) => invoke("internet_abort_receive", { handleId }),
+      suspendReceive: (handleId) => invoke("internet_suspend_receive", { handleId }),
     },
     onEvent: (listener) => {
       let disposed = false;
