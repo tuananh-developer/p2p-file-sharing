@@ -142,7 +142,7 @@ async fn concurrent_writes_are_serialized_as_complete_frames() {
     }
 
     let mut buffer = Vec::new();
-    while buffer.iter().filter(|byte| **byte == b'\\n').count() < 8 {
+    while buffer.iter().filter(|byte| **byte == b'\n').count() < 8 {
         let mut byte = [0_u8; 1];
         server.read_exact(&mut byte).await.unwrap();
         buffer.push(byte[0]);
