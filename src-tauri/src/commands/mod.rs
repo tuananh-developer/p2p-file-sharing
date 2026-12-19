@@ -400,20 +400,21 @@ pub async fn create_native_internet_session(
     ice_transport_policy: String,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    let peer_id = state.peer.read().await.peer_id();
+    let peer_id = state.peer.read().await.local_peer_id()
+        .ok_or_else(|| "Start the local peer service before creating an Internet invite.".to_owned())?;
     let (session, invite) = crate::core::native_internet::NativeInternetSession::create(
         &peer_id,
         &signaling_url,
         &ice_transport_policy,
         state.internet_events.clone(),
     ).await?;
-    {
+    let previous = {
         let mut slot = state.internet_session.lock()
             .map_err(|_| "Internet session state is poisoned.".to_owned())?;
-        if let Some(previous) = slot.take() {
-            let _ = previous.close().await;
-        }
-        *slot = Some(session);
+        slot.replace(session)
+    };
+    if let Some(previous) = previous {
+        let _ = previous.close().await;
     }
     Ok(invite)
 }
@@ -423,15 +424,19 @@ pub async fn join_native_internet_session(
     invite_code: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let peer_id = state.peer.read().await.peer_id();
+    let peer_id = state.peer.read().await.local_peer_id()
+        .ok_or_else(|| "Start the local peer service before joining an Internet invite.".to_owned())?;
     let session = crate::core::native_internet::NativeInternetSession::join(
         &peer_id,
         &invite_code,
         state.internet_events.clone(),
     ).await?;
-    let mut slot = state.internet_session.lock()
-        .map_err(|_| "Internet session state is poisoned.".to_owned())?;
-    if let Some(previous) = slot.replace(session) {
+    let previous = {
+        let mut slot = state.internet_session.lock()
+            .map_err(|_| "Internet session state is poisoned.".to_owned())?;
+        slot.replace(session)
+    };
+    if let Some(previous) = previous {
         let _ = previous.close().await;
     }
     Ok(())
