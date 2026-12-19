@@ -635,6 +635,33 @@ function App() {
 
   const handleStopPeer = () => {
     void runAction("peer-stop", async () => {
+      const activeInternetSession = internetSession.current;
+      internetSession.current = null;
+      try {
+        await activeInternetSession?.close();
+      } catch (error) {
+        addActivity(
+          "Internet session cleanup during peer stop: " + errorMessage(error),
+          "WARN",
+          undefined,
+          undefined,
+          "INTERNET",
+        );
+      }
+      setInternetState({
+        status: "CLOSED",
+        invite: null,
+        authenticationCode: null,
+        localConfirmed: false,
+        remoteConfirmed: false,
+        secure: false,
+        detail: "Internet session closed because the local peer was stopped.",
+        iceTransportPolicy: "all",
+        selectedRoute: "UNKNOWN",
+        localCandidateType: null,
+        remoteCandidateType: null,
+      });
+      setIncomingInternetFile(null);
       const snapshot = await window.p2p.peer.stop();
       setPeer(snapshot);
       setAutoNetworkMode(false);
@@ -1029,6 +1056,13 @@ function App() {
   };
 
   const createInternetSession = (): InternetPeerSessionController => {
+    if (
+      internetSession.current &&
+      (internetSession.current.snapshot().status === "CLOSED" ||
+        internetSession.current.snapshot().status === "FAILED")
+    ) {
+      internetSession.current = null;
+    }
     if (internetSession.current) {
       throw new Error(
         "Close the current Internet session before starting another one.",
@@ -1043,7 +1077,13 @@ function App() {
     setInternetProgress(null);
     setIncomingInternetFile(null);
     const callbacks = {
-      onState: setInternetState,
+      onState: (snapshot: InternetSessionSnapshot) => {
+        setInternetState(snapshot);
+        if (snapshot.status === "CLOSED" || snapshot.status === "FAILED") {
+          internetSession.current = null;
+          setIncomingInternetFile(null);
+        }
+      },
       onIncomingFile: setIncomingInternetFile,
       onProgress: (progress: InternetTransferProgress | null) => {
         setInternetProgress(progress);
@@ -1184,21 +1224,24 @@ function App() {
     void runAction("internet-close", async () => {
       const session = internetSession.current;
       internetSession.current = null;
-      await session?.close();
-      setInternetState({
-        status: "CLOSED",
-        invite: null,
-        authenticationCode: null,
-        localConfirmed: false,
-        remoteConfirmed: false,
-        secure: false,
-        detail: "Internet peer session closed.",
-        iceTransportPolicy: "all",
-        selectedRoute: "UNKNOWN",
-        localCandidateType: null,
-        remoteCandidateType: null,
-      });
-      setIncomingInternetFile(null);
+      try {
+        await session?.close();
+      } finally {
+        setInternetState({
+          status: "CLOSED",
+          invite: null,
+          authenticationCode: null,
+          localConfirmed: false,
+          remoteConfirmed: false,
+          secure: false,
+          detail: "Internet peer session closed.",
+          iceTransportPolicy: "all",
+          selectedRoute: "UNKNOWN",
+          localCandidateType: null,
+          remoteCandidateType: null,
+        });
+        setIncomingInternetFile(null);
+      }
     });
   };
 
