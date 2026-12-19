@@ -20,7 +20,7 @@ const MAX_HISTORY: usize = 100;
 pub enum TransferEvent {
     StatusChanged(TransferSnapshot),
     Progress { task_id: Uuid, received_bytes: i64, total_bytes: i64, completed_chunks: i64, total_chunks: i64, percent: f64 },
-    ActivityLogged { message: String, level: String },
+    ActivityLogged { id: Uuid, timestamp: String, category: String, message: String, level: String },
 }
 
 struct ManagedTask {
@@ -467,10 +467,10 @@ impl TransferManager {
         let mut tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
         tasks.insert(snapshot.task_id, ManagedTask { snapshot: snapshot.clone(), destination, handle: None, cancellation, events: self.events.clone(), created_at: Instant::now() });
         let _ = self.events.send(TransferEvent::StatusChanged(snapshot.clone()));
-        let _ = self.events.send(TransferEvent::ActivityLogged {
-            message: format!("Download queued: {}", snapshot.target_file_name),
-            level: "INFO".to_owned(),
-        });
+        let _ = self.events.send(activity_event(
+            format!("Download queued: {}", snapshot.target_file_name),
+            "INFO",
+        ));
         Ok(())
     }
 
@@ -478,10 +478,10 @@ impl TransferManager {
         let mut tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
         tasks.insert(snapshot.task_id, ManagedTask { snapshot: snapshot.clone(), destination, handle: None, cancellation, events: self.events.clone(), created_at: Instant::now() });
         let _ = self.events.send(TransferEvent::StatusChanged(snapshot.clone()));
-        let _ = self.events.send(TransferEvent::ActivityLogged {
-            message: format!("Resuming download: {}", snapshot.target_file_name),
-            level: "INFO".to_owned(),
-        });
+        let _ = self.events.send(activity_event(
+            format!("Resuming download: {}", snapshot.target_file_name),
+            "INFO",
+        ));
         Ok(())
     }
 
@@ -651,10 +651,7 @@ fn set_stopped_or_failed(
             } else {
                 format!("Transfer stopped: {}", task.snapshot.target_file_name)
             };
-            let _ = task.events.send(TransferEvent::ActivityLogged {
-                message,
-                level: level.to_owned(),
-            });
+            let _ = task.events.send(activity_event(message, level));
         }
     }
     if next_status == TransferStatus::Failed {
@@ -741,11 +738,22 @@ fn update_finished(
                 TransferStatus::Failed => (format!("Download failed: {}", task.snapshot.target_file_name), "ERROR"),
                 _ => return,
             };
-            let _ = task.events.send(TransferEvent::ActivityLogged {
-                message,
-                level: level.to_owned(),
-            });
+            let _ = task.events.send(activity_event(message, level));
         }
+    }
+}
+
+fn activity_event(message: String, level: &str) -> TransferEvent {
+    use time::format_description::well_known::Rfc3339;
+    let timestamp = time::OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_default();
+    TransferEvent::ActivityLogged {
+        id: Uuid::new_v4(),
+        timestamp,
+        category: "TRANSFER".to_owned(),
+        message,
+        level: level.to_owned(),
     }
 }
 
