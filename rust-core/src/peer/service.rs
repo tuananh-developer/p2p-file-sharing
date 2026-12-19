@@ -663,6 +663,15 @@ impl PeerService {
         remote_peer_id: Uuid,
         file_name: &str,
     ) -> Result<Value, PeerError> {
+        self.request_file_info_for_transfer(remote_peer_id, file_name, None).await
+    }
+
+    pub async fn request_file_info_for_transfer(
+        &self,
+        remote_peer_id: Uuid,
+        file_name: &str,
+        transfer_id: Option<Uuid>,
+    ) -> Result<Value, PeerError> {
         if !SharedDirectoryService::is_safe_file_name(file_name)
             || file_name.encode_utf16().count() > 255
         {
@@ -679,12 +688,12 @@ impl PeerService {
             .ok_or_else(|| {
                 PeerError::new("PEER_NOT_CONNECTED", "The requested peer is not connected.")
             })?;
+        let mut payload = json!({"fileName":file_name});
+        if let Some(transfer_id) = transfer_id {
+            payload["transferId"] = json!(transfer_id.to_string());
+        }
         connection
-            .send_request(
-                REQUEST_FILE_INFO,
-                Some(json!({"fileName":file_name})),
-                CONNECT_TIMEOUT,
-            )
+            .send_request(REQUEST_FILE_INFO, Some(payload), CONNECT_TIMEOUT)
             .await
     }
 
@@ -723,6 +732,26 @@ impl PeerService {
     where
         F: FnMut(&[u8]) -> Result<(), PeerError>,
     {
+        self.download_file_range_for_transfer_with_cancel(
+            remote_peer_id, file_name, file_size, sha256, offset, length, None, cancellation, on_chunk,
+        ).await
+    }
+
+    pub async fn download_file_range_for_transfer_with_cancel<F>(
+        &self,
+        remote_peer_id: Uuid,
+        file_name: &str,
+        file_size: i64,
+        sha256: &str,
+        offset: i64,
+        length: i64,
+        transfer_id: Option<Uuid>,
+        cancellation: watch::Receiver<bool>,
+        on_chunk: F,
+    ) -> Result<(), PeerError>
+    where
+        F: FnMut(&[u8]) -> Result<(), PeerError>,
+    {
         if !SharedDirectoryService::is_safe_file_name(file_name)
             || file_name.encode_utf16().count() > 255
         {
@@ -738,10 +767,21 @@ impl PeerService {
             .filter(|connection| !connection.is_closed())
             .ok_or_else(|| PeerError::new("PEER_NOT_CONNECTED", "The requested peer is not connected."))?;
         connection
-            .download_file_range_with_cancel(
-                file_name, file_size, sha256, offset, length, Duration::from_secs(30), cancellation, on_chunk,
+            .download_file_range_for_transfer_with_cancel(
+                file_name, file_size, sha256, offset, length, transfer_id, Duration::from_secs(30), cancellation, on_chunk,
             )
             .await
+    }
+
+    pub async fn cancel_upload_transfer(
+        &self,
+        remote_peer_id: Uuid,
+        transfer_id: Uuid,
+    ) -> Result<Value, PeerError> {
+        let connection = self.inner.active_connections.read().await.get(&remote_peer_id).cloned()
+            .filter(|connection| !connection.is_closed())
+            .ok_or_else(|| PeerError::new("PEER_NOT_CONNECTED", "The requested peer is not connected."))?;
+        connection.cancel_upload_transfer(transfer_id).await
     }
 
     pub async fn search_files(
