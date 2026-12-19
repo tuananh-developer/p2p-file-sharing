@@ -497,7 +497,7 @@ fn safe_file_name(name: &str) -> bool {
         && name != ".."
         && !name.contains("..")
         && !name.contains('/')
-        && !name.contains('\\\\')
+        && !name.contains('\\')
         && !name.chars().any(char::is_control)
         && name.encode_utf16().count() <= 255
 }
