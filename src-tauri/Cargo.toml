@@ -13,5 +13,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
-tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
+tokio = { version = "1", features = ["sync", "time", "rt", "macros", "net"] }
+time = { version = "0.3", features = ["formatting"] }
 uuid = { version = "1", features = ["serde", "v4"] }
