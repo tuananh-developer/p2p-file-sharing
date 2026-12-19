@@ -208,7 +208,12 @@ impl TransferManager {
             if remaining.is_zero() {
                 return Ok(false);
             }
-            let _ = tokio::time::timeout(remaining, self.cancel(id)).await;
+            match tokio::time::timeout(remaining, self.cancel(id)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) if error.code() == "TASK_ALREADY_FINISHED" => {}
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Ok(false),
+            }
         }
         Ok(self.active_task_ids()?.is_empty())
     }
@@ -267,6 +272,11 @@ impl TransferManager {
         Ok(())
     }
 
+    pub async fn shutdown(&self, timeout: Duration) -> Result<bool, TransferError> {
+        self.close()?;
+        self.pause_all_and_await(timeout).await
+    }
+
     fn ensure_can_start(&self, peer_ids: &[Uuid]) -> Result<(), TransferError> {
         if *self.closed.lock().map_err(|_| internal_error("Transfer manager state lock was poisoned."))? {
             return Err(TransferError::new("PEER_NOT_RUNNING", "The transfer service is shutting down."));
@@ -309,6 +319,23 @@ impl TransferManager {
     fn active_task_ids(&self) -> Result<Vec<Uuid>, TransferError> {
         let tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
         Ok(tasks.iter().filter(|(_, task)| !task.snapshot.status.is_terminal()).map(|(id, _)| *id).collect())
+    }
+
+    fn has_valid_manifest(&self, task_id: Uuid) -> Result<bool, TransferError> {
+        let directory = {
+            let tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
+            tasks.get(&task_id).map(|task| task.destination.clone())
+                .ok_or_else(|| TransferError::new("UNKNOWN_TASK", "No transfer task exists with this ID."))?
+        };
+        for entry in std::fs::read_dir(directory)
+            .map_err(|error| TransferError::with_cause("FILE_IO_ERROR", "Could not inspect paused transfer files.", error))? {
+            let entry = entry.map_err(|error| TransferError::with_cause("FILE_IO_ERROR", "Could not inspect a transfer file.", error))?;
+            if !entry.file_name().to_string_lossy().ends_with(".part.resume") { continue; }
+            if let Ok(manifest) = ResumeManifestStore::load_and_verify(&entry.path()) {
+                if manifest.task_id == task_id { return Ok(true); }
+            }
+        }
+        Ok(false)
     }
 
     fn cleanup_task_files(&self, task_id: Uuid) -> Result<(), TransferError> {
