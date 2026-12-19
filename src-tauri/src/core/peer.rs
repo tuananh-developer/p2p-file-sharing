@@ -2470,4 +2470,44 @@ mod tests {
         assert_eq!(uploads[0].status, "COMPLETED");
         assert_eq!(uploads[0].sent_bytes, 10);
     }
+
+    #[test]
+    fn upload_history_is_private_persistent_and_recovers_active_transfers() {
+        let directory = tempfile::tempdir().expect("temporary history directory");
+        let path = directory.path().join("upload-history.json");
+        let peer_id = Uuid::new_v4().to_string();
+        let snapshot = UploadTransferSnapshot {
+            transfer_id: Uuid::new_v4().to_string(),
+            peer_id: peer_id.clone(),
+            peer_name: "Remote device".to_owned(),
+            peer_host: "192.0.2.10".to_owned(),
+            file_name: "archive.zip".to_owned(),
+            sent_bytes: 1024,
+            total_bytes: 4096,
+            status: "TRANSFERRING".to_owned(),
+            detail: "Sending shared file to the connected peer.".to_owned(),
+            started_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+        };
+
+        let history = UploadTransferHistory::open(Some(path.clone()));
+        history.upsert(snapshot.clone());
+        drop(history);
+
+        let recovered = UploadTransferHistory::open(Some(path.clone()));
+        let items = recovered.list();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].transfer_id, snapshot.transfer_id);
+        assert_eq!(items[0].peer_id, peer_id);
+        assert_eq!(items[0].sent_bytes, 1024);
+        assert_eq!(items[0].status, "INTERRUPTED");
+        assert!(items[0].detail.contains("previous application session"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(directory.path()).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+    }
 }
