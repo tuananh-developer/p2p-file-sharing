@@ -206,7 +206,7 @@ test("Tauri bridge commands are implemented and registered by the Rust runtime",
 
   assert.deepEqual(missingRegistration, [], "every bridge invocation must be registered in generate_handler!");
   assert.deepEqual(missingImplementation, [], "every bridge invocation must have a #[tauri::command] Rust implementation");
-  assert.equal(bridgeCommands.size, 36, "update the parity audit when the public bridge contract changes");
+  assert.equal(bridgeCommands.size, 37, "update the parity audit when the public bridge contract changes");
 });
 
 
