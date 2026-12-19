@@ -1,0 +1,269 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tokio::task::JoinSet;
+use uuid::Uuid;
+
+use crate::peer::{PeerError, PeerService};
+
+use super::{
+    DEFAULT_CHUNK_BYTES, DestinationReservation, RangeScheduler, ResumeManifest,
+    ResumeManifestStore, TransferError,
+};
+
+const MAX_PARALLEL_RANGES: usize = 16;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TransferSource {
+    pub peer_id: Uuid,
+    pub file_size: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TransferResult {
+    pub task_id: Uuid,
+    pub source_peer_ids: Vec<Uuid>,
+    pub file_name: String,
+    pub target_path: PathBuf,
+    pub total_bytes: u64,
+    pub sha256: String,
+}
+
+/// Coordinates verified multi-source downloads on top of the peer range API.
+///
+/// The manager deliberately owns no desktop/UI state. Tauri can subscribe to
+/// its lifecycle in a later integration layer without coupling the core to it.
+#[derive(Clone)]
+pub struct TransferService {
+    peer: PeerService,
+}
+
+impl TransferService {
+    pub fn new(peer: PeerService) -> Self {
+        Self { peer }
+    }
+
+    /// Downloads a file from one or more connected peers that advertise the
+    /// exact same size and SHA-256. Conflicting source groups are rejected.
+    pub async fn download_from_peers(
+        &self,
+        candidate_peer_ids: &[Uuid],
+        file_name: &str,
+        destination_directory: &Path,
+    ) -> Result<TransferResult, TransferError> {
+        if candidate_peer_ids.is_empty() || candidate_peer_ids.len() > 16 || !safe_name(file_name) {
+            return Err(TransferError::new(
+                "INVALID_ARGUMENT",
+                "A safe filename and between 1 and 16 source peers are required.",
+            ));
+        }
+
+        let mut peers = candidate_peer_ids.to_vec();
+        peers.sort_by_key(|peer| peer.to_string());
+        peers.dedup();
+        if peers.is_empty() {
+            return Err(TransferError::new("INVALID_ARGUMENT", "At least one source peer is required."));
+        }
+
+        let mut groups: HashMap<(u64, String), Vec<Uuid>> = HashMap::new();
+        let mut last_error = None;
+        for peer_id in &peers {
+            match self.peer.request_file_info(*peer_id, file_name).await {
+                Ok(info) => {
+                    let size = info.get("size").and_then(Value::as_u64);
+                    let sha256 = info.get("sha256").and_then(Value::as_str);
+                    match (size, sha256) {
+                        (Some(size), Some(hash)) if valid_sha256(hash) => {
+                            groups.entry((size, hash.to_ascii_lowercase())).or_default().push(*peer_id);
+                        }
+                        _ => last_error = Some(TransferError::new(
+                            "INVALID_PEER_RESPONSE",
+                            "A source returned invalid file size or SHA-256 metadata.",
+                        )),
+                    }
+                }
+                Err(error) => last_error = Some(peer_error(error)),
+            }
+        }
+
+        let mut candidates: Vec<_> = groups.into_iter().collect();
+        candidates.sort_by(|left, right| right.1.len().cmp(&left.1.len()));
+        let Some(((total_bytes, sha256), source_peers)) = candidates.first().cloned() else {
+            return Err(last_error.unwrap_or_else(|| TransferError::new(
+                "FILE_NOT_FOUND",
+                "No connected source provides the requested file.",
+            )));
+        };
+        if candidates.get(1).is_some_and(|second| second.1.len() == source_peers.len()) {
+            return Err(TransferError::new(
+                "SOURCE_CONFLICT",
+                "Connected peers disagree about the file and no source group has a clear majority.",
+            ));
+        }
+
+        let task_id = Uuid::new_v4();
+        let mut destination = DestinationReservation::create(
+            destination_directory,
+            file_name,
+            total_bytes,
+            &sha256,
+        )?;
+        let part_path = destination.part_path().to_path_buf();
+        let manifest_path = ResumeManifestStore::manifest_path(&part_path);
+        let manifest = ResumeManifestStore::create(
+            task_id,
+            file_name,
+            file_name,
+            total_bytes,
+            &sha256,
+            DEFAULT_CHUNK_BYTES as u32,
+        )?;
+        ResumeManifestStore::save(&manifest_path, &manifest)?;
+
+        let mut scheduler = RangeScheduler::new(
+            total_bytes,
+            DEFAULT_CHUNK_BYTES as u64,
+            &source_peers,
+            [],
+        )?;
+        let destination = Arc::new(Mutex::new(destination));
+        let manifest = Arc::new(Mutex::new(manifest));
+        let mut running = JoinSet::new();
+
+        for range in scheduler.pending_ranges() {
+            let service = self.clone();
+            let destination = Arc::clone(&destination);
+            let manifest = Arc::clone(&manifest);
+            let peers_for_range = rotate_peers(&source_peers, range.peer_id);
+            let manifest_path = manifest_path.clone();
+            running.spawn(async move {
+                download_one_range(
+                    service,
+                    range,
+                    peers_for_range,
+                    destination,
+                    manifest,
+                    manifest_path,
+                ).await
+            });
+
+            if running.len() >= MAX_PARALLEL_RANGES {
+                collect_range_result(&mut running, &mut scheduler).await?;
+            }
+        }
+        while !running.is_empty() {
+            collect_range_result(&mut running, &mut scheduler).await?;
+        }
+
+        let destination = Arc::try_unwrap(destination)
+            .map_err(|_| TransferError::new("TRANSFER_INTERNAL", "Download workers did not release the destination."))?
+            .into_inner()
+            .map_err(|_| TransferError::new("TRANSFER_INTERNAL", "Destination lock was poisoned."))?;
+        let target_path = destination.finalize()?;
+        let _ = std::fs::remove_file(&manifest_path);
+
+        Ok(TransferResult {
+            task_id,
+            source_peer_ids: source_peers.clone(),
+            file_name: file_name.to_owned(),
+            target_path,
+            total_bytes,
+            sha256,
+        })
+    }
+}
+
+async fn collect_range_result(
+    running: &mut JoinSet<Result<usize, TransferError>>,
+    scheduler: &mut RangeScheduler,
+) -> Result<(), TransferError> {
+    let result = running.join_next().await
+        .ok_or_else(|| TransferError::new("TRANSFER_INTERNAL", "No transfer worker was running."))?
+        .map_err(|error| TransferError::with_cause("TRANSFER_WORKER_FAILED", "A transfer worker terminated unexpectedly.", error))??;
+    scheduler.mark_completed(result)?;
+    Ok(())
+}
+
+async fn download_one_range(
+    service: TransferService,
+    range: super::TransferRange,
+    peer_order: Vec<Uuid>,
+    destination: Arc<Mutex<DestinationReservation>>,
+    manifest: Arc<Mutex<ResumeManifest>>,
+    manifest_path: PathBuf,
+) -> Result<usize, TransferError> {
+    let mut last_error = None;
+    for peer_id in peer_order {
+        let mut bytes = Vec::with_capacity(range.length as usize);
+        let result = service.peer.download_file_range(
+            peer_id,
+            &manifest.lock().map_err(|_| TransferError::new("TRANSFER_INTERNAL", "Resume manifest lock was poisoned."))?.file_name,
+            manifest.lock().map_err(|_| TransferError::new("TRANSFER_INTERNAL", "Resume manifest lock was poisoned."))?.total_bytes as i64,
+            &manifest.lock().map_err(|_| TransferError::new("TRANSFER_INTERNAL", "Resume manifest lock was poisoned."))?.sha256,
+            range.offset as i64,
+            range.length as i64,
+            |chunk| {
+                bytes.extend_from_slice(chunk);
+                Ok(())
+            },
+        ).await;
+
+        match result {
+            Ok(()) if bytes.len() as u64 == range.length => {
+                let hash = hex::encode(Sha256::digest(&bytes));
+                {
+                    let mut output = destination.lock()
+                        .map_err(|_| TransferError::new("TRANSFER_INTERNAL", "Destination lock was poisoned."))?;
+                    output.write_range(range.offset, &bytes)?;
+                    output.sync()?;
+                }
+                {
+                    let mut state = manifest.lock()
+                        .map_err(|_| TransferError::new("TRANSFER_INTERNAL", "Resume manifest lock was poisoned."))?;
+                    state.chunk_hashes[range.index] = Some(hash);
+                    ResumeManifestStore::save(&manifest_path, &state)?;
+                }
+                return Ok(range.index);
+            }
+            Ok(()) => last_error = Some(TransferError::new(
+                "RANGE_LENGTH_MISMATCH",
+                "A source completed a range with an unexpected byte count.",
+            )),
+            Err(error) => last_error = Some(peer_error(error)),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| TransferError::new(
+        "PEER_NOT_CONNECTED",
+        "No eligible source could provide the requested range.",
+    )))
+}
+
+fn rotate_peers(peers: &[Uuid], first: Uuid) -> Vec<Uuid> {
+    let mut ordered = Vec::with_capacity(peers.len());
+    ordered.push(first);
+    ordered.extend(peers.iter().copied().filter(|peer| *peer != first));
+    ordered
+}
+
+fn peer_error(error: PeerError) -> TransferError {
+    TransferError::new(error.code(), error.to_string())
+}
+
+fn safe_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.chars().any(char::is_control)
+        && name.encode_utf16().count() <= 255
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
