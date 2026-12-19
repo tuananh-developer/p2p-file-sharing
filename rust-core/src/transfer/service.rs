@@ -119,6 +119,7 @@ impl TransferService {
         manifest_path: &Path,
         on_range_completed: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
         on_sources_selected: Arc<dyn Fn(Vec<Uuid>) + Send + Sync>,
+        on_target_selected: Arc<dyn Fn(String) + Send + Sync>,
         mut cancellation: watch::Receiver<bool>,
     ) -> Result<TransferResult, TransferError> {
         if candidate_peer_ids.is_empty() || candidate_peer_ids.len() > 16 {
@@ -273,7 +274,7 @@ impl TransferService {
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         self.download_from_peers_with_task_id_and_cancel(
             Uuid::new_v4(), candidate_peer_ids, file_name, destination_directory,
-            Arc::new(|_, _, _| {}), Arc::new(|_| {}), cancel_rx,
+            Arc::new(|_, _, _| {}), Arc::new(|_| {}), Arc::new(|_| {}), cancel_rx,
         ).await
     }
 
@@ -288,7 +289,7 @@ impl TransferService {
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         self.download_from_peers_with_task_id_and_cancel(
             task_id, candidate_peer_ids, file_name, destination_directory,
-            on_range_completed, Arc::new(|_| {}), cancel_rx,
+            on_range_completed, Arc::new(|_| {}), Arc::new(|_| {}), cancel_rx,
         ).await
     }
 
@@ -375,6 +376,7 @@ impl TransferService {
             total_bytes,
             &sha256,
         )?;
+        on_target_selected(target_file_name.clone());
         let part_path = destination.part_path().to_path_buf();
         let manifest_path = ResumeManifestStore::manifest_path(&part_path);
         let manifest = ResumeManifestStore::create(
