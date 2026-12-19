@@ -390,8 +390,10 @@ impl InternetFileStore {
         let mut state = self.receives.lock().map_err(|_| "Internet receive lock was poisoned.".to_owned())?;
         let Some(receive) = state.by_handle.remove(handle_id) else { return Ok(()); };
         state.by_transfer.remove(&receive.transfer_id);
+        let transfer_id = receive.transfer_id.clone();
+        drop(state);
         drop(receive);
-        let (part_path, manifest_path) = self.paths(&receive.transfer_id);
+        let (part_path, manifest_path) = self.paths(&transfer_id);
         remove_if_exists(&part_path)?;
         remove_if_exists(&manifest_path)?;
         Ok(())
@@ -411,25 +413,31 @@ impl InternetFileStore {
             .ok_or_else(|| "The incoming file handle is no longer available.".to_owned())?;
         state.by_transfer.remove(&receive.transfer_id);
         if expected_hash.to_ascii_lowercase() != receive.sha256 {
+            let transfer_id = receive.transfer_id.clone();
+            drop(state);
             drop(receive);
-            let (part_path, manifest_path) = self.paths(&receive.transfer_id);
+            let (part_path, manifest_path) = self.paths(&transfer_id);
             let _ = remove_if_exists(&part_path);
             let _ = remove_if_exists(&manifest_path);
             return Err("The expected SHA-256 does not match the accepted file offer.".to_owned());
         }
         if receive.next_offset != receive.size || receive.persisted_offset != receive.size {
+            let transfer_id = receive.transfer_id.clone();
             state.by_handle.insert(handle_id.to_owned(), receive);
-            state.by_transfer.insert(state.by_handle[handle_id].transfer_id.clone(), handle_id.to_owned());
+            state.by_transfer.insert(transfer_id, handle_id.to_owned());
             return Err("The incoming file is incomplete or its final checkpoint is not durable.".to_owned());
         }
         let actual_hash = hex::encode(receive.hash.clone().finalize());
         if actual_hash != receive.sha256 {
+            let transfer_id = receive.transfer_id.clone();
+            drop(state);
             drop(receive);
-            let (part_path, manifest_path) = self.paths(&receive.transfer_id);
+            let (part_path, manifest_path) = self.paths(&transfer_id);
             let _ = remove_if_exists(&part_path);
             let _ = remove_if_exists(&manifest_path);
             return Err("The received file failed SHA-256 verification.".to_owned());
         }
+        drop(state);
         let mut receive = receive;
         receive.file.sync_all().map_err(io_message)?;
         drop(receive.file);
