@@ -26,7 +26,7 @@ The Tauri runtime reports runtime=TAURI_IN_PROCESS. Rust Core is embedded in the
 
 ## Runtime parity audit
 
-The renderer-facing `window.p2p` contract is shared with the legacy Electron preload. The Tauri bridge maps all 37 native command invocations to Rust commands, and the bridge test checks that each invoked command is both implemented with `#[tauri::command]` and registered in `tauri::generate_handler!`. The resumable-download flow also checks for saved download folders before prompting the user.
+The renderer-facing `window.p2p` contract is shared with the legacy Electron preload. The Tauri bridge maps all 37 native command invocations to Rust commands, and the bridge test checks that each invoked command is both implemented with `#[tauri::command]` and registered in `tauri::generate_handler!`. The resumable-download flow preserves Electron's default prompting behavior: it checks saved download folders first, asks for one only when no saved destination exists, and resumes from the folder associated with the partial file.
 
 | Capability | Tauri/Rust implementation | Parity status |
 | --- | --- | --- |
