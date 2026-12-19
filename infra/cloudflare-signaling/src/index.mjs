@@ -249,8 +249,10 @@ export class RendezvousRoom {
           return this.leave(room, peer);
         });
       }
-      const room = await this.room();
+      let room = await this.room();
       await this.authorize(request, room, peer);
+      // Do not let unauthenticated requests extend an active room's lease.
+      room = await this.renewActiveRoom(room);
       if (action === "messages" && request.method === "GET") return this.poll(request, room, peer, url);
       if (action === "turn-credentials" && request.method === "POST") return json(200, await turnConfig(peer, this.env));
       throw new HttpError(405, "METHOD_NOT_ALLOWED", "HTTP method is not supported for this endpoint.");
@@ -290,21 +292,19 @@ export class RendezvousRoom {
       if (room) await this.expire();
       throw new HttpError(404, "ROOM_NOT_FOUND", "Rendezvous room does not exist or has expired.");
     }
+    return room;
+  }
 
-    // The bearer invite is intentionally short-lived, but an established
-    // DataChannel may carry a large file for hours. Once both peers have
-    // joined, their authenticated long-polls renew the rendezvous lease.
-    // A room with only its creator never gets this extension.
-    if (room.members.length === 2) {
-      const activeTtl = Number(this.env.ACTIVE_ROOM_TTL_MS ?? ACTIVE_ROOM_TTL);
-      const ttl = Number.isSafeInteger(activeTtl) && activeTtl > 0
-        ? activeTtl
-        : ACTIVE_ROOM_TTL;
-      if (room.expiresAt < Date.now() + ttl / 2) {
-        room.expiresAt = Date.now() + ttl;
-        await this.storage.put("room", room);
-        await this.storage.setAlarm(room.expiresAt);
-      }
+  async renewActiveRoom(room) {
+    if (room.members.length !== 2) return room;
+    const activeTtl = Number(this.env.ACTIVE_ROOM_TTL_MS ?? ACTIVE_ROOM_TTL);
+    const ttl = Number.isSafeInteger(activeTtl) && activeTtl > 0
+      ? activeTtl
+      : ACTIVE_ROOM_TTL;
+    if (room.expiresAt < Date.now() + ttl / 2) {
+      room.expiresAt = Date.now() + ttl;
+      await this.storage.put("room", room);
+      await this.storage.setAlarm(room.expiresAt);
     }
     return room;
   }
