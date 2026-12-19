@@ -15,7 +15,7 @@ pub struct AppHealth {
 pub fn app_health() -> AppHealth {
     AppHealth {
         shell: "tauri-2",
-        native_core: "migration-in-progress",
+        native_core: "rust-native",
         ready: true,
     }
 }
