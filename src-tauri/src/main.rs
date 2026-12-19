@@ -177,7 +177,7 @@ fn backend_restart() -> BackendStatusSnapshot {
 #[tauri::command(rename_all = "camelCase")]
 async fn peer_start(state: State<'_, AppState>, bind_address: Option<String>, port: i32) -> Result<PeerSnapshot, String> {
     let snapshot = state.peer.start_peer(bind_address.as_deref(), port).await.map_err(|error| error.to_string())?;
-    if let Err(error) = state.discovery.start(state.peer_id, state.peer.get_device_name(), port).await {
+    if let Err(error) = state.discovery.start(state.peer_id, state.peer.get_device_name(), snapshot.port).await {
         let _ = state.peer.stop_peer().await;
         return Err(error);
     }
