@@ -239,3 +239,48 @@ fn remaining_models_preserve_camel_case_field_names() {
         })
     );
 }
+
+#[test]
+fn explicit_null_source_peer_ids_deserialize_to_an_empty_list() {
+    let value = json!({
+        "taskId": "d2c2e4b3-7f11-4f82-a75a-86f4d1726b95",
+        "peerId": "d2c2e4b3-7f11-4f82-a75a-86f4d1726b95",
+        "fileName": "archive.zip",
+        "targetFileName": "archive.zip",
+        "status": "QUEUED",
+        "receivedBytes": 0,
+        "totalBytes": 4096,
+        "detail": "Download queued.",
+        "sourcePeerIds": null,
+        "totalChunks": 1,
+        "completedChunks": 0
+    });
+
+    let snapshot: TransferSnapshot =
+        serde_json::from_value(value).expect("deserialize null source peer list");
+    assert!(snapshot.source_peer_ids.is_empty());
+}
+
+#[test]
+fn java_compatibility_constructors_preserve_default_values() {
+    use p2p_core::model::RemotePeerSnapshot;
+
+    let peer = PeerSnapshot::with_plain_addresses(
+        test_peer_id(),
+        PeerStatus::Running,
+        "0.0.0.0",
+        37_611,
+        vec!["192.168.1.10".to_owned()],
+    );
+    assert!(peer.network_addresses.is_empty());
+
+    let remote = RemotePeerSnapshot::with_default_device_name(
+        test_peer_id(),
+        "192.168.1.20",
+        37_611,
+        ConnectionDirection::Incoming,
+        ConnectionStatus::Connected,
+        "2026-12-19T10:00:00Z",
+    );
+    assert_eq!(remote.device_name, "Device-d2c2e4b3");
+}
