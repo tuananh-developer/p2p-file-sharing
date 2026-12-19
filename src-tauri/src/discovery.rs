@@ -201,7 +201,7 @@ async fn handle_message(
     let Ok(peer_id) = Uuid::parse_str(&announcement.peer_id) else { return; };
     let now = Instant::now();
     let last_seen_at = OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_default();
-    let mut changed = false;
+    let changed;
     {
         let mut state = state.lock().await;
         let Some(identity) = state.identity.as_ref() else { return; };
