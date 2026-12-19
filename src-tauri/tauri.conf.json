@@ -31,6 +31,8 @@
       "deb",
       "rpm"
     ],
-    "icon": []
+    "icon": [
+      "icons/icon.png"
+    ]
   }
 }
