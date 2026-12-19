@@ -123,7 +123,7 @@ impl PeerConnection {
             .ok_or_else(|| PeerError::new("UNKNOWN_UPLOAD", "No outgoing upload exists with this ID."))?;
         {
             let status = session.status.lock().map_err(|_| PeerError::new("INTERNAL_ERROR", "Upload status lock was poisoned."))?;
-            if status != "TRANSFERRING" {
+            if status.as_str() != "TRANSFERRING" {
                 return Err(PeerError::new("UPLOAD_ALREADY_FINISHED", "The outgoing upload is no longer active."));
             }
         }
