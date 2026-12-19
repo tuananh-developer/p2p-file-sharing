@@ -11,7 +11,7 @@ use discovery::{DiscoveredPeerSnapshot, DiscoveryService};
 use internet_files::{InternetFileStore, InternetReceiveCompleteResult, InternetReceiveHandle, InternetReceiveWriteResult, InternetSharedFileHandle};
 use p2p_core::model::{
     FileSearchResponse, PeerSnapshot, RemoteFileSearchResult, RemotePeerSnapshot,
-    SecuritySnapshot, SharedDirectorySnapshot, SharedFileSnapshot, TransferSnapshot,
+    SecuritySnapshot, SharedDirectorySnapshot, SharedFileSnapshot,
     DownloadAccepted, ResumableDownloadSnapshot,
 };
 use p2p_core::peer::PeerService;
@@ -543,11 +543,17 @@ fn main() {
                     let history = state.history.clone();
                     tauri::async_runtime::block_on(async move {
                         let _ = internet.suspend_all();
-                        let _ = tauri::async_runtime::spawn_blocking(move || history.flush()).await;
                         internet.close_all_shared_files();
                         let _ = transfers.shutdown(Duration::from_secs(5)).await;
                         discovery.stop().await;
                         let _ = peer.stop_peer().await;
+                        let snapshots = transfers.list_transfers().unwrap_or_default().into_iter()
+                            .map(|snapshot| serde_json::to_value(snapshot).unwrap_or(Value::Null))
+                            .collect::<Vec<_>>();
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            let _ = history.list(snapshots);
+                            history.flush()
+                        }).await;
                     });
                 }
             }
