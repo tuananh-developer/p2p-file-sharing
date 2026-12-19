@@ -276,3 +276,35 @@ fn protocol_error_preserves_code_message_and_optional_cause() {
     );
     assert_eq!(error.cause_message(), Some("invalid UUID syntax"));
 }
+
+#[test]
+fn handshake_numeric_validation_matches_jackson_integer_conversion() {
+    let mut fractional_values = legacy_handshake();
+    fractional_values["protocolVersion"] = json!(1.9);
+    fractional_values["listeningPort"] = json!(37_611.8);
+    let parsed = PeerProtocol::parse_handshake(&fractional_values).unwrap();
+    assert_eq!(parsed.listening_port, 37_611);
+}
+
+#[test]
+fn handshake_text_validation_matches_java_is_blank_semantics() {
+    let mut java_control_whitespace = legacy_handshake();
+    java_control_whitespace["peerId"] = json!("\\u001c");
+    assert_eq!(
+        PeerProtocol::parse_handshake(&java_control_whitespace)
+            .unwrap_err()
+            .message(),
+        "Missing or invalid 'peerId'."
+    );
+
+    // Java Character.isWhitespace() deliberately does not classify NBSP as
+    // whitespace, so UUID parsing is attempted and produces the UUID error.
+    let mut non_breaking_space = legacy_handshake();
+    non_breaking_space["peerId"] = json!("\\u00a0");
+    assert_eq!(
+        PeerProtocol::parse_handshake(&non_breaking_space)
+            .unwrap_err()
+            .message(),
+        "Handshake contains an invalid peerId."
+    );
+}
