@@ -120,7 +120,7 @@ export function createTauriBridge(): P2PBridgeApi {
       writeReceivedChunk: (input) => {
         let binary = "";
         for (let index = 0; index < input.chunk.length; index += 1) {
-          binary += String.fromCharCode(input.chunk[index]);
+          binary += String.fromCharCode(input.chunk[index] ?? 0);
         }
         return invoke("internet_write_received_chunk", {
           handleId: input.handleId,
