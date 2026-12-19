@@ -61,9 +61,7 @@ public final class SharedDirectoryService {
 
             sharedDirectory = canonical;
             return snapshot();
-        } catch (AccessDeniedException exception) {
-            throw new PeerException("PERMISSION_DENIED", "The selected directory cannot be accessed.", exception);
-        } catch (SecurityException exception) {
+        } catch (AccessDeniedException | SecurityException exception) {
             throw new PeerException("PERMISSION_DENIED", "The selected directory cannot be accessed.", exception);
         } catch (IOException exception) {
             throw new PeerException("INVALID_DIRECTORY",
@@ -101,13 +99,11 @@ public final class SharedDirectoryService {
                     // A file can disappear or become inaccessible while the directory is scanned.
                 }
             }
-        } catch (AccessDeniedException exception) {
+        } catch (AccessDeniedException | SecurityException exception) {
             throw new PeerException("PERMISSION_DENIED", "The shared directory is no longer readable.", exception);
         } catch (DirectoryIteratorException exception) {
             throw new PeerException("SHARED_DIRECTORY_UNAVAILABLE",
                     "The shared directory changed or became unavailable while being listed.", exception);
-        } catch (SecurityException exception) {
-            throw new PeerException("PERMISSION_DENIED", "The shared directory is no longer readable.", exception);
         } catch (IOException exception) {
             throw new PeerException("SHARED_DIRECTORY_UNAVAILABLE",
                     "Could not list the shared directory.", exception);

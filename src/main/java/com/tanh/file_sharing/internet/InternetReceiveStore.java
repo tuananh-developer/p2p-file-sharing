@@ -1,12 +1,8 @@
 package com.tanh.file_sharing.internet;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
@@ -15,7 +11,6 @@ import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
-import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -23,6 +18,9 @@ import java.util.HexFormat;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 /**
  * Crash-safe staging for Internet DataChannel receives.
@@ -57,7 +55,8 @@ public final class InternetReceiveStore implements AutoCloseable {
         ensureDirectory();
         Path manifestPath = manifestPath(identity.transferId());
         ResumeManifest manifest = readManifest(manifestPath);
-        if (manifest == null) return 0;
+        if (manifest == null)
+            return 0;
         assertMatches(manifest, identity);
         Path partPath = partPath(identity.transferId());
         BasicFileInfo info = fileInfo(partPath);
@@ -151,7 +150,8 @@ public final class InternetReceiveStore implements AutoCloseable {
             try {
                 while (input.hasRemaining()) {
                     int written = receive.handle.write(input, position);
-                    if (written <= 0) throw new IOException("Could not write the incoming file chunk.");
+                    if (written <= 0)
+                        throw new IOException("Could not write the incoming file chunk.");
                     position += written;
                 }
             } catch (IOException error) {
@@ -231,9 +231,11 @@ public final class InternetReceiveStore implements AutoCloseable {
     }
 
     public void suspend(Receive receive) throws IOException {
-        if (receive == null) return;
+        if (receive == null)
+            return;
         synchronized (receive) {
-            if (receive.closed || !active.remove(receive.identity.transferId(), receive)) return;
+            if (receive.closed || !active.remove(receive.identity.transferId(), receive))
+                return;
             IOException failure = null;
             try {
                 if (receive.nextOffset > receive.persistedOffset) {
@@ -254,16 +256,20 @@ public final class InternetReceiveStore implements AutoCloseable {
                 try {
                     receive.handle.close();
                 } catch (IOException error) {
-                    if (failure == null) failure = error;
-                    else failure.addSuppressed(error);
+                    if (failure == null)
+                        failure = error;
+                    else
+                        failure.addSuppressed(error);
                 }
             }
-            if (failure != null) throw failure;
+            if (failure != null)
+                throw failure;
         }
     }
 
     public void abort(Receive receive) throws IOException {
-        if (receive == null) return;
+        if (receive == null)
+            return;
         synchronized (receive) {
             active.remove(receive.identity.transferId(), receive);
             if (!receive.closed) {
@@ -293,7 +299,8 @@ public final class InternetReceiveStore implements AutoCloseable {
     }
 
     private void ensureDirectory() throws IOException {
-        if (closed) throw new IOException("The Internet receive store is closed.");
+        if (closed)
+            throw new IOException("The Internet receive store is closed.");
         Files.createDirectories(directory);
         if (Files.isSymbolicLink(directory) || !Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException("The Internet receive store is not a regular private directory.");
@@ -314,9 +321,11 @@ public final class InternetReceiveStore implements AutoCloseable {
     }
 
     private ResumeManifest readManifest(Path path) throws IOException {
-        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return null;
+        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS))
+            return null;
         BasicFileInfo info = fileInfo(path);
-        if (info.size > MAX_MANIFEST_BYTES) throw new IOException("The transfer manifest is too large.");
+        if (info.size > MAX_MANIFEST_BYTES)
+            throw new IOException("The transfer manifest is too large.");
         byte[] bytes = Files.readAllBytes(path);
         JsonNode node = mapper.readTree(bytes);
         if (node == null || !node.isObject()
@@ -351,7 +360,8 @@ public final class InternetReceiveStore implements AutoCloseable {
         byte[] bytes = mapper.writeValueAsBytes(manifest);
         try (FileChannel output = createPrivateFile(temporary)) {
             ByteBuffer buffer = ByteBuffer.wrap(bytes);
-            while (buffer.hasRemaining()) output.write(buffer);
+            while (buffer.hasRemaining())
+                output.write(buffer);
             output.force(true);
         }
         try {
@@ -370,7 +380,8 @@ public final class InternetReceiveStore implements AutoCloseable {
 
     private static void validate(Identity identity) {
         if (identity == null || identity.transferId() == null ||
-                !identity.transferId().matches("(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")) {
+                !identity.transferId()
+                        .matches("(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")) {
             throw new IllegalArgumentException("transferId must be a UUID.");
         }
         if (identity.fileName() == null || identity.fileName().isBlank() ||
@@ -393,7 +404,8 @@ public final class InternetReceiveStore implements AutoCloseable {
                 !manifest.fileName().equals(identity.fileName()) ||
                 manifest.size() != identity.size() ||
                 !manifest.sha256().equalsIgnoreCase(identity.sha256())) {
-            throw new IOException("A saved partial transfer with this ID has different metadata; refusing to mix data.");
+            throw new IOException(
+                    "A saved partial transfer with this ID has different metadata; refusing to mix data.");
         }
     }
 
@@ -422,7 +434,8 @@ public final class InternetReceiveStore implements AutoCloseable {
             buffer.clear();
             buffer.limit((int) Math.min(buffer.capacity(), length - offset));
             int read = channel.read(buffer, offset);
-            if (read <= 0) throw new IOException("The saved partial transfer ended before its checkpoint.");
+            if (read <= 0)
+                throw new IOException("The saved partial transfer ended before its checkpoint.");
             digest.update(buffer.array(), 0, read);
             offset += read;
         }
@@ -430,21 +443,24 @@ public final class InternetReceiveStore implements AutoCloseable {
 
     private static void copyAndForce(Path sourcePath, Path targetPath, long expectedSize) throws IOException {
         try (FileChannel source = FileChannel.open(sourcePath,
-                    Set.<OpenOption>of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS));
-             FileChannel target = createPrivateFile(targetPath)) {
-            if (source.size() != expectedSize) throw new IOException("The staged file size changed before publish.");
+                Set.<OpenOption>of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS));
+                FileChannel target = createPrivateFile(targetPath)) {
+            if (source.size() != expectedSize)
+                throw new IOException("The staged file size changed before publish.");
             ByteBuffer buffer = ByteBuffer.allocate(1024 * 1024);
             long offset = 0;
             while (offset < expectedSize) {
                 buffer.clear();
                 buffer.limit((int) Math.min(buffer.capacity(), expectedSize - offset));
                 int read = source.read(buffer, offset);
-                if (read <= 0) throw new IOException("The staged file ended before its verified size.");
+                if (read <= 0)
+                    throw new IOException("The staged file ended before its verified size.");
                 buffer.flip();
                 long writePosition = offset;
                 while (buffer.hasRemaining()) {
                     int written = target.write(buffer, writePosition);
-                    if (written <= 0) throw new IOException("Could not write the final received file.");
+                    if (written <= 0)
+                        throw new IOException("Could not write the final received file.");
                     writePosition += written;
                 }
                 offset += read;
@@ -471,22 +487,31 @@ public final class InternetReceiveStore implements AutoCloseable {
 
     @Override
     public void close() {
-        if (closed) return;
+        if (closed)
+            return;
         suspendAll();
         closed = true;
     }
 
     public record Identity(String transferId, String fileName, long size, String sha256) {
         public Identity {
-            if (sha256 != null) sha256 = sha256.toLowerCase();
+            if (sha256 != null)
+                sha256 = sha256.toLowerCase();
         }
     }
 
-    public record WriteResult(long nextOffset, long committedOffset) {}
-    public record Completed(String fileName, long size, String sha256) {}
+    public record WriteResult(long nextOffset, long committedOffset) {
+    }
+
+    public record Completed(String fileName, long size, String sha256) {
+    }
+
     private record ResumeManifest(int version, String transferId, String fileName,
-                                  long size, String sha256, long receivedBytes) {}
-    private record BasicFileInfo(long size) {}
+            long size, String sha256, long receivedBytes) {
+    }
+
+    private record BasicFileInfo(long size) {
+    }
 
     public static final class Receive {
         private final Identity identity;
@@ -500,7 +525,7 @@ public final class InternetReceiveStore implements AutoCloseable {
         private boolean closed;
 
         private Receive(Identity identity, Path target, Path part, Path manifest,
-                        FileChannel handle, long nextOffset, long persistedOffset, MessageDigest digest) {
+                FileChannel handle, long nextOffset, long persistedOffset, MessageDigest digest) {
             this.identity = identity;
             this.target = target;
             this.part = part;
@@ -511,8 +536,16 @@ public final class InternetReceiveStore implements AutoCloseable {
             this.digest = digest;
         }
 
-        public Identity identity() { return identity; }
-        public long nextOffset() { return nextOffset; }
-        public long persistedOffset() { return persistedOffset; }
+        public Identity identity() {
+            return identity;
+        }
+
+        public long nextOffset() {
+            return nextOffset;
+        }
+
+        public long persistedOffset() {
+            return persistedOffset;
+        }
     }
 }

@@ -20,8 +20,7 @@ public final class FileSharingApplication {
                 "event", eventName,
                 "data", data == null ? java.util.Map.of() : data));
         PeerService peerService = new PeerService(objectMapper, events);
-        InternetWebRtcService internetWebRtcService =
-                new InternetWebRtcService(objectMapper, events, peerService);
+        InternetWebRtcService internetWebRtcService = new InternetWebRtcService(objectMapper, events, peerService);
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             internetWebRtcService.close();

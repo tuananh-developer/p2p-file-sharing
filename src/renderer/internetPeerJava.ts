@@ -7,7 +7,14 @@ export type IceTransportPolicyMode = "all" | "relay";
 export type IceSelectedRoute = "DIRECT" | "RELAY" | "UNKNOWN";
 
 export interface InternetSessionSnapshot {
-  status: "IDLE" | "SIGNALING" | "CONNECTING" | "VERIFYING" | "CONNECTED" | "CLOSED" | "FAILED";
+  status:
+    | "IDLE"
+    | "SIGNALING"
+    | "CONNECTING"
+    | "VERIFYING"
+    | "CONNECTED"
+    | "CLOSED"
+    | "FAILED";
   invite: string | null;
   authenticationCode: string | null;
   localConfirmed: boolean;
@@ -34,7 +41,13 @@ export interface InternetTransferProgress {
   direction: "SENDING" | "RECEIVING";
   transferredBytes: number;
   totalBytes: number;
-  status: "OFFERED" | "TRANSFERRING" | "COMPLETED" | "FAILED" | "CANCELLED" | "INTERRUPTED";
+  status:
+    | "OFFERED"
+    | "TRANSFERRING"
+    | "COMPLETED"
+    | "FAILED"
+    | "CANCELLED"
+    | "INTERRUPTED";
   detail: string;
 }
 
@@ -71,10 +84,20 @@ interface JavaPeerAdapter {
   }): Promise<unknown>;
   signal(input: { sessionId: string; message: string }): Promise<unknown>;
   setSafetyCode(input: { sessionId: string; code: string }): Promise<unknown>;
-  confirmSafetyCode(input: { sessionId: string; code: string }): Promise<unknown>;
+  confirmSafetyCode(input: {
+    sessionId: string;
+    code: string;
+  }): Promise<unknown>;
   sendFile(input: { sessionId: string; fileName: string }): Promise<unknown>;
-  acceptFile(input: { sessionId: string; transferId: string; fileName: string }): Promise<unknown>;
-  rejectFile(input: { sessionId: string; transferId: string }): Promise<unknown>;
+  acceptFile(input: {
+    sessionId: string;
+    transferId: string;
+    fileName: string;
+  }): Promise<unknown>;
+  rejectFile(input: {
+    sessionId: string;
+    transferId: string;
+  }): Promise<unknown>;
   cancelTransfer(input: { sessionId: string }): Promise<unknown>;
   closePeer(input: { sessionId: string }): Promise<unknown>;
   onEvent(listener: (event: BackendEvent) => void): () => void;
@@ -94,13 +117,18 @@ function normalizeUrl(value: string): string {
   } catch {
     throw new Error("Signaling URL must be a valid HTTPS URL.");
   }
-  const localHttp = url.protocol === "http:" &&
+  const localHttp =
+    url.protocol === "http:" &&
     (url.hostname === "localhost" || url.hostname === "127.0.0.1");
   if (url.protocol !== "https:" && !localHttp) {
-    throw new Error("Signaling URL must use HTTPS (HTTP is allowed only for localhost testing).");
+    throw new Error(
+      "Signaling URL must use HTTPS (HTTP is allowed only for localhost testing).",
+    );
   }
   if (url.username || url.password || url.search || url.hash) {
-    throw new Error("Signaling URL must not contain credentials, query parameters or a fragment.");
+    throw new Error(
+      "Signaling URL must not contain credentials, query parameters or a fragment.",
+    );
   }
   return url.origin + url.pathname.replace(/\/+$/, "");
 }
@@ -109,7 +137,10 @@ function encodeInvite(invite: Invite): string {
   const bytes = new TextEncoder().encode(JSON.stringify(invite));
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
-  return PREFIX + btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  return (
+    PREFIX +
+    btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "")
+  );
 }
 
 function decodeInvite(value: string): Invite {
@@ -117,26 +148,37 @@ function decodeInvite(value: string): Invite {
   if (!text.startsWith(PREFIX) || text.length > 4096) {
     throw new Error("Invite code is invalid or too long.");
   }
-  const encoded = text.slice(PREFIX.length).replace(/-/g, "+").replace(/_/g, "/");
+  const encoded = text
+    .slice(PREFIX.length)
+    .replace(/-/g, "+")
+    .replace(/_/g, "/");
   let raw: unknown;
   try {
-    const binary = atob(encoded + "=".repeat((4 - encoded.length % 4) % 4));
+    const binary = atob(encoded + "=".repeat((4 - (encoded.length % 4)) % 4));
     const bytes = Uint8Array.from(binary, (item) => item.charCodeAt(0));
     raw = JSON.parse(new TextDecoder().decode(bytes));
   } catch {
     throw new Error("Invite code could not be decoded.");
   }
-  if (!raw || typeof raw !== "object") throw new Error("Invite payload is invalid.");
+  if (!raw || typeof raw !== "object")
+    throw new Error("Invite payload is invalid.");
   const invite = raw as Partial<Invite>;
-  if (invite.version !== 1 ||
-      typeof invite.signalingUrl !== "string" ||
-      typeof invite.roomId !== "string" || !/^[A-Za-z0-9_-]{20,40}$/.test(invite.roomId) ||
-      typeof invite.roomSecret !== "string" || !/^[A-Za-z0-9_-]{40,64}$/.test(invite.roomSecret) ||
-      typeof invite.hostPeerId !== "string" || !/^[0-9a-f-]{36}$/i.test(invite.hostPeerId) ||
-      (invite.iceTransportPolicy !== undefined &&
-        invite.iceTransportPolicy !== "all" && invite.iceTransportPolicy !== "relay") ||
-      typeof invite.expiresAt !== "number" || !Number.isSafeInteger(invite.expiresAt) ||
-      invite.expiresAt <= Date.now()) {
+  if (
+    invite.version !== 1 ||
+    typeof invite.signalingUrl !== "string" ||
+    typeof invite.roomId !== "string" ||
+    !/^[A-Za-z0-9_-]{20,40}$/.test(invite.roomId) ||
+    typeof invite.roomSecret !== "string" ||
+    !/^[A-Za-z0-9_-]{40,64}$/.test(invite.roomSecret) ||
+    typeof invite.hostPeerId !== "string" ||
+    !/^[0-9a-f-]{36}$/i.test(invite.hostPeerId) ||
+    (invite.iceTransportPolicy !== undefined &&
+      invite.iceTransportPolicy !== "all" &&
+      invite.iceTransportPolicy !== "relay") ||
+    typeof invite.expiresAt !== "number" ||
+    !Number.isSafeInteger(invite.expiresAt) ||
+    invite.expiresAt <= Date.now()
+  ) {
     throw new Error("Invite code is malformed or expired.");
   }
   return {
@@ -146,7 +188,7 @@ function decodeInvite(value: string): Invite {
     roomSecret: invite.roomSecret,
     hostPeerId: invite.hostPeerId.toLowerCase(),
     expiresAt: invite.expiresAt,
-    iceTransportPolicy: invite.iceTransportPolicy ?? "all"
+    iceTransportPolicy: invite.iceTransportPolicy ?? "all",
   };
 }
 
@@ -156,9 +198,13 @@ function errorText(error: unknown): string {
 
 function parseFingerprint(sdp: string): string {
   const match = /^a=fingerprint:sha-256\s+([0-9a-f:]+)\s*$/im.exec(sdp);
-  if (!match?.[1]) throw new Error("Could not read the DTLS SHA-256 fingerprint from Java WebRTC SDP.");
+  if (!match?.[1])
+    throw new Error(
+      "Could not read the DTLS SHA-256 fingerprint from Java WebRTC SDP.",
+    );
   const value = match[1].replace(/:/g, "").toUpperCase();
-  if (!/^[0-9A-F]{64}$/.test(value)) throw new Error("The DTLS fingerprint is invalid.");
+  if (!/^[0-9A-F]{64}$/.test(value))
+    throw new Error("The DTLS fingerprint is invalid.");
   return value;
 }
 
@@ -166,7 +212,8 @@ async function safetyCode(first: string, second: string): Promise<string> {
   const data = new TextEncoder().encode([first, second].sort().join(":"));
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
   const digits = (new DataView(digest.buffer).getUint32(0, false) % 100_000_000)
-    .toString().padStart(8, "0");
+    .toString()
+    .padStart(8, "0");
   return digits.slice(0, 4) + "-" + digits.slice(4);
 }
 
@@ -214,32 +261,50 @@ export class InternetPeerSession {
   private safetyCodePromise: Promise<void> | null = null;
 
   constructor(peerId: string, files: JavaPeerAdapter, callbacks: Callbacks) {
-    if (!/^[0-9a-f-]{36}$/i.test(peerId)) throw new Error("Local peer ID is invalid.");
+    if (!/^[0-9a-f-]{36}$/i.test(peerId))
+      throw new Error("Local peer ID is invalid.");
     this.peerId = peerId.toLowerCase();
     this.files = files;
     this.callbacks = callbacks;
-    this.unsubscribe = this.files.onEvent((event) => this.handleBackendEvent(event));
+    this.unsubscribe = this.files.onEvent((event) =>
+      this.handleBackendEvent(event),
+    );
   }
 
   snapshot(): InternetSessionSnapshot {
     const secure = this.localConfirmed && this.remoteConfirmed;
     return {
-      status: this.closed ? "CLOSED" : secure ? "CONNECTED" : this.authCode ? "VERIFYING" :
-        this.connected ? "CONNECTING" : this.roomId ? "SIGNALING" : "IDLE",
+      status: this.closed
+        ? "CLOSED"
+        : secure
+          ? "CONNECTED"
+          : this.authCode
+            ? "VERIFYING"
+            : this.connected
+              ? "CONNECTING"
+              : this.roomId
+                ? "SIGNALING"
+                : "IDLE",
       invite: this.inviteCode,
       authenticationCode: this.authCode,
       localConfirmed: this.localConfirmed,
       remoteConfirmed: this.remoteConfirmed,
       secure,
-      detail: this.closed ? "Internet peer session closed." :
-        secure ? "Java WebRTC DTLS DataChannels verified by matching safety codes." :
-        this.authCode ? "Compare the safety code with the other person before confirming." :
-        this.connected ? "Java WebRTC transport connected; waiting for peer identity verification." :
-        this.roomId ? "Waiting for peer and ICE connectivity." : "No Internet peer session.",
+      detail: this.closed
+        ? "Internet peer session closed."
+        : secure
+          ? "Java WebRTC DTLS DataChannels verified by matching safety codes."
+          : this.authCode
+            ? "Compare the safety code with the other person before confirming."
+            : this.connected
+              ? "Java WebRTC transport connected; waiting for peer identity verification."
+              : this.roomId
+                ? "Waiting for peer and ICE connectivity."
+                : "No Internet peer session.",
       iceTransportPolicy: this.iceTransportPolicy,
       selectedRoute: this.selectedRoute,
       localCandidateType: this.localCandidateType,
-      remoteCandidateType: this.remoteCandidateType
+      remoteCandidateType: this.remoteCandidateType,
     };
   }
 
@@ -250,12 +315,16 @@ export class InternetPeerSession {
   private fail(error: unknown): void {
     const message = errorText(error);
     this.callbacks.onError(message);
-    this.callbacks.onState({ ...this.snapshot(), status: "FAILED", detail: message });
+    this.callbacks.onState({
+      ...this.snapshot(),
+      status: "FAILED",
+      detail: message,
+    });
   }
 
   async createInvite(
     signalingUrl: string,
-    iceTransportPolicy: IceTransportPolicyMode = "all"
+    iceTransportPolicy: IceTransportPolicyMode = "all",
   ): Promise<string> {
     this.assertFresh();
     this.iceTransportPolicy = iceTransportPolicy;
@@ -263,12 +332,19 @@ export class InternetPeerSession {
     this.publish();
     try {
       const room = await this.request<{
-        roomId: string; roomSecret: string; peerId: string; expiresAt: number;
-      }>("/v1/rooms", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ peerId: this.peerId })
-      }, false);
+        roomId: string;
+        roomSecret: string;
+        peerId: string;
+        expiresAt: number;
+      }>(
+        "/v1/rooms",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ peerId: this.peerId }),
+        },
+        false,
+      );
       this.roomId = room.roomId;
       this.roomSecret = room.roomSecret;
       this.inviteCode = encodeInvite({
@@ -278,7 +354,7 @@ export class InternetPeerSession {
         roomSecret: room.roomSecret,
         hostPeerId: this.peerId,
         expiresAt: room.expiresAt,
-        iceTransportPolicy: this.iceTransportPolicy
+        iceTransportPolicy: this.iceTransportPolicy,
       });
       await this.createJavaPeer(false);
       this.startPolling();
@@ -295,7 +371,8 @@ export class InternetPeerSession {
     this.assertFresh();
     try {
       const invite = decodeInvite(code);
-      if (invite.hostPeerId === this.peerId) throw new Error("You cannot join an invite created by this device.");
+      if (invite.hostPeerId === this.peerId)
+        throw new Error("You cannot join an invite created by this device.");
       this.serverUrl = invite.signalingUrl;
       this.roomId = invite.roomId;
       this.roomSecret = invite.roomSecret;
@@ -304,7 +381,7 @@ export class InternetPeerSession {
       await this.request("/v1/rooms/" + this.roomId + "/join", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ peerId: this.peerId })
+        body: JSON.stringify({ peerId: this.peerId }),
       });
       await this.createJavaPeer(true);
       this.startPolling();
@@ -316,12 +393,14 @@ export class InternetPeerSession {
   }
 
   private async createJavaPeer(polite: boolean): Promise<void> {
-    let iceServers: IceServerConfig[] = [{ urls: "stun:stun.l.google.com:19302" }];
+    let iceServers: IceServerConfig[] = [
+      { urls: "stun:stun.l.google.com:19302" },
+    ];
     let turnError: unknown = null;
     try {
       const config = await this.request<{ iceServers?: IceServerConfig[] }>(
         "/v1/rooms/" + this.roomId + "/turn-credentials",
-        { method: "POST" }
+        { method: "POST" },
       );
       if (Array.isArray(config.iceServers) && config.iceServers.length > 0) {
         iceServers = config.iceServers;
@@ -333,28 +412,35 @@ export class InternetPeerSession {
     if (!turnAvailable && this.iceTransportPolicy === "relay") {
       throw new Error(
         "Force TURN Relay was selected, but TURN is unavailable. Configure a reachable TURN server and valid credentials. " +
-        (turnError ? errorText(turnError) : "The signaling service did not return TURN URLs.")
+          (turnError
+            ? errorText(turnError)
+            : "The signaling service did not return TURN URLs."),
       );
     }
     if (!turnAvailable) {
       this.callbacks.onError(
         "TURN relay is unavailable; Java WebRTC will try direct ICE candidates only. " +
-        (turnError ? errorText(turnError) : "")
+          (turnError ? errorText(turnError) : ""),
       );
     }
     await this.files.createPeer({
       sessionId: this.sessionId,
       polite,
       iceTransportPolicy: this.iceTransportPolicy,
-      iceServers
+      iceServers,
     });
   }
 
   private assertFresh(): void {
-    if (this.closed || this.roomId) throw new Error("An Internet peer session is already active.");
+    if (this.closed || this.roomId)
+      throw new Error("An Internet peer session is already active.");
   }
 
-  private async request<T>(path: string, init: RequestInit = {}, authorized = true): Promise<T> {
+  private async request<T>(
+    path: string,
+    init: RequestInit = {},
+    authorized = true,
+  ): Promise<T> {
     const headers = new Headers(init.headers);
     if (authorized) {
       headers.set("authorization", "Bearer " + this.roomSecret);
@@ -365,28 +451,37 @@ export class InternetPeerSession {
       headers,
       cache: "no-store",
       credentials: "omit",
-      redirect: "error"
+      redirect: "error",
     });
-    const body = await response.json().catch(() => null) as
+    const body = (await response.json().catch(() => null)) as
       | { error?: { message?: string } }
-      | T | null;
+      | T
+      | null;
     if (!response.ok) {
       const errorBody = body as { error?: { message?: string } } | null;
-      throw new Error(errorBody?.error?.message ?? "Signaling server returned HTTP " + response.status + ".");
+      throw new Error(
+        errorBody?.error?.message ??
+          "Signaling server returned HTTP " + response.status + ".",
+      );
     }
-    if (!body || typeof body !== "object") throw new Error("Signaling server returned an invalid response.");
+    if (!body || typeof body !== "object")
+      throw new Error("Signaling server returned an invalid response.");
     return body as T;
   }
 
   private handleBackendEvent(event: BackendEvent): void {
-    if (!isRecord(event.data) || event.data.sessionId !== this.sessionId) return;
+    if (!isRecord(event.data) || event.data.sessionId !== this.sessionId)
+      return;
     const data = event.data;
     if (event.event === "internetSignal" && typeof data.message === "string") {
-      void this.handleLocalSignal(data.message).catch((error) => this.fail(error));
+      void this.handleLocalSignal(data.message).catch((error) =>
+        this.fail(error),
+      );
     } else if (event.event === "internetPeerState") {
       const state = typeof data.state === "string" ? data.state : "NEW";
       this.connected = state === "CONNECTED";
-      if (state === "FAILED") this.fail(new Error("Java WebRTC peer connection failed."));
+      if (state === "FAILED")
+        this.fail(new Error("Java WebRTC peer connection failed."));
       else this.publish();
     } else if (event.event === "internetControlChannelState") {
       this.controlChannelOpen = data.state === "OPEN";
@@ -399,8 +494,14 @@ export class InternetPeerSession {
       this.localConfirmed = true;
       this.publish();
     } else if (event.event === "internetIceStats") {
-      this.localCandidateType = typeof data.localCandidateType === "string" ? data.localCandidateType : null;
-      this.remoteCandidateType = typeof data.remoteCandidateType === "string" ? data.remoteCandidateType : null;
+      this.localCandidateType =
+        typeof data.localCandidateType === "string"
+          ? data.localCandidateType
+          : null;
+      this.remoteCandidateType =
+        typeof data.remoteCandidateType === "string"
+          ? data.remoteCandidateType
+          : null;
       if (data.selectedRoute === "DIRECT" || data.selectedRoute === "RELAY") {
         this.selectedRoute = data.selectedRoute;
       } else {
@@ -413,21 +514,38 @@ export class InternetPeerSession {
         fileName: String(data.fileName ?? ""),
         size: Number(data.size ?? 0),
         sha256: typeof data.sha256 === "string" ? data.sha256 : "",
-        resumeOffset: Number(data.resumeOffset ?? 0)
+        resumeOffset: Number(data.resumeOffset ?? 0),
       };
-      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(offer.transferId) ||
-          !offer.fileName || !Number.isSafeInteger(offer.size) ||
-          offer.size < 0 || offer.size > MAX_FILE_BYTES || !/^[0-9a-f]{64}$/i.test(offer.sha256) ||
-          !Number.isSafeInteger(offer.resumeOffset) || offer.resumeOffset < 0 || offer.resumeOffset > offer.size) {
-        this.callbacks.onError("Java WebRTC reported an invalid incoming file offer.");
+      if (
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+          offer.transferId,
+        ) ||
+        !offer.fileName ||
+        !Number.isSafeInteger(offer.size) ||
+        offer.size < 0 ||
+        offer.size > MAX_FILE_BYTES ||
+        !/^[0-9a-f]{64}$/i.test(offer.sha256) ||
+        !Number.isSafeInteger(offer.resumeOffset) ||
+        offer.resumeOffset < 0 ||
+        offer.resumeOffset > offer.size
+      ) {
+        this.callbacks.onError(
+          "Java WebRTC reported an invalid incoming file offer.",
+        );
         return;
       }
       this.incomingOffer = offer;
       this.callbacks.onIncomingFile(offer);
     } else if (event.event === "internetTransferProgress") {
       const status = data.status;
-      if (status === "OFFERED" || status === "TRANSFERRING" || status === "COMPLETED" ||
-          status === "FAILED" || status === "CANCELLED" || status === "INTERRUPTED") {
+      if (
+        status === "OFFERED" ||
+        status === "TRANSFERRING" ||
+        status === "COMPLETED" ||
+        status === "FAILED" ||
+        status === "CANCELLED" ||
+        status === "INTERRUPTED"
+      ) {
         this.callbacks.onProgress({
           transferId: String(data.transferId ?? ""),
           fileName: String(data.fileName ?? ""),
@@ -435,15 +553,25 @@ export class InternetPeerSession {
           transferredBytes: Number(data.transferredBytes ?? 0),
           totalBytes: Number(data.totalBytes ?? 0),
           status,
-          detail: String(data.detail ?? "")
+          detail: String(data.detail ?? ""),
         });
-        if (status === "COMPLETED" || status === "FAILED" || status === "CANCELLED" || status === "INTERRUPTED") {
+        if (
+          status === "COMPLETED" ||
+          status === "FAILED" ||
+          status === "CANCELLED" ||
+          status === "INTERRUPTED"
+        ) {
           this.incomingOffer = null;
           this.callbacks.onIncomingFile(null);
         }
       }
-    } else if (event.event === "internetError" || event.event === "internetRuntimeError") {
-      this.callbacks.onError(String(data.message ?? "Java WebRTC reported an unknown error."));
+    } else if (
+      event.event === "internetError" ||
+      event.event === "internetRuntimeError"
+    ) {
+      this.callbacks.onError(
+        String(data.message ?? "Java WebRTC reported an unknown error."),
+      );
     }
   }
 
@@ -454,7 +582,10 @@ export class InternetPeerSession {
     } catch {
       throw new Error("Java WebRTC produced an invalid signaling message.");
     }
-    if ((signal.type === "offer" || signal.type === "answer") && typeof signal.sdp === "string") {
+    if (
+      (signal.type === "offer" || signal.type === "answer") &&
+      typeof signal.sdp === "string"
+    ) {
       this.localFingerprint = parseFingerprint(signal.sdp);
       await this.updateSafetyCode();
       const type = signal.type;
@@ -470,7 +601,10 @@ export class InternetPeerSession {
     throw new Error("Java WebRTC produced an unsupported signaling message.");
   }
 
-  private queueSignal(type: string, payload: Record<string, unknown>): Promise<void> {
+  private queueSignal(
+    type: string,
+    payload: Record<string, unknown>,
+  ): Promise<void> {
     if (!this.remotePeerId) {
       this.pendingSignals.push(JSON.stringify({ type, payload }));
       return Promise.resolve();
@@ -478,12 +612,15 @@ export class InternetPeerSession {
     return this.enqueueSignal(type, payload);
   }
 
-  private enqueueSignal(type: string, payload: Record<string, unknown>): Promise<void> {
+  private enqueueSignal(
+    type: string,
+    payload: Record<string, unknown>,
+  ): Promise<void> {
     const send = async () => {
       await this.request("/v1/rooms/" + this.roomId + "/messages", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ toPeerId: this.remotePeerId, type, payload })
+        body: JSON.stringify({ toPeerId: this.remotePeerId, type, payload }),
       });
     };
     const pending = this.signalSendQueue.then(send);
@@ -495,7 +632,10 @@ export class InternetPeerSession {
     if (!this.remotePeerId || this.pendingSignals.length === 0) return;
     const queued = this.pendingSignals.splice(0);
     for (const value of queued) {
-      const item = JSON.parse(value) as { type: string; payload: Record<string, unknown> };
+      const item = JSON.parse(value) as {
+        type: string;
+        payload: Record<string, unknown>;
+      };
       await this.enqueueSignal(item.type, item.payload);
     }
   }
@@ -508,30 +648,43 @@ export class InternetPeerSession {
       while (!this.closed && !controller.signal.aborted) {
         try {
           const response = await fetch(
-            this.serverUrl + "/v1/rooms/" + this.roomId + "/messages?after=" + this.cursor + "&wait=20000",
+            this.serverUrl +
+              "/v1/rooms/" +
+              this.roomId +
+              "/messages?after=" +
+              this.cursor +
+              "&wait=20000",
             {
               headers: {
                 authorization: "Bearer " + this.roomSecret,
-                "x-peer-id": this.peerId
+                "x-peer-id": this.peerId,
               },
               cache: "no-store",
               credentials: "omit",
               redirect: "error",
-              signal: controller.signal
-            }
+              signal: controller.signal,
+            },
           );
-          const body = await response.json().catch(() => null) as
-            | { messages?: SignalMessage[]; error?: { message?: string } }
-            | null;
-          if (!response.ok) throw new Error(body?.error?.message ?? "Signaling poll failed (" + response.status + ").");
-          if (!body || !Array.isArray(body.messages)) throw new Error("Signaling poll response was invalid.");
+          const body = (await response.json().catch(() => null)) as {
+            messages?: SignalMessage[];
+            error?: { message?: string };
+          } | null;
+          if (!response.ok)
+            throw new Error(
+              body?.error?.message ??
+                "Signaling poll failed (" + response.status + ").",
+            );
+          if (!body || !Array.isArray(body.messages))
+            throw new Error("Signaling poll response was invalid.");
           for (const message of body.messages) {
             if (message.sequence > this.cursor) this.cursor = message.sequence;
             await this.handleSignal(message);
           }
         } catch (error) {
           if (controller.signal.aborted || this.closed) break;
-          this.callbacks.onError("Signaling connection interrupted: " + errorText(error));
+          this.callbacks.onError(
+            "Signaling connection interrupted: " + errorText(error),
+          );
           await new Promise((resolve) => window.setTimeout(resolve, 1_000));
         }
       }
@@ -539,7 +692,8 @@ export class InternetPeerSession {
   }
 
   private async handleSignal(message: SignalMessage): Promise<void> {
-    if (message.toPeerId !== this.peerId || message.fromPeerId === this.peerId) return;
+    if (message.toPeerId !== this.peerId || message.fromPeerId === this.peerId)
+      return;
     if (!this.remotePeerId) {
       this.remotePeerId = message.fromPeerId;
       await this.flushPendingSignals();
@@ -552,18 +706,27 @@ export class InternetPeerSession {
     }
     if (message.type === "offer" || message.type === "answer") {
       const sdp = message.payload.sdp;
-      if (typeof sdp !== "string") throw new Error("Received an invalid WebRTC SDP message.");
+      if (typeof sdp !== "string")
+        throw new Error("Received an invalid WebRTC SDP message.");
       this.remoteFingerprint = parseFingerprint(sdp);
       await this.updateSafetyCode();
-      await this.files.signal({ sessionId: this.sessionId, message: JSON.stringify({
-        type: message.type, sdp
-      }) });
+      await this.files.signal({
+        sessionId: this.sessionId,
+        message: JSON.stringify({
+          type: message.type,
+          sdp,
+        }),
+      });
       return;
     }
     if (message.type === "ice-candidate") {
       const candidate = message.payload.candidate;
-      const candidateMessage = candidate === null ? { candidate: "" } : candidate;
-      await this.files.signal({ sessionId: this.sessionId, message: JSON.stringify(candidateMessage) });
+      const candidateMessage =
+        candidate === null ? { candidate: "" } : candidate;
+      await this.files.signal({
+        sessionId: this.sessionId,
+        message: JSON.stringify(candidateMessage),
+      });
       return;
     }
     if (message.type === "hangup" || message.type === "peer-left") {
@@ -573,9 +736,18 @@ export class InternetPeerSession {
   }
 
   private async updateSafetyCode(): Promise<void> {
-    if (!this.localFingerprint || !this.remoteFingerprint || this.authCode || this.safetyCodePromise) return;
+    if (
+      !this.localFingerprint ||
+      !this.remoteFingerprint ||
+      this.authCode ||
+      this.safetyCodePromise
+    )
+      return;
     this.safetyCodePromise = (async () => {
-      const code = await safetyCode(this.localFingerprint as string, this.remoteFingerprint as string);
+      const code = await safetyCode(
+        this.localFingerprint as string,
+        this.remoteFingerprint as string,
+      );
       if (this.closed) return;
       this.authCode = code;
       await this.files.setSafetyCode({ sessionId: this.sessionId, code });
@@ -590,26 +762,35 @@ export class InternetPeerSession {
 
   async confirmSafetyCode(): Promise<void> {
     if (!this.authCode || !this.controlChannelOpen) {
-      throw new Error("The Java WebRTC connection is not ready for safety-code verification.");
+      throw new Error(
+        "The Java WebRTC connection is not ready for safety-code verification.",
+      );
     }
     if (this.localConfirmed) return;
-    await this.files.confirmSafetyCode({ sessionId: this.sessionId, code: this.authCode });
+    await this.files.confirmSafetyCode({
+      sessionId: this.sessionId,
+      code: this.authCode,
+    });
     this.localConfirmed = true;
     this.publish();
   }
 
   async sendFile(fileName: string): Promise<void> {
-    if (!this.isSecure()) throw new Error("Both devices must confirm the matching safety code first.");
+    if (!this.isSecure())
+      throw new Error(
+        "Both devices must confirm the matching safety code first.",
+      );
     await this.files.sendFile({ sessionId: this.sessionId, fileName });
   }
 
   async acceptIncomingFile(): Promise<boolean> {
     const offer = this.incomingOffer;
-    if (!offer || !this.isSecure()) throw new Error("There is no verified incoming file offer.");
+    if (!offer || !this.isSecure())
+      throw new Error("There is no verified incoming file offer.");
     const accepted = await this.files.acceptFile({
       sessionId: this.sessionId,
       transferId: offer.transferId,
-      fileName: offer.fileName
+      fileName: offer.fileName,
     });
     if (!accepted) return false;
     this.incomingOffer = null;
@@ -620,7 +801,10 @@ export class InternetPeerSession {
   async rejectIncomingFile(): Promise<void> {
     const offer = this.incomingOffer;
     if (!offer) return;
-    await this.files.rejectFile({ sessionId: this.sessionId, transferId: offer.transferId });
+    await this.files.rejectFile({
+      sessionId: this.sessionId,
+      transferId: offer.transferId,
+    });
     this.incomingOffer = null;
     this.callbacks.onIncomingFile(null);
   }
@@ -642,13 +826,21 @@ export class InternetPeerSession {
       await this.request("/v1/rooms/" + this.roomId + "/messages", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ toPeerId: this.remotePeerId, type: "hangup", payload: {} })
+        body: JSON.stringify({
+          toPeerId: this.remotePeerId,
+          type: "hangup",
+          payload: {},
+        }),
       }).catch(() => undefined);
     }
     if (this.roomId) {
-      await this.request("/v1/rooms/" + this.roomId + "/leave", { method: "POST" }).catch(() => undefined);
+      await this.request("/v1/rooms/" + this.roomId + "/leave", {
+        method: "POST",
+      }).catch(() => undefined);
     }
-    await this.files.closePeer({ sessionId: this.sessionId }).catch(() => undefined);
+    await this.files
+      .closePeer({ sessionId: this.sessionId })
+      .catch(() => undefined);
     this.unsubscribe?.();
     this.unsubscribe = null;
     this.callbacks.onIncomingFile(null);
