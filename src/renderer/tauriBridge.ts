@@ -15,7 +15,7 @@ function runtime(): TauriRuntime {
   return api;
 }
 
-function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+function invoke<T = any>(command: string, args?: Record<string, unknown>): Promise<T> {
   return runtime().core.invoke<T>(command, args);
 }
 
