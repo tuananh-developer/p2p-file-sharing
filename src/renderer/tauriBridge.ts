@@ -25,6 +25,8 @@ interface DownloadedFileSnapshot {
 }
 
 const transfers = new Map<string, TransferSnapshot>();
+const resumableDirectories = new Map<string, string>();
+let lastDownloadDirectory: string | null = null;
 const eventSubscribers = new Set<(event: BackendEvent) => void>();
 let nativeEventSetup: Promise<void> | null = null;
 
@@ -134,6 +136,7 @@ async function startDownload(
   const destinationDirectory = await pickDirectory("Choose the download folder");
   if (!destinationDirectory) return null;
 
+  lastDownloadDirectory = destinationDirectory;
   const taskId = crypto.randomUUID();
   const initial: TransferSnapshot = {
     taskId,
@@ -144,7 +147,7 @@ async function startDownload(
     receivedBytes: 0,
     totalBytes: 0,
     detail: candidates.length > 1
-      ? "Queued. Rust currently downloads from one verified source at a time and retries another candidate if needed."
+      ? "Queued for concurrent, integrity-checked ranges across matching LAN peers."
       : "Queued for a verified single-source download.",
     sourcePeerIds: candidates,
   };
@@ -286,9 +289,85 @@ export function installTauriBridge(): void {
         return cancelled;
       },
       list: async () => [...transfers.values()].sort((a, b) => b.taskId.localeCompare(a.taskId)),
-      listResumable: async (_promptForDirectory?: boolean): Promise<ResumableDownloadSnapshot[]> =>
-        unsupported("Resumable LAN downloads"),
-      resume: async (_taskId, _peerIds) => unsupported<DownloadAccepted>("Resumable LAN downloads"),
+      listResumable: async (promptForDirectory = true): Promise<ResumableDownloadSnapshot[] | null> => {
+        let destinationDirectory = lastDownloadDirectory;
+        if (promptForDirectory || !destinationDirectory) {
+          destinationDirectory = await pickDirectory("Choose the download folder to scan");
+          if (!destinationDirectory) return null;
+          lastDownloadDirectory = destinationDirectory;
+        }
+        const snapshots = await invoke<ResumableDownloadSnapshot[]>(
+          "list_resumable_peer_downloads",
+          { destinationDirectory },
+        );
+        for (const snapshot of snapshots) {
+          snapshot.destinationDir = destinationDirectory;
+          resumableDirectories.set(snapshot.taskId, destinationDirectory);
+        }
+        return snapshots;
+      },
+      resume: async (taskId, peerIds): Promise<DownloadAccepted> => {
+        const destinationDirectory = resumableDirectories.get(taskId);
+        if (!destinationDirectory) {
+          throw new Error("Scan the download folder for partial files before continuing this transfer.");
+        }
+        const snapshot = (await invoke<ResumableDownloadSnapshot[]>(
+          "list_resumable_peer_downloads",
+          { destinationDirectory },
+        )).find((item) => item.taskId === taskId);
+        if (!snapshot) {
+          throw new Error("The saved partial download is no longer available.");
+        }
+        const candidates = [...new Set(peerIds.filter((peerId) => peerId.trim()))];
+        const firstPeerId = candidates[0];
+        if (!firstPeerId) {
+          throw new Error("At least one connected source peer is required to resume.");
+        }
+        const initial: TransferSnapshot = {
+          taskId,
+          peerId: firstPeerId,
+          fileName: snapshot.fileName,
+          targetFileName: snapshot.targetFileName,
+          status: "QUEUED",
+          receivedBytes: snapshot.receivedBytes,
+          totalBytes: snapshot.totalBytes,
+          detail: "Revalidating saved ranges and source SHA-256 before resuming.",
+          sourcePeerIds: candidates,
+          totalChunks: snapshot.totalChunks,
+          completedChunks: snapshot.completedChunks,
+        };
+        updateTransfer(initial);
+        void invoke<DownloadedFileSnapshot>("resume_peer_download", {
+          taskId,
+          peerIds: candidates,
+          destinationDirectory,
+        }).then((downloaded) => {
+          updateTransfer({
+            ...initial,
+            peerId: downloaded.peerId,
+            fileName: downloaded.fileName,
+            targetFileName: downloaded.fileName,
+            status: "COMPLETED",
+            receivedBytes: downloaded.size,
+            totalBytes: downloaded.size,
+            detail: "SHA-256 verified. Resumed download saved to " + downloaded.path,
+            completedChunks: snapshot.totalChunks,
+          });
+          resumableDirectories.delete(taskId);
+        }).catch((error: unknown) => {
+          if (transfers.get(taskId)?.status === "CANCELLED") return;
+          updateTransfer({
+            ...initial,
+            status: "FAILED",
+            detail: errorText(error),
+          });
+        });
+        return {
+          taskId,
+          targetFileName: snapshot.targetFileName,
+          status: "QUEUED",
+        };
+      },
     },
     uploadTransfers: {
       list: async (): Promise<UploadTransferSnapshot[]> => [],

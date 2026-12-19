@@ -55,9 +55,9 @@ security properties:
    matching peers, cancellation, temporary-file staging, final SHA-256 verification
    and no-overwrite publication. The Tauri bridge queues and cancels downloads
    through Rust commands; Rust Core emits progress and terminal status events.
-5. **Transfer parity:** partially completed. Concurrent multi-source ranges and
-   download cancellation are implemented. Upload monitoring/cancellation, durable
-   range checkpoints and resume after restart remain pending.
+5. **Transfer parity:** partially completed. Concurrent multi-source ranges,
+   download cancellation, durable per-range checkpoints and resume after restart
+   are implemented. Upload monitoring/cancellation remain pending.
    The current multi-peer UI call tries candidates sequentially; it is not yet
    the previous concurrent multi-source algorithm.
 6. **Internet transport:** still pending. Port WebRTC DataChannel to Rust (including
@@ -89,14 +89,16 @@ Implemented in Rust:
   failover and no-overwrite publication.
 - Native download cancellation from the existing React transfer UI, including
   cancellation propagation to active remote range requests.
+- Crash-safe LAN download checkpoints with per-range SHA-256 validation,
+  partial-file discovery and resume from the existing Transfer Center UI.
 - React uses the same `window.p2p` contract in Electron and Tauri; Tauri routes
   implemented operations to the Rust Core.
 
 Not yet at feature parity:
 
 - Upload tracking and upload cancellation.
-- Durable per-range partial checkpoints and resume after restart. Failed or
-  cancelled LAN downloads currently remove their temporary staging file.
+- Real LAN interoperability, crash/restart resume testing and cross-platform
+  packaging still require manual validation.
 - Internet WebRTC DataChannel and Rust-owned Internet receive/send storage.
 - Cross-platform Windows/macOS build and real LAN/Internet interoperability.
 - Removal of Electron, Java, Gradle and Node-only runtime components.

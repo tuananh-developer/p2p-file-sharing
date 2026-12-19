@@ -137,6 +137,8 @@ pub fn run() {
             commands::download_peer_file,
             commands::download_peer_files,
             commands::cancel_peer_download,
+            commands::list_resumable_peer_downloads,
+            commands::resume_peer_download,
             commands::search_peer_files,
             commands::start_lan_discovery,
             commands::stop_lan_discovery,

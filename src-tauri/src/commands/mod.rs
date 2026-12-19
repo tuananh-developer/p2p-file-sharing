@@ -223,6 +223,38 @@ pub async fn cancel_peer_download(
 }
 
 #[tauri::command]
+pub async fn list_resumable_peer_downloads(
+    destination_directory: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::core::resume::ResumableDownloadSnapshot>, String> {
+    state
+        .peer
+        .read()
+        .await
+        .list_resumable_downloads(&destination_directory)
+}
+
+#[tauri::command]
+pub async fn resume_peer_download(
+    task_id: String,
+    peer_ids: Vec<String>,
+    destination_directory: String,
+    state: State<'_, AppState>,
+) -> Result<crate::core::peer::DownloadedFileSnapshot, String> {
+    state
+        .peer
+        .read()
+        .await
+        .resume_download_with_progress(
+            task_id,
+            peer_ids,
+            &destination_directory,
+            Some(state.transfer_events.clone()),
+        )
+        .await
+}
+
+#[tauri::command]
 pub async fn search_peer_files(
     keyword: String,
     state: State<'_, AppState>,

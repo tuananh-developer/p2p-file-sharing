@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     fs,
-    io::{Read, Seek, SeekFrom, Write},
+    io::Write,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     sync::Arc,
@@ -25,6 +25,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use uuid::Uuid;
 
 use crate::core::{
+    resume::{ResumableDownloadSnapshot, ResumableDownloadStore},
     protocol::{
         self, CLOSE_ACKNOWLEDGED, CLOSE_CONNECTION, FILE_CHUNK, FILE_END,
         PROTOCOL_VERSION, REQUEST, REQUEST_FILE,
@@ -628,6 +629,54 @@ impl PeerService {
         destination_directory: &str,
         progress_events: Option<broadcast::Sender<DownloadProgressSnapshot>>,
     ) -> Result<DownloadedFileSnapshot, String> {
+        self.download_files_with_progress_mode(
+            task_id,
+            peer_ids,
+            file_name,
+            destination_directory,
+            progress_events,
+            false,
+        )
+        .await
+    }
+
+    pub async fn resume_download_with_progress(
+        &self,
+        task_id: String,
+        peer_ids: Vec<String>,
+        destination_directory: &str,
+        progress_events: Option<broadcast::Sender<DownloadProgressSnapshot>>,
+    ) -> Result<DownloadedFileSnapshot, String> {
+        let store = ResumableDownloadStore::open_by_task_id(destination_directory, &task_id)?;
+        let file_name = store.file_name().to_owned();
+        drop(store);
+        self.download_files_with_progress_mode(
+            task_id,
+            peer_ids,
+            &file_name,
+            destination_directory,
+            progress_events,
+            true,
+        )
+        .await
+    }
+
+    pub fn list_resumable_downloads(
+        &self,
+        destination_directory: &str,
+    ) -> Result<Vec<ResumableDownloadSnapshot>, String> {
+        ResumableDownloadStore::list(destination_directory)
+    }
+
+    async fn download_files_with_progress_mode(
+        &self,
+        task_id: String,
+        peer_ids: Vec<String>,
+        file_name: &str,
+        destination_directory: &str,
+        progress_events: Option<broadcast::Sender<DownloadProgressSnapshot>>,
+        resume_existing: bool,
+    ) -> Result<DownloadedFileSnapshot, String> {
         Uuid::parse_str(&task_id).map_err(|_| "A valid transfer task ID is required.".to_owned())?;
         if !crate::core::shared_directory::is_safe_file_name(file_name) {
             return Err("The requested file name is invalid.".to_owned());
@@ -668,6 +717,7 @@ impl PeerService {
                 destination_directory.to_owned(),
                 progress_events,
                 cancel_receiver,
+                resume_existing,
             )
             .await;
 
@@ -697,6 +747,7 @@ impl PeerService {
         destination_directory: String,
         progress_events: Option<broadcast::Sender<DownloadProgressSnapshot>>,
         mut cancel: watch::Receiver<bool>,
+        resume_existing: bool,
     ) -> Result<DownloadedFileSnapshot, String> {
         let first_peer_id = candidates
             .first()
@@ -799,37 +850,43 @@ impl PeerService {
                 return Err("The download destination must be an existing directory.".to_owned());
             }
 
-            let final_path = destination.join(&file_name);
-            match fs::symlink_metadata(&final_path) {
-                Ok(_) => {
-                    return Err(
-                        "The destination file already exists; it will not be overwritten."
-                            .to_owned(),
-                    );
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => {
-                    return Err("The destination path cannot be inspected safely.".to_owned());
-                }
+            let mut resume_store = if resume_existing {
+                ResumableDownloadStore::open_by_task_id(
+                    &destination.to_string_lossy(),
+                    &task_id,
+                )?
+            } else {
+                ResumableDownloadStore::create(
+                    &destination.to_string_lossy(),
+                    &task_id,
+                    &file_name,
+                    &file_name,
+                    expected_size,
+                    &expected_sha256,
+                    MAX_FILE_RANGE_BYTES,
+                )?
+            };
+            if resume_store.file_name() != file_name
+                || resume_store.total_bytes() != expected_size
+                || !resume_store.sha256().eq_ignore_ascii_case(&expected_sha256)
+            {
+                return Err(
+                    "The connected peers do not have the exact file version saved for this partial download."
+                        .to_owned(),
+                );
+            }
+            let final_path = destination.join(resume_store.target_file_name());
+            if path_exists_for_download(&final_path)? {
+                return Err(
+                    "The original destination filename now exists; refusing to overwrite it."
+                        .to_owned(),
+                );
             }
 
-            let temporary = tempfile::NamedTempFile::new_in(&destination)
-                .map_err(|error| format!("Could not create a temporary download file: {error}"))?;
-            temporary
-                .as_file()
-                .set_len(expected_size)
-                .map_err(|error| format!("Could not reserve the download file: {error}"))?;
-            let output = Arc::new(Mutex::new(
-                temporary
-                    .reopen()
-                    .map_err(|error| format!("Could not open the temporary download file: {error}"))?,
-            ));
-
-            let total_chunks = expected_size / MAX_FILE_RANGE_BYTES
-                + u64::from(expected_size % MAX_FILE_RANGE_BYTES != 0);
-            if total_chunks > 1_000_000 {
-                return Err("The file requires too many ranges for this transfer.".to_owned());
-            }
+            let total_chunks = resume_store.total_chunks();
+            let pending_chunks = resume_store.pending_indices();
+            completed_bytes = resume_store.completed_bytes();
+            let output = Arc::new(Mutex::new(resume_store));
 
             publish_download_progress(
                 progress_events.as_ref(),
@@ -838,21 +895,23 @@ impl PeerService {
                 0,
                 expected_size,
                 format!(
-                    "Downloading {total_chunks} ranges from {} matching peer(s).",
+                    "Downloading {} remaining of {total_chunks} verified ranges from {} matching peer(s).",
+                    pending_chunks.len(),
                     sources.len()
                 ),
             );
 
-            let mut next_chunk = 0_u64;
+            let mut next_pending = 0_usize;
             let mut join_set = JoinSet::new();
-            while next_chunk < total_chunks || !join_set.is_empty() {
+            while next_pending < pending_chunks.len() || !join_set.is_empty() {
                 if *cancel.borrow() {
                     join_set.abort_all();
                     return Err("TRANSFER_CANCELLED: The download was cancelled.".to_owned());
                 }
 
-                while next_chunk < total_chunks && join_set.len() < MAX_PARALLEL_FILE_RANGES {
-                    let offset = next_chunk * MAX_FILE_RANGE_BYTES;
+                while next_pending < pending_chunks.len() && join_set.len() < MAX_PARALLEL_FILE_RANGES {
+                    let chunk_index = pending_chunks[next_pending];
+                    let offset = chunk_index * MAX_FILE_RANGE_BYTES;
                     let length = (expected_size - offset).min(MAX_FILE_RANGE_BYTES);
                     let range_context = RangeDownloadContext {
                         sources: sources.clone(),
@@ -860,11 +919,10 @@ impl PeerService {
                             file_name: file_name.clone(),
                             expected_size,
                             expected_sha256: expected_sha256.clone(),
-                            output: Arc::clone(&output),
+                            store: Arc::clone(&output),
                             cancel: cancel.clone(),
                         },
                     };
-                    let chunk_index = next_chunk;
 
                     join_set.spawn(async move {
                         download_range_with_failover(
@@ -875,7 +933,7 @@ impl PeerService {
                         )
                         .await
                     });
-                    next_chunk += 1;
+                    next_pending += 1;
                 }
 
                 let joined = tokio::select! {
@@ -926,43 +984,33 @@ impl PeerService {
                 "Verifying the assembled file with SHA-256.",
             );
 
+            if completed_bytes != expected_size
+                || output.lock().await.completed_chunks() != total_chunks
             {
-                let output_file = output.lock().await;
-                output_file
-                    .sync_all()
-                    .map_err(|error| format!("Could not flush downloaded file data: {error}"))?;
-            }
-            drop(output);
-
-            if completed_bytes != expected_size || temporary.as_file().metadata()
-                .map_err(|error| format!("Could not inspect the assembled download: {error}"))?
-                .len() != expected_size
-            {
-                return Err("Downloaded file size does not match the advertised source metadata.".to_owned());
+                return Err("The verified ranges do not cover the complete source file.".to_owned());
             }
 
-            let actual_sha256 = sha256_file_path(temporary.path())?;
-            if actual_sha256 != expected_sha256 {
-                return Err("The assembled file SHA-256 does not match the source metadata.".to_owned());
-            }
+            publish_download_progress(
+                progress_events.as_ref(),
+                &progress_context,
+                "VERIFYING",
+                completed_bytes,
+                expected_size,
+                "Verifying the assembled file with SHA-256.",
+            );
 
-            temporary
-                .persist_noclobber(&final_path)
-                .map_err(|error| {
-                    if error.error.kind() == std::io::ErrorKind::AlreadyExists {
-                        "The destination file appeared during download; it was not overwritten.".to_owned()
-                    } else {
-                        format!("Could not commit downloaded file: {}", error.error)
-                    }
-                })?;
+            let store = Arc::try_unwrap(output)
+                .map_err(|_| "The range workers did not release the partial download file.".to_owned())?
+                .into_inner();
+            let published_path = store.publish()?;
 
             completed_bytes = expected_size;
             Ok(DownloadedFileSnapshot {
                 peer_id: sources[0].peer_id.clone(),
                 file_name: file_name.clone(),
-                path: final_path.to_string_lossy().into_owned(),
+                path: published_path.to_string_lossy().into_owned(),
                 size: expected_size,
-                sha256: actual_sha256,
+                sha256: expected_sha256.clone(),
             })
         }
         .await;
@@ -1020,6 +1068,14 @@ impl PeerService {
         });
         errors.sort_by(|left, right| left.peer_id.cmp(&right.peer_id));
         PeerFileSearchResponse { results, errors }
+    }
+}
+
+fn path_exists_for_download(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err("The destination path cannot be inspected safely.".to_owned()),
     }
 }
 
@@ -1551,7 +1607,7 @@ struct RangeRequestContext {
     file_name: String,
     expected_size: u64,
     expected_sha256: String,
-    output: Arc<Mutex<fs::File>>,
+    store: Arc<Mutex<ResumableDownloadStore>>,
     cancel: watch::Receiver<bool>,
 }
 
@@ -1586,7 +1642,15 @@ async fn download_range_with_failover(
         )
         .await
         {
-            Ok(bytes) => return Ok(bytes),
+            Ok(bytes) => {
+                context
+                    .request
+                    .store
+                    .lock()
+                    .await
+                    .mark_range_complete(chunk_index)?;
+                return Ok(bytes);
+            },
             Err(error) if error.starts_with("TRANSFER_CANCELLED") => return Err(error),
             Err(error) => failures.push(format!("{}: {error}", source.peer_id)),
         }
@@ -1724,13 +1788,11 @@ async fn download_range_from_peer(
                     {
                         return Err("Peer sent an empty, oversized or out-of-range chunk.".to_owned());
                     }
-                    {
-                        let mut file = context.output.lock().await;
-                        file.seek(SeekFrom::Start(offset + received))
-                            .map_err(|error| format!("Could not seek in the temporary download: {error}"))?;
-                        file.write_all(&bytes)
-                            .map_err(|error| format!("Could not write downloaded range data: {error}"))?;
-                    }
+                    context
+                        .store
+                        .lock()
+                        .await
+                        .write_at(offset + received, &bytes)?;
                     received += bytes.len() as u64;
                     expected_sequence += 1;
                 }
@@ -1772,23 +1834,6 @@ async fn download_range_from_peer(
         let _ = peer.write_value(&protocol::cancel_transfer(&request_id)).await;
     }
     result
-}
-
-fn sha256_file_path(path: &Path) -> Result<String, String> {
-    let mut file = fs::File::open(path)
-        .map_err(|error| format!("Could not open the completed download for verification: {error}"))?;
-    let mut digest = Sha256::new();
-    let mut buffer = vec![0_u8; 256 * 1024];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|error| format!("Could not read the completed download for verification: {error}"))?;
-        if read == 0 {
-            break;
-        }
-        digest.update(&buffer[..read]);
-    }
-    Ok(format!("{:x}", digest.finalize()))
 }
 
 #[cfg(test)]
