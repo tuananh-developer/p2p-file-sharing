@@ -57,7 +57,7 @@ The Rust `transfer` module now contains the core download pipeline and task life
 - `TransferEvent`: serializable camelCase broadcast status, progress, and activity events for a future Tauri event bridge.
 - Selected source peer IDs are reflected in task snapshots and terminal remote status notifications distinguish selected and unused candidate peers.
 
-The peer protocol streams bounded 24 KiB chunks over authenticated TCP + TLS. Cancellation is cooperative: range readers send protocol cancellation frames, clean up pending request state, and are drained before the destination is released. Multi-source range concurrency is capped at 8 to match the Java implementation.
+The peer protocol streams bounded 24 KiB chunks over authenticated TCP + TLS. Requests carry the transfer task ID so the serving peer can track outgoing upload sessions, publish throttled byte-progress events, accept local upload cancellation, and apply the receiver's terminal transfer status. Upload sessions are marked interrupted when the peer connection closes. Cancellation is cooperative: range readers send protocol cancellation frames, clean up pending request state, and are drained before the destination is released. Multi-source range concurrency is capped at 8 to match the Java implementation.
 
 The desktop still uses the Java/Electron runtime. This crate-level transfer engine is not yet wired into Tauri commands or the existing UI.
 
