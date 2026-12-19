@@ -228,7 +228,7 @@ impl TransferManager {
             set_status(&self.tasks, task_id, TransferStatus::Cancelled, "Cancelled by user.");
             self.cleanup_task_files(task_id)?;
         }
-        self.snapshot(task_id)?
+        self.snapshot(task_id)
     }
 
     pub async fn cancel_all_and_await(&self, timeout: Duration) -> Result<bool, TransferError> {
