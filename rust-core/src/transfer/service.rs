@@ -337,11 +337,8 @@ impl TransferService {
                     }
                 }
                 Err(error) if error.code() == "TRANSFER_CANCELLED" => {
-                return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
-            }
-            Err(error) if error.code() == "TRANSFER_CANCELLED" => {
-                return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
-            }
+                    return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
+                }
             Err(error) => last_error = Some(peer_error(error)),
             }
         }
@@ -540,6 +537,12 @@ async fn download_one_range(
                 "RANGE_LENGTH_MISMATCH",
                 "A source completed a range with an unexpected byte count.",
             )),
+            Err(error) if error.code() == "TRANSFER_CANCELLED" => {
+                return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
+            }
+            Err(error) if error.code() == "FILE_IO_ERROR" => {
+                return Err(peer_error(error));
+            }
             Err(error) => last_error = Some(peer_error(error)),
         }
     }
