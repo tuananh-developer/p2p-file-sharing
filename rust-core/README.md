@@ -51,6 +51,7 @@ The first Rust transfer slice adds:
 - `TransferError`: stable transfer error codes, messages, and chained causes.
 - `ResumeManifestStore`: Java Properties-compatible manifest persistence, atomic replacement, per-range SHA-256 validation, corrupt-range invalidation, and symlink rejection.
 - `ResumeManifest`: task/source metadata and completed-range accounting.
+- `RangeScheduler`: deterministic multi-source range partitioning, completed-range exclusion, byte accounting, and retry reassignment when a source fails.
 
 This is not the complete Java `TransferService` port yet. The worker scheduler, TCP file-chunk streaming, multi-source range failover, cancellation/progress events, final integrity verification, and pause/resume orchestration are still pending.
 
