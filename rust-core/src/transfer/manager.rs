@@ -316,18 +316,39 @@ impl TransferManager {
     }
 
     pub async fn cancel_all_and_await(&self, timeout: Duration) -> Result<bool, TransferError> {
-        let ids = self.active_task_ids()?;
-        let started = Instant::now();
-        for id in ids {
-            let remaining = timeout.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                return Ok(false);
+        let (task_ids, pending) = {
+            let mut tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
+            let mut ids = Vec::new();
+            let mut pending = Vec::new();
+            for (id, task) in tasks.iter_mut() {
+                if task.snapshot.status.is_terminal() { continue; }
+                ids.push(*id);
+                task.snapshot.detail = "Cancellation requested because the local peer is stopping.".to_owned();
+                let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
+                pending.push((*id, task.handle.take(), task.cancellation.clone()));
             }
-            match tokio::time::timeout(remaining, self.cancel(id)).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) if error.code() == "TASK_ALREADY_FINISHED" => {}
-                Ok(Err(error)) => return Err(error),
-                Err(_) => return Ok(false),
+            (ids, pending)
+        };
+        for (_, _, cancellation) in &pending {
+            let _ = cancellation.send(true);
+        }
+
+        let deadline = Instant::now() + timeout;
+        for (_, handle, _) in pending {
+            if let Some(handle) = handle {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() || tokio::time::timeout(remaining, handle).await.is_err() {
+                    return Ok(false);
+                }
+            }
+        }
+        for task_id in task_ids {
+            let current = self.snapshot(task_id)?;
+            if current.status != TransferStatus::Completed && current.status != TransferStatus::Paused {
+                if !current.status.is_terminal() {
+                    set_status(&self.tasks, task_id, TransferStatus::Cancelled, "Cancelled because the local peer is stopping.");
+                }
+                self.cleanup_task_files(task_id)?;
             }
         }
         Ok(self.active_task_ids()?.is_empty())
@@ -349,9 +370,11 @@ impl TransferManager {
             }).collect::<Vec<_>>();
             (handles, ids)
         };
-        let deadline = Instant::now() + timeout;
-        for (cancellation, handle) in handles {
+        for (cancellation, _) in &handles {
             let _ = cancellation.send(true);
+        }
+        let deadline = Instant::now() + timeout;
+        for (_, handle) in handles {
             if let Some(handle) = handle {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() || tokio::time::timeout(remaining, handle).await.is_err() {
