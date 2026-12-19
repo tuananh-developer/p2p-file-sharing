@@ -144,6 +144,26 @@ impl PeerConnection {
         offset: i64,
         length: i64,
         timeout_duration: Duration,
+        on_chunk: F,
+    ) -> Result<(), PeerError>
+    where
+        F: FnMut(&[u8]) -> Result<(), PeerError>,
+    {
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        self.download_file_range_with_cancel(
+            file_name, file_size, sha256, offset, length, timeout_duration, cancel_rx, on_chunk,
+        ).await
+    }
+
+    pub async fn download_file_range_with_cancel<F>(
+        &self,
+        file_name: &str,
+        file_size: i64,
+        sha256: &str,
+        offset: i64,
+        length: i64,
+        timeout_duration: Duration,
+        mut cancellation: watch::Receiver<bool>,
         mut on_chunk: F,
     ) -> Result<(), PeerError>
     where
@@ -189,9 +209,17 @@ impl PeerConnection {
         }
 
         let result = async {
-            let response = timeout(timeout_duration, response_rx).await
-                .map_err(|_| PeerError::new("REQUEST_TIMEOUT", "The peer did not accept the file range in time."))?
-                .map_err(|_| PeerError::new("CONNECTION_CLOSED", "The peer disconnected before range metadata arrived."))??;
+            let response = tokio::select! {
+                changed = cancellation.changed() => {
+                    let _ = changed;
+                    return Err(PeerError::new("TRANSFER_CANCELLED", "The file range was cancelled."));
+                }
+                response = timeout(timeout_duration, response_rx) => {
+                    response
+                        .map_err(|_| PeerError::new("REQUEST_TIMEOUT", "The peer did not accept the file range in time."))?
+                        .map_err(|_| PeerError::new("CONNECTION_CLOSED", "The peer disconnected before range metadata arrived."))??
+                }
+            };
             let data = &response;
             if !data.is_object()
                 || data.get("fileName").and_then(Value::as_str) != Some(file_name)
@@ -206,9 +234,17 @@ impl PeerConnection {
             let mut received = 0_i64;
             let mut sequence = 0_i64;
             loop {
-                let frame = timeout(timeout_duration, frame_rx.recv()).await
-                    .map_err(|_| PeerError::new("TRANSFER_TIMEOUT", "No range data arrived before the transfer timed out."))?
-                    .ok_or_else(|| PeerError::new("CONNECTION_CLOSED", "The peer disconnected during the range transfer."))?;
+                let frame = tokio::select! {
+                    changed = cancellation.changed() => {
+                        let _ = changed;
+                        return Err(PeerError::new("TRANSFER_CANCELLED", "The file range was cancelled."));
+                    }
+                    frame = timeout(timeout_duration, frame_rx.recv()) => {
+                        frame
+                            .map_err(|_| PeerError::new("TRANSFER_TIMEOUT", "No range data arrived before the transfer timed out."))?
+                            .ok_or_else(|| PeerError::new("CONNECTION_CLOSED", "The peer disconnected during the range transfer."))?
+                    }
+                };
                 if frame.get("protocolVersion").and_then(Value::as_i64) != Some(1) {
                     return Err(PeerError::new("INVALID_PEER_RESPONSE", "The peer sent an unsupported transfer frame."));
                 }
