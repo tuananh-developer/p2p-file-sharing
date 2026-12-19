@@ -13,7 +13,7 @@ pub struct DestinationReservation {
     reservation_path: PathBuf,
     expected_bytes: u64,
     expected_sha256: String,
-    file: File,
+    file: Option<File>,
     finalized: bool,
 }
 
@@ -94,7 +94,7 @@ impl DestinationReservation {
         match result {
             Ok(file) => Ok(Self {
                 target_path, part_path, reservation_path, expected_bytes,
-                expected_sha256: expected_sha256.to_ascii_lowercase(), file, finalized: false,
+                expected_sha256: expected_sha256.to_ascii_lowercase(), file: Some(file), finalized: false,
             }),
             Err(error) => {
                 let _ = fs::remove_file(&reservation_path);
@@ -113,33 +113,42 @@ impl DestinationReservation {
         if end > self.expected_bytes {
             return Err(TransferError::new("INVALID_RANGE", "The downloaded range exceeds the target file."));
         }
-        self.file.seek(SeekFrom::Start(offset))
-            .and_then(|_| self.file.write_all(bytes))
+        let file = self.file.as_mut()
+            .ok_or_else(|| TransferError::new("TRANSFER_INTERNAL", "The destination file is already closed."))?;
+        file.seek(SeekFrom::Start(offset))
+            .and_then(|_| file.write_all(bytes))
             .map_err(|error| io_error("Could not write downloaded bytes.", error))
     }
 
     pub fn sync(&self) -> Result<(), TransferError> {
-        self.file.sync_all().map_err(|error| io_error("Could not flush downloaded bytes to disk.", error))
+        self.file.as_ref()
+            .ok_or_else(|| TransferError::new("TRANSFER_INTERNAL", "The destination file is already closed."))?
+            .sync_all()
+            .map_err(|error| io_error("Could not flush downloaded bytes to disk.", error))
     }
 
     /// Verify complete size and SHA-256, then publish atomically without replacement.
     pub fn finalize(mut self) -> Result<PathBuf, TransferError> {
         self.sync()?;
-        let metadata = self.file.metadata().map_err(|error| io_error("Could not inspect the partial download.", error))?;
+        let file = self.file.as_mut()
+            .ok_or_else(|| TransferError::new("TRANSFER_INTERNAL", "The destination file is already closed."))?;
+        let metadata = file.metadata().map_err(|error| io_error("Could not inspect the partial download.", error))?;
         if metadata.len() != self.expected_bytes {
             return Err(TransferError::new("FILE_SIZE_MISMATCH", "The downloaded file size does not match the source."));
         }
-        self.file.seek(SeekFrom::Start(0)).map_err(|error| io_error("Could not rewind the partial download.", error))?;
+        file.seek(SeekFrom::Start(0)).map_err(|error| io_error("Could not rewind the partial download.", error))?;
         let mut digest = Sha256::new();
         let mut buffer = [0_u8; 64 * 1024];
         loop {
-            let count = self.file.read(&mut buffer).map_err(|error| io_error("Could not verify the downloaded file.", error))?;
+            let count = file.read(&mut buffer).map_err(|error| io_error("Could not verify the downloaded file.", error))?;
             if count == 0 { break; }
             digest.update(&buffer[..count]);
         }
         if hex::encode(digest.finalize()) != self.expected_sha256 {
             return Err(TransferError::new("FILE_HASH_MISMATCH", "The downloaded file failed SHA-256 verification."));
         }
+        // Close the handle before unlinking the partial path (required on Windows).
+        drop(self.file.take());
         // hard_link is an atomic create-if-absent operation on the same filesystem.
         fs::hard_link(&self.part_path, &self.target_path).map_err(|error| {
             if error.kind() == io::ErrorKind::AlreadyExists {
@@ -162,7 +171,9 @@ impl Drop for DestinationReservation {
         let _ = fs::remove_file(&self.reservation_path);
         if !self.finalized {
             // Keep the partial file: it is the input to resumable-download recovery.
-            let _ = self.file.flush();
+            if let Some(file) = self.file.as_mut() {
+                let _ = file.flush();
+            }
         }
     }
 }
