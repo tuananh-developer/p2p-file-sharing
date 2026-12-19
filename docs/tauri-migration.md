@@ -18,7 +18,7 @@ The Tauri runtime reports runtime=TAURI_IN_PROCESS. Rust Core is embedded in the
 - Shared-directory selection and local/remote file listing/search.
 - TLS 1.3 trust/fingerprint commands.
 - LAN download, multi-source download, cancellation, resume, and resumable-file scanning.
-- Upload history and outgoing-upload cancellation.
+- Persistent outgoing-upload history, progress updates, cancellation, and restart recovery as `INTERRUPTED`.
 - Rust Internet file handles and receive staging: bounded chunk reads/writes, checkpoint persistence, SHA-256 validation, and collision-safe publication.
 - Renderer-side signaling and WebRTC DataChannel remain in src/renderer/internetPeer.ts; file access and receive persistence use the Rust adapter through window.p2p.internet.
 - Peer, discovery, upload, transfer status/progress, and activity events are forwarded through p2p:event.
@@ -36,6 +36,8 @@ The renderer-facing `window.p2p` contract is shared with the legacy Electron pre
 | Shared folders and file search | Rust sharing and peer commands | Code path present; two-device validation pending |
 | TLS trust | Rust TLS 1.3 fingerprint/trust commands | Code path present; trust/reconnect validation pending |
 | LAN transfers | Rust transfer manager, multi-source, cancel/resume, history | Code path present; fault/restart validation pending |
+| Upload history | Rust upload-history store persists status/progress and recovers active uploads as `INTERRUPTED` | Code path and unit tests present; restart validation pending |
+| Download locations | Tauri currently asks for a destination folder; the Electron recent-folder store is not yet ported | Known parity gap |
 | Internet transfers | Renderer WebRTC signaling/DataChannel with Rust file storage/checkpoint adapter | Not a full Rust transport port; WebKitGTK runtime validation pending |
 | Desktop packaging | Tauri Linux bundle targets configured | Linux native build and Windows/macOS packaging validation pending |
 
