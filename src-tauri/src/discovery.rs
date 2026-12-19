@@ -205,7 +205,7 @@ fn broadcast_targets() -> Vec<Ipv4Addr> {
                 if let Some(broadcast) = broadcast.filter(|value| !value.is_unspecified()) {
                     targets.insert(broadcast);
                 }
-            } else if interface.flags.contains(getifaddrs::InterfaceFlags::POINTOPOINT) {
+            } else if interface.flags.contains(getifaddrs::InterfaceFlags::POINTTOPOINT) {
                 if let Some(IpAddr::V4(destination)) = interface.address.associated_address() {
                     if !destination.is_unspecified() { targets.insert(destination); }
                 }
@@ -394,6 +394,18 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(service.list().await.len(), 1);
         service.stop().await;
+    }
+
+    #[test]
+    fn calculates_directed_broadcast_from_ipv4_netmask() {
+        assert_eq!(
+            broadcast_from_netmask(Ipv4Addr::new(192, 168, 1, 42), Ipv4Addr::new(255, 255, 255, 0)),
+            Ipv4Addr::new(192, 168, 1, 255),
+        );
+        assert_eq!(
+            broadcast_from_netmask(Ipv4Addr::new(10, 8, 4, 17), Ipv4Addr::new(255, 255, 0, 0)),
+            Ipv4Addr::new(10, 8, 255, 255),
+        );
     }
 
     #[test]
