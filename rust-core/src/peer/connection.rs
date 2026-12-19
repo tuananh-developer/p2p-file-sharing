@@ -376,7 +376,7 @@ impl PeerConnection {
         }
     }
 
-    async fn stream_file_range(&self, service: &PeerServiceInner, request_id: &str, payload: &Value) {
+    async fn stream_file_range(self: &Arc<Self>, service: &PeerServiceInner, request_id: &str, payload: &Value) {
         const MAX_RANGE_BYTES: i64 = 4 * 1024 * 1024;
         const CHUNK_BYTES: usize = 24 * 1024;
         let file_name = payload.get("fileName").and_then(Value::as_str);
@@ -384,6 +384,26 @@ impl PeerConnection {
         let sha256 = payload.get("sha256").and_then(Value::as_str);
         let offset = payload.get("offset").and_then(Value::as_i64);
         let length = payload.get("length").and_then(Value::as_i64);
+        let transfer_id_value = payload.get("transferId");
+        let transfer_id = match transfer_id_value {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) => match Uuid::parse_str(value) {
+                Ok(id) => Some(id),
+                Err(_) => {
+                    self.write_request_error(request_id, "INVALID_REQUEST", "A valid transfer ID is required.").await;
+                    return;
+                }
+            },
+            Some(_) => {
+                self.write_request_error(request_id, "INVALID_REQUEST", "A valid transfer ID is required.").await;
+                return;
+            }
+        };
+        let upload = if let Some(id) = transfer_id {
+            self.upload_transfers.lock().await.get(&id).cloned()
+        } else {
+            None
+        };
         let (Some(file_name), Some(size), Some(sha256), Some(offset), Some(length)) =
             (file_name, size, sha256, offset, length) else {
                 self.write_request_error(request_id, "INVALID_REQUEST", "A valid file range request is required.").await;
@@ -393,6 +413,10 @@ impl PeerConnection {
             || offset > size || length > size - offset
             || sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             self.write_request_error(request_id, "INVALID_REQUEST", "A valid file range request is required.").await;
+            return;
+        }
+        if upload.as_ref().is_some_and(|session| session.cancelled.load(Ordering::Acquire)) {
+            self.write_request_error(request_id, "TRANSFER_CANCELLED", "The upload was cancelled.").await;
             return;
         }
         let mut source = match service.open_shared_file_range(file_name, size) {
@@ -418,6 +442,11 @@ impl PeerConnection {
         self.outbound_transfers.lock().await.insert(request_id.to_owned(), Arc::clone(&cancelled));
         let writer = Arc::clone(&self.writer);
         let active_transfers = Arc::clone(&self.outbound_transfers);
+        let connection = Arc::clone(self);
+        let upload_for_task = upload.clone();
+        if let Some(transfer_id) = transfer_id {
+            self.outbound_transfer_ids.lock().await.insert(request_id.to_owned(), transfer_id);
+        }
         let request_id = request_id.to_owned();
         tokio::spawn(async move {
             let mut sent = 0_i64;
@@ -440,14 +469,19 @@ impl PeerConnection {
                 }
                 sent += read as i64;
                 sequence += 1;
+                connection.record_upload_progress(upload_for_task.as_ref(), read as u64);
             };
             active_transfers.lock().await.remove(&request_id);
+            connection.outbound_transfer_ids.lock().await.remove(&request_id);
             if outcome.is_ok() && source.current_size().ok() != Some(size) {
                 let _ = writer.write_json(&PeerProtocol::file_end(&request_id, false, sent, Some("FILE_CHANGED"), Some("The source file changed during range transfer."))).await;
             } else if let Err(error) = outcome {
                 let _ = writer.write_json(&PeerProtocol::file_end(&request_id, false, sent, Some(error.code()), Some(error.message()))).await;
             } else {
                 let _ = writer.write_json(&PeerProtocol::file_end(&request_id, true, sent, None, None)).await;
+                if let Some(session) = upload_for_task.as_ref() {
+                    connection.publish_upload_progress(session, true);
+                }
             }
         });
     }
@@ -510,6 +544,7 @@ impl PeerConnection {
             }
         }
 
+        self.interrupt_uploads().await;
         self.mark_closed();
         for cancelled in self.outbound_transfers.lock().await.values() { cancelled.store(true, Ordering::Release); }
         self.incoming_transfers.lock().await.clear();
@@ -530,7 +565,6 @@ impl PeerConnection {
 
     async fn begin_upload_transfer(
         &self,
-        service: &PeerServiceInner,
         payload: &Value,
         response: &Value,
     ) {
@@ -692,7 +726,7 @@ impl PeerConnection {
         }
     }
 
-    async fn process_remote_request(&self, service: &PeerServiceInner, frame: &ProtocolFrame) {
+    async fn process_remote_request(self: &Arc<Self>, service: &PeerServiceInner, frame: &ProtocolFrame) {
         let Some(request_id) = frame.get("requestId").and_then(Value::as_str) else {
             self.mark_closed();
             return;
@@ -736,7 +770,15 @@ impl PeerConnection {
             return;
         }
 
-        match service.handle_remote_request(operation, payload) {
+        let result = service.handle_remote_request(operation, payload);
+        if let Ok(data) = &result {
+            if operation == REQUEST_FILE_INFO {
+                self.begin_upload_transfer(payload, data).await;
+            } else if operation == TRANSFER_STATUS {
+                self.apply_remote_transfer_status(payload).await;
+            }
+        }
+        match result {
             Ok(data) => {
                 let response = PeerProtocol::success_response(request_id, Some(data));
                 let _ = self.writer.write_json(&response).await;
