@@ -131,3 +131,111 @@ fn connection_enums_use_the_existing_protocol_names() {
     assert_eq!(serde_json::to_string(&ConnectionDirection::Incoming).unwrap(), "\"INCOMING\"");
     assert_eq!(serde_json::to_string(&ConnectionStatus::Connected).unwrap(), "\"CONNECTED\"");
 }
+
+#[test]
+fn remaining_models_preserve_camel_case_field_names() {
+    use p2p_core::model::{
+        DownloadAccepted, RemoteFileSearchResult, RemotePeerSnapshot, ResumableDownloadSnapshot,
+        SecuritySnapshot, SharedFileSnapshot,
+    };
+
+    let peer_id = test_peer_id();
+    let remote_peer = RemotePeerSnapshot {
+        peer_id,
+        host: "192.168.1.20".to_owned(),
+        port: 37_611,
+        direction: ConnectionDirection::Incoming,
+        status: ConnectionStatus::Connected,
+        connected_at: "2026-12-19T10:00:00Z".to_owned(),
+        device_name: "desktop-b".to_owned(),
+    };
+    assert_eq!(
+        serde_json::to_value(remote_peer).unwrap(),
+        json!({
+            "peerId": peer_id,
+            "host": "192.168.1.20",
+            "port": 37611,
+            "direction": "INCOMING",
+            "status": "CONNECTED",
+            "connectedAt": "2026-12-19T10:00:00Z",
+            "deviceName": "desktop-b"
+        })
+    );
+
+    let security = SecuritySnapshot {
+        protocol: "TLSv1.3".to_owned(),
+        local_fingerprint: "aa:bb".to_owned(),
+        trusted_fingerprints: vec!["cc:dd".to_owned()],
+    };
+    assert_eq!(
+        serde_json::to_value(security).unwrap(),
+        json!({
+            "protocol": "TLSv1.3",
+            "localFingerprint": "aa:bb",
+            "trustedFingerprints": ["cc:dd"]
+        })
+    );
+
+    let shared_file = SharedFileSnapshot {
+        file_name: "report.pdf".to_owned(),
+        size: 1234,
+    };
+    assert_eq!(
+        serde_json::to_value(shared_file).unwrap(),
+        json!({"fileName": "report.pdf", "size": 1234})
+    );
+
+    let remote_file = RemoteFileSearchResult {
+        peer_id,
+        host: "192.168.1.20".to_owned(),
+        port: 37_611,
+        file_name: "report.pdf".to_owned(),
+        size: 1234,
+    };
+    assert_eq!(
+        serde_json::to_value(remote_file).unwrap(),
+        json!({
+            "peerId": peer_id,
+            "host": "192.168.1.20",
+            "port": 37611,
+            "fileName": "report.pdf",
+            "size": 1234
+        })
+    );
+
+    let accepted = DownloadAccepted {
+        task_id: peer_id,
+        target_file_name: "report (1).pdf".to_owned(),
+        status: TransferStatus::Queued,
+    };
+    assert_eq!(
+        serde_json::to_value(accepted).unwrap(),
+        json!({
+            "taskId": peer_id,
+            "targetFileName": "report (1).pdf",
+            "status": "QUEUED"
+        })
+    );
+
+    let resumable = ResumableDownloadSnapshot {
+        task_id: peer_id,
+        file_name: "report.pdf".to_owned(),
+        target_file_name: "report.pdf".to_owned(),
+        total_bytes: 4096,
+        received_bytes: 2048,
+        total_chunks: 1,
+        completed_chunks: 0,
+    };
+    assert_eq!(
+        serde_json::to_value(resumable).unwrap(),
+        json!({
+            "taskId": peer_id,
+            "fileName": "report.pdf",
+            "targetFileName": "report.pdf",
+            "totalBytes": 4096,
+            "receivedBytes": 2048,
+            "totalChunks": 1,
+            "completedChunks": 0
+        })
+    );
+}
