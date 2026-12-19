@@ -1108,16 +1108,11 @@ impl NativeInternetSession {
         if metadata.size > MAX_INTERNET_FILE_BYTES {
             return Err("The selected file exceeds the 50 GiB Internet transfer limit.".to_owned());
         }
-        let identity = format!(
-            "p2p-file-sharing-internet-resume-v1\\0{}\\0{}\\0{}",
-            metadata.file_name, metadata.size, metadata.sha256.to_ascii_lowercase()
+        let transfer_id = stable_transfer_id(
+            &metadata.file_name,
+            metadata.size,
+            &metadata.sha256,
         );
-        let digest = Sha256::digest(identity.as_bytes());
-        let mut uuid_bytes = [0_u8; 16];
-        uuid_bytes.copy_from_slice(&digest[..16]);
-        uuid_bytes[6] = (uuid_bytes[6] & 0x0f) | 0x40;
-        uuid_bytes[8] = (uuid_bytes[8] & 0x3f) | 0x80;
-        let transfer_id = Uuid::from_bytes(uuid_bytes).to_string();
         {
             let mut state = self.state.lock().await;
             if state.outgoing.is_some() || state.incoming.is_some() || state.incoming_offer.is_some() {
@@ -1512,6 +1507,21 @@ fn extract_dtls_fingerprint(sdp: &str) -> Option<String> {
         }
         Some(normalized)
     })
+}
+
+fn stable_transfer_id(file_name: &str, size: u64, sha256: &str) -> String {
+    let identity = format!(
+        "p2p-file-sharing-internet-resume-v1\\0{}\\0{}\\0{}",
+        file_name,
+        size,
+        sha256.to_ascii_lowercase(),
+    );
+    let digest = Sha256::digest(identity.as_bytes());
+    let mut uuid_bytes = [0_u8; 16];
+    uuid_bytes.copy_from_slice(&digest[..16]);
+    uuid_bytes[6] = (uuid_bytes[6] & 0x0f) | 0x40;
+    uuid_bytes[8] = (uuid_bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(uuid_bytes).to_string()
 }
 
 #[cfg(test)]
