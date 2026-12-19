@@ -39,7 +39,7 @@ Compatibility and safety behavior:
 
 - Failed directory selection leaves the previous valid selection unchanged.
 - Only readable regular files immediately inside the selected directory are published; child directories and symbolic links are excluded.
-- File names reject traversal, separators, control characters, whitespace-only names, and any occurrence of `..`; opening also enforces the Java 255 UTF-16-code-unit limit.
+- File names reject traversal, separators, ISO control characters, Java-whitespace-only names, and any occurrence of `..`; Java's non-breaking-space behavior is preserved, and opening also enforces the 255 UTF-16-code-unit limit.
 - Opening a full file computes SHA-256 and confirms the size did not change during hashing. Range opening skips the full hash and checks the expected size.
 - Final-component symlinks are not followed when opening file handles on Unix and Windows.
 

@@ -172,6 +172,9 @@ fn rejects_unsafe_file_names_using_the_java_contract() {
     assert!(!SharedDirectoryService::is_safe_file_name(""));
     assert!(!SharedDirectoryService::is_safe_file_name("   "));
     assert!(!SharedDirectoryService::is_safe_file_name("name\u{7f}.txt"));
+    assert!(!SharedDirectoryService::is_safe_file_name("\u{2003}"));
+    // Java Character.isWhitespace deliberately does not classify NBSP as blank.
+    assert!(SharedDirectoryService::is_safe_file_name("\u{00a0}"));
 }
 
 #[test]

@@ -26,7 +26,7 @@ impl SharedDirectoryService {
     /// Validates and selects a directory. A failed selection never replaces the
     /// previously valid directory.
     pub fn set_directory(&self, raw_path: &str) -> Result<SharedDirectorySnapshot, SharingError> {
-        if raw_path.chars().all(char::is_whitespace) {
+        if is_java_blank(raw_path) {
             return Err(SharingError::new(
                 "INVALID_DIRECTORY",
                 "A non-empty shared directory path is required.",
@@ -163,12 +163,10 @@ impl SharedDirectoryService {
             })?;
 
             // DirEntry::file_type() does not follow symbolic links.
-            let file_type = match entry.file_type() {
-                Ok(file_type) if file_type.is_file() => file_type,
+            match entry.file_type() {
+                Ok(file_type) if file_type.is_file() => {}
                 _ => continue,
-            };
-
-            let _ = file_type;
+            }
             let Some(file_name) = entry.file_name().to_str().map(str::to_owned) else {
                 // Non-UTF-8 names cannot be represented by the JSON protocol.
                 continue;
@@ -229,7 +227,7 @@ impl SharedDirectoryService {
     /// D-02 filename validation shared by local publication and remote metadata validation.
     /// Network peers may send names, never filesystem paths.
     pub fn is_safe_file_name(file_name: &str) -> bool {
-        if file_name.chars().all(char::is_whitespace)
+        if is_java_blank(file_name)
             || file_name == "."
             || file_name == ".."
             || file_name.contains("..")
@@ -239,7 +237,7 @@ impl SharedDirectoryService {
             return false;
         }
 
-        !file_name.chars().any(char::is_control)
+        !file_name.chars().any(is_iso_control)
     }
 
     fn open_file_internal(
@@ -362,6 +360,33 @@ fn normalize_lexically(path: &Path) -> PathBuf {
         }
     }
     normalized
+}
+
+/// Mirrors Java Character.isWhitespace(), excluding non-breaking spaces.
+fn is_java_whitespace(character: char) -> bool {
+    let code = character as u32;
+    matches!(
+        code,
+        0x0009..=0x000D
+            | 0x001C..=0x0020
+            | 0x1680
+            | 0x2000..=0x2006
+            | 0x2008..=0x200A
+            | 0x2028
+            | 0x2029
+            | 0x205F
+            | 0x3000
+    )
+}
+
+fn is_java_blank(value: &str) -> bool {
+    value.chars().all(is_java_whitespace)
+}
+
+/// Mirrors Character.isISOControl(), covering C0 and C1 control characters.
+fn is_iso_control(character: char) -> bool {
+    let code = character as u32;
+    code <= 0x1f || (0x7f..=0x9f).contains(&code)
 }
 
 fn file_unavailable() -> SharingError {
