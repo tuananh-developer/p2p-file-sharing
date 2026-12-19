@@ -18,7 +18,7 @@ use internet_files::{InternetFileStore, InternetReceiveCompleteResult, InternetR
 use p2p_core::model::{
     FileSearchResponse, PeerSnapshot, RemoteFileSearchResult, RemotePeerSnapshot,
     SecuritySnapshot, SharedDirectorySnapshot, SharedFileSnapshot, TransferSnapshot,
-    DownloadAccepted, ResumableDownloadSnapshot,
+    DownloadAccepted,
 };
 use p2p_core::peer::PeerService;
 use p2p_core::{TransferEvent, TransferManager, TransferService};
@@ -383,7 +383,7 @@ fn transfer_list_resumable(
     app: AppHandle,
     state: State<'_, AppState>,
     directory: Option<String>,
-) -> Result<Vec<ResumableDownloadSnapshot>, String> {
+) -> Result<Vec<Value>, String> {
     let directories = match directory {
         Some(requested) => {
             let selected = download_directory(&app, Some(requested))?;
