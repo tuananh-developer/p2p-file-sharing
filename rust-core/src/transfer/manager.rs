@@ -116,12 +116,12 @@ impl TransferManager {
             file_name: manifest.file_name.clone(),
             target_file_name: manifest.target_file_name.clone(),
             status: TransferStatus::Queued,
-            received_bytes: manifest.completed_bytes() as i64,
+            received_bytes: 0,
             total_bytes: manifest.total_bytes as i64,
             detail: "Resume queued; validating source metadata.".to_owned(),
             source_peer_ids: peer_ids.to_vec(),
             total_chunks: manifest.total_chunks() as i64,
-            completed_chunks: manifest.completed_chunks() as i64,
+            completed_chunks: 0,
         };
         self.insert_or_replace_task(snapshot, destination)?;
         let tasks = Arc::clone(&self.tasks);
@@ -214,16 +214,19 @@ impl TransferManager {
     }
 
     pub async fn pause_all_and_await(&self, timeout: Duration) -> Result<bool, TransferError> {
-        let handles = {
+        let (handles, task_ids) = {
             let mut tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
-            tasks.values_mut().filter_map(|task| {
+            let mut ids = Vec::new();
+            let handles = tasks.iter_mut().filter_map(|(id, task)| {
                 if task.snapshot.status.is_terminal() {
                     return None;
                 }
+                ids.push(*id);
                 task.snapshot.status = TransferStatus::Paused;
                 task.snapshot.detail = "Paused; verified ranges are available to resume.".to_owned();
                 task.handle.take()
-            }).collect::<Vec<_>>()
+            }).collect::<Vec<_>>();
+            (handles, ids)
         };
         let deadline = Instant::now() + timeout;
         for handle in handles {
@@ -231,6 +234,12 @@ impl TransferManager {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() || tokio::time::timeout(remaining, handle).await.is_err() {
                 return Ok(false);
+            }
+        }
+        for task_id in task_ids {
+            if !self.has_valid_manifest(task_id)? {
+                set_status(&self.tasks, task_id, TransferStatus::Cancelled,
+                    "Stopped before resumable metadata was saved.");
             }
         }
         Ok(true)
@@ -328,13 +337,15 @@ impl TransferManager {
 fn progress_callback(
     tasks: Arc<Mutex<HashMap<Uuid, ManagedTask>>>,
     task_id: Uuid,
-) -> Arc<dyn Fn(u64) + Send + Sync> {
-    Arc::new(move |bytes| {
+) -> Arc<dyn Fn(u64, u64, u64) + Send + Sync> {
+    Arc::new(move |bytes, total_bytes, completed_chunks| {
         if let Ok(mut tasks) = tasks.lock() {
             if let Some(task) = tasks.get_mut(&task_id) {
                 if task.snapshot.status.is_terminal() { return; }
                 task.snapshot.status = TransferStatus::Transferring;
-                task.snapshot.received_bytes = (task.snapshot.received_bytes as u64).saturating_add(bytes) as i64;
+                task.snapshot.received_bytes = (task.snapshot.received_bytes as u64).saturating_add(bytes).min(total_bytes) as i64;
+                task.snapshot.total_bytes = total_bytes as i64;
+                task.snapshot.completed_chunks = task.snapshot.completed_chunks.saturating_add(completed_chunks as i64);
                 task.snapshot.detail = "Receiving verified file ranges.".to_owned();
             }
         }
