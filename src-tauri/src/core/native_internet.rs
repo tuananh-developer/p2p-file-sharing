@@ -1320,20 +1320,54 @@ impl NativeInternetSession {
     }
 
     pub async fn close(&self) -> Result<(), String> {
-        let (signaling, peer, channel, remote) = {
+        let (signaling, peer, channel, remote, outgoing, incoming, offer) = {
             let mut state = self.state.lock().await;
             if state.closed { return Ok(()); }
             state.closed = true;
             state.snapshot.status = "CLOSED".to_owned();
             state.snapshot.secure = false;
             state.snapshot.detail = "Internet transfer session closed.".to_owned();
+            state.pending_chunk = None;
             (
                 state.signaling.clone(),
                 Arc::clone(&state.peer_connection),
                 state.channel.clone(),
                 state.remote_peer_id.clone(),
+                state.outgoing.take(),
+                state.incoming.take(),
+                state.incoming_offer.take(),
             )
         };
+        if let Some(transfer) = outgoing {
+            self.emit_transfer_progress(
+                &transfer.transfer_id, &transfer.file_name, "SENDING",
+                transfer.acknowledged_offset, transfer.size, "INTERRUPTED",
+                "Session closed before the outgoing transfer completed.",
+            );
+        }
+        if let Some(transfer) = incoming {
+            let store = self.receive_store.lock()
+                .map_err(|_| "Internet receive storage state is poisoned.".to_owned())?;
+            if let Some(store) = store.as_ref() {
+                store.suspend(&transfer.handle_id)?;
+            }
+            self.emit_transfer_progress(
+                &transfer.transfer_id, &transfer.file_name, "RECEIVING",
+                transfer.offset, transfer.size, "INTERRUPTED",
+                "Session closed. The durable partial download was kept for a later resume.",
+            );
+        }
+        if let Some(offer) = offer {
+            self.emit_transfer_progress(
+                &offer.transfer_id, &offer.file_name, "RECEIVING",
+                offer.resume_offset, offer.size, "INTERRUPTED",
+                "Session closed before the incoming file was accepted.",
+            );
+            let _ = self.events.send(NativeInternetEvent {
+                name: "internetIncomingFileOffer".to_owned(),
+                payload: Value::Null,
+            });
+        }
         if let (Some(remote), Some(channel)) = (remote.as_deref(), channel.as_ref()) {
             let _ = channel.send_text(r#"{"type":"hangup"}"#).await;
             let _ = signaling.send_message(remote, "hangup", json!({})).await;
@@ -1346,12 +1380,44 @@ impl NativeInternetSession {
     }
 
     async fn fail(&self, message: &str) {
-        {
+        let (outgoing, incoming, offer) = {
             let mut state = self.state.lock().await;
             if state.closed { return; }
             state.snapshot.status = "FAILED".to_owned();
             state.snapshot.secure = false;
             state.snapshot.detail = message.to_owned();
+            state.pending_chunk = None;
+            (state.outgoing.take(), state.incoming.take(), state.incoming_offer.take())
+        };
+        if let Some(transfer) = outgoing {
+            self.emit_transfer_progress(
+                &transfer.transfer_id, &transfer.file_name, "SENDING",
+                transfer.acknowledged_offset, transfer.size, "INTERRUPTED",
+                "The Internet connection failed before the transfer completed.",
+            );
+        }
+        if let Some(transfer) = incoming {
+            if let Ok(store) = self.receive_store.lock() {
+                if let Some(store) = store.as_ref() {
+                    let _ = store.suspend(&transfer.handle_id);
+                }
+            }
+            self.emit_transfer_progress(
+                &transfer.transfer_id, &transfer.file_name, "RECEIVING",
+                transfer.offset, transfer.size, "INTERRUPTED",
+                "The connection failed. The durable partial download was kept for a later resume.",
+            );
+        }
+        if let Some(offer) = offer {
+            self.emit_transfer_progress(
+                &offer.transfer_id, &offer.file_name, "RECEIVING",
+                offer.resume_offset, offer.size, "INTERRUPTED",
+                "The connection failed before the incoming file was accepted.",
+            );
+            let _ = self.events.send(NativeInternetEvent {
+                name: "internetIncomingFileOffer".to_owned(),
+                payload: Value::Null,
+            });
         }
         self.emit_error(message);
         self.emit_state().await;
