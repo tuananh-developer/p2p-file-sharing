@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use p2p_core::model::ConnectionStatus;
 use p2p_core::peer::{PeerSecurityContext, PeerService};
+use p2p_core::transfer::TransferService;
 use uuid::Uuid;
 
 struct TestDirectory(PathBuf);
@@ -162,6 +163,18 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
         .await
         .expect("stream a range spanning multiple file chunks");
     assert_eq!(received_large_range, large_payload[7_123..7_123 + 61 * 1024]);
+
+    let download_directory = temp.child("downloads");
+    fs::create_dir(&download_directory).unwrap();
+    let transfer = TransferService::new(second.clone());
+    let completed = transfer
+        .download_from_peers(&[first.peer_id()], "large.bin", &download_directory)
+        .await
+        .expect("orchestrate a verified download using peer ranges");
+    assert_eq!(completed.total_bytes, large_payload.len() as u64);
+    assert_eq!(fs::read(&completed.target_path).unwrap(), large_payload);
+    assert!(!download_directory.join("large.bin.part").exists());
+    assert!(!download_directory.join("large.bin.part.resume").exists());
 
     let search = second
         .search_files(Some("REPORT"), None)
