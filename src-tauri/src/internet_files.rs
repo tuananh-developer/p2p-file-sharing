@@ -370,6 +370,7 @@ impl InternetFileStore {
         let mut state = self.receives.lock().map_err(|_| "Internet receive lock was poisoned.".to_owned())?;
         let Some(mut receive) = state.by_handle.remove(handle_id) else { return Ok(()); };
         state.by_transfer.remove(&receive.transfer_id);
+        drop(state);
         if receive.next_offset > receive.persisted_offset {
             receive.file.sync_all().map_err(io_message)?;
             self.save_manifest(&receive.manifest_path, &ResumeManifest {
@@ -547,8 +548,24 @@ impl InternetFileStore {
         file.sync_all().map_err(io_message)?;
         drop(file);
         #[cfg(windows)]
-        if path.exists() { fs::remove_file(path).map_err(io_message)?; }
-        fs::rename(&temporary, path).map_err(io_message)
+        {
+            if path.exists() {
+                let backup = path.with_extension(format!("{}.bak", Uuid::new_v4()));
+                fs::rename(path, &backup).map_err(io_message)?;
+                if let Err(error) = fs::rename(&temporary, path) {
+                    let _ = fs::rename(&backup, path);
+                    let _ = remove_if_exists(&temporary);
+                    return Err(io_message(error));
+                }
+                let _ = remove_if_exists(&backup);
+                return Ok(());
+            }
+        }
+        if let Err(error) = fs::rename(&temporary, path) {
+            let _ = remove_if_exists(&temporary);
+            return Err(io_message(error));
+        }
+        Ok(())
     }
 }
 
@@ -613,6 +630,7 @@ fn open_no_follow(path: &Path, read: bool, write: bool, create_new: bool) -> std
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW);
+        if create_new { options.mode(0o600); }
     }
     options.open(path)
 }
