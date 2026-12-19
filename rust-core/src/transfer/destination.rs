@@ -369,6 +369,20 @@ mod tests {
     }
 
     #[test]
+    fn discard_removes_partial_file_and_reservation() {
+        let directory = temp_dir();
+        let bytes = b"unresumable partial";
+        let hash = hex::encode(Sha256::digest(bytes));
+        let mut target = DestinationReservation::create(&directory, "discard.bin", bytes.len() as u64, &hash).unwrap();
+        target.write_range(0, bytes).unwrap();
+        target.discard().unwrap();
+        assert!(!directory.join("discard.bin.part").exists());
+        assert!(!directory.join(".discard.bin.reserve").exists());
+        assert!(!directory.join("discard.bin").exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn refuses_to_overwrite_existing_destination() {
         let directory = temp_dir();
         fs::write(directory.join("result.bin"), b"keep").unwrap();
