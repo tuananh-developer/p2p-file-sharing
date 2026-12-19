@@ -16,6 +16,7 @@ pub struct AppState {
     pub device_name: RwLock<String>,
     pub discovery_events: broadcast::Sender<DiscoveryEvent>,
     pub transfer_events: broadcast::Sender<core::peer::DownloadProgressSnapshot>,
+    pub upload_events: broadcast::Sender<core::peer::UploadTransferSnapshot>,
 }
 
 impl Default for AppState {
@@ -30,9 +31,11 @@ impl Default for AppState {
             })
             .unwrap_or_default();
         let shared_directory = Arc::new(RwLock::new(shared_directory_service));
+        let peer_service = core::peer::PeerService::new(Arc::clone(&shared_directory));
+        let upload_events = peer_service.upload_event_sender();
         Self {
             discovery: Mutex::new(core::discovery::PeerDiscoveryService::default()),
-            peer: RwLock::new(core::peer::PeerService::new(Arc::clone(&shared_directory))),
+            peer: RwLock::new(peer_service),
             shared_directory,
             security: StdMutex::new(None),
             device_name: RwLock::new(
@@ -48,6 +51,7 @@ impl Default for AppState {
             ),
             discovery_events,
             transfer_events,
+            upload_events,
         }
     }
 }
@@ -121,6 +125,26 @@ pub fn run() {
                 }
             });
 
+
+            let mut upload_events = state.upload_events.subscribe();
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match upload_events.recv().await {
+                        Ok(upload) => {
+                            let event_name = if upload.status == "TRANSFERRING" {
+                                "uploadTransferProgress"
+                            } else {
+                                "uploadTransferStatusChanged"
+                            };
+                            let _ = app_handle.emit(event_name, upload);
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -137,6 +161,8 @@ pub fn run() {
             commands::download_peer_file,
             commands::download_peer_files,
             commands::cancel_peer_download,
+            commands::list_peer_upload_transfers,
+            commands::cancel_peer_upload_transfer,
             commands::list_resumable_peer_downloads,
             commands::resume_peer_download,
             commands::search_peer_files,
