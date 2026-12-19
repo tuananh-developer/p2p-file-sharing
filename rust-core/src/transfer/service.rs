@@ -215,6 +215,9 @@ impl TransferService {
             .map_err(|_| TransferError::new("TRANSFER_INTERNAL", "Download workers did not release the destination."))?
             .into_inner()
             .map_err(|_| TransferError::new("TRANSFER_INTERNAL", "Destination lock was poisoned."))?;
+        if *cancellation.borrow() {
+            return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
+        }
         let target_path = destination.finalize()?;
         let _ = std::fs::remove_file(manifest_path);
         Ok(TransferResult {
@@ -401,6 +404,9 @@ impl TransferService {
             .map_err(|_| TransferError::new("TRANSFER_INTERNAL", "Download workers did not release the destination."))?
             .into_inner()
             .map_err(|_| TransferError::new("TRANSFER_INTERNAL", "Destination lock was poisoned."))?;
+        if *cancellation.borrow() {
+            return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
+        }
         let target_path = destination.finalize()?;
         let _ = std::fs::remove_file(&manifest_path);
 
