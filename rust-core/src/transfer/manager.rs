@@ -60,6 +60,24 @@ impl TransferManager {
         self.events.subscribe()
     }
 
+    pub fn download(
+        &self,
+        peer_id: Uuid,
+        file_name: &str,
+        destination: &Path,
+    ) -> Result<DownloadAccepted, TransferError> {
+        self.start_download(&[peer_id], file_name, destination)
+    }
+
+    pub fn download_from_peers(
+        &self,
+        peer_ids: &[Uuid],
+        file_name: &str,
+        destination: &Path,
+    ) -> Result<DownloadAccepted, TransferError> {
+        self.start_download(peer_ids, file_name, destination)
+    }
+
     pub fn start_download(
         &self,
         peer_ids: &[Uuid],
@@ -132,6 +150,35 @@ impl TransferManager {
             target_file_name: file_name.to_owned(),
             status: TransferStatus::Queued,
         })
+    }
+
+    /// Finds a validated resume manifest by task ID in the selected directory
+    /// and queues it using the same task identity.
+    pub fn resume(
+        &self,
+        task_id: Uuid,
+        peer_ids: &[Uuid],
+        directory: &Path,
+    ) -> Result<DownloadAccepted, TransferError> {
+        if peer_ids.is_empty() || peer_ids.len() > 16 {
+            return Err(TransferError::new("INVALID_ARGUMENT", "Between 1 and 16 candidate peers are required."));
+        }
+        let metadata = std::fs::symlink_metadata(directory)
+            .map_err(|error| TransferError::with_cause("INVALID_DESTINATION", "The resume directory is unavailable.", error))?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(TransferError::new("INVALID_DESTINATION", "The resume path must be a real directory."));
+        }
+        for entry in std::fs::read_dir(directory)
+            .map_err(|error| TransferError::with_cause("RESUME_SCAN_FAILED", "Could not scan for resumable downloads.", error))? {
+            let entry = entry.map_err(|error| TransferError::with_cause("RESUME_SCAN_FAILED", "Could not inspect a resume entry.", error))?;
+            if !entry.file_name().to_string_lossy().ends_with(".part.resume") { continue; }
+            if let Ok(manifest) = ResumeManifestStore::load_and_verify(&entry.path()) {
+                if manifest.task_id == task_id {
+                    return self.start_resume(peer_ids, &entry.path());
+                }
+            }
+        }
+        Err(TransferError::new("RESUME_NOT_FOUND", "No valid interrupted download with this task ID exists in the selected folder."))
     }
 
     pub fn start_resume(
