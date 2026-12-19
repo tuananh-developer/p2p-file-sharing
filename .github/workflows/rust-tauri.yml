@@ -96,6 +96,9 @@ jobs:
       - name: Build React renderer
         run: pnpm run build:renderer
 
+      - name: Build legacy adapter for compatibility tests
+        run: pnpm run build:electron
+
       - name: Test legacy bridge and signaling services
         run: |
           node --test tests/*.test.mjs
