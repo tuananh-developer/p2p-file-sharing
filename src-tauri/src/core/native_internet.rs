@@ -133,6 +133,15 @@ pub struct NativeInternetSession {
 }
 
 impl NativeInternetSession {
+    fn receive_store_handle(&self) -> Result<crate::core::internet_receive::InternetReceiveStore, String> {
+        self.receive_store
+            .lock()
+            .map_err(|_| "Internet receive storage state is poisoned.".to_owned())?
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| "Internet receive storage is not initialized.".to_owned())
+    }
+
     pub async fn create(
         local_peer_id: &str,
         signaling_url: &str,
@@ -610,13 +619,8 @@ impl NativeInternetSession {
                 acknowledged_offset: incoming.acknowledged_offset,
             }
         };
-        let write = {
-            let store = self.receive_store.lock()
-                .map_err(|_| "Internet receive storage state is poisoned.".to_owned())?;
-            store.as_ref()
-                .ok_or_else(|| "Internet receive storage is not initialized.".to_owned())?
-                .write(&transfer.handle_id, pending.offset, &bytes)?
-        };
+        let write = self.receive_store_handle()?
+            .write(&transfer.handle_id, pending.offset, &bytes)?;
         let should_ack = write.next_offset.saturating_sub(transfer.acknowledged_offset) >= INTERNET_WINDOW_BYTES
             || write.next_offset == transfer.size;
         {
@@ -680,20 +684,12 @@ impl NativeInternetSession {
             size,
             sha256: sha256.clone(),
         };
-        let resume_offset = {
-            let store = self.receive_store.lock()
-                .map_err(|_| "Internet receive storage state is poisoned.".to_owned())?;
-            match store.as_ref()
-                .ok_or_else(|| "Internet receive storage is not initialized.".to_owned())?
-                .inspect(&identity)
-            {
-                Ok(offset) => offset,
-                Err(error) => {
-                    drop(store);
-                    self.send_control(json!({ "type": "file-reject", "transferId": transfer_id })).await?;
-                    self.emit_error(&format!("The saved partial download could not be resumed: {error}"));
-                    return Ok(());
-                }
+        let resume_offset = match self.receive_store_handle()?.inspect(&identity) {
+            Ok(offset) => offset,
+            Err(error) => {
+                self.send_control(json!({ "type": "file-reject", "transferId": transfer_id })).await?;
+                self.emit_error(&format!("The saved partial download could not be resumed: {error}"));
+                return Ok(());
             }
         };
         if resume_offset > size
@@ -828,23 +824,13 @@ impl NativeInternetSession {
             }
             transfer.clone()
         };
-        let complete_result = {
-            let store = self.receive_store.lock()
-                .map_err(|_| "Internet receive storage state is poisoned.".to_owned())?;
-            store.as_ref()
-                .ok_or_else(|| "Internet receive storage is not initialized.".to_owned())?
-                .complete(&transfer.handle_id, &transfer.sha256)
-        };
+        let complete_result = self.receive_store_handle()?
+            .complete(&transfer.handle_id, &transfer.sha256);
         let completed = match complete_result {
             Ok(completed) => completed,
             Err(error) => {
-                {
-                    let store = self.receive_store.lock()
-                        .map_err(|_| "Internet receive storage state is poisoned.".to_owned())?;
-                    if let Some(store) = store.as_ref() {
-                        let _ = store.abort(&transfer.handle_id);
-                    }
-                }
+                let _ = self.receive_store_handle()
+                    .and_then(|store| store.abort(&transfer.handle_id));
                 self.state.lock().await.incoming = None;
                 self.emit_transfer_progress(
                     &transfer.transfer_id, &transfer.file_name, "RECEIVING",
@@ -924,9 +910,7 @@ impl NativeInternetSession {
             );
         }
         if let Some(transfer) = incoming {
-            let store = self.receive_store.lock()
-                .map_err(|_| "Internet receive storage state is poisoned.".to_owned())?;
-            if let Some(store) = store.as_ref() { store.abort(&transfer.handle_id)?; }
+            self.receive_store_handle()?.abort(&transfer.handle_id)?;
             self.emit_transfer_progress(
                 &transfer.transfer_id, &transfer.file_name, "RECEIVING",
                 transfer.offset, transfer.size, "CANCELLED",
@@ -1157,20 +1141,12 @@ impl NativeInternetSession {
             size: offer.size,
             sha256: offer.sha256.clone(),
         };
-        let handle = {
-            let store = self.receive_store.lock()
-                .map_err(|_| "Internet receive storage state is poisoned.".to_owned())?;
-            store.as_ref()
-                .ok_or_else(|| "Internet receive storage is not initialized.".to_owned())?
-                .begin(identity, target_path)?
-        };
+        let handle = self.receive_store_handle()?.begin(identity, target_path)?;
         {
             let mut state = self.state.lock().await;
             if state.incoming_offer.as_ref().is_none_or(|current| current.transfer_id != offer.transfer_id) {
                 drop(state);
-                let store = self.receive_store.lock()
-                    .map_err(|_| "Internet receive storage state is poisoned.".to_owned())?;
-                if let Some(store) = store.as_ref() { store.suspend(&handle.handle_id)?; }
+                self.receive_store_handle()?.suspend(&handle.handle_id)?;
                 return Err("The incoming file offer changed before it could be accepted.".to_owned());
             }
             state.incoming_offer = None;
@@ -1198,9 +1174,8 @@ impl NativeInternetSession {
             "transferId": offer.transfer_id,
             "nextOffset": handle.offset,
         })).await {
-            let _ = self.receive_store.lock().map_err(|_| "Internet receive storage state is poisoned.".to_owned())?
-                .as_ref().ok_or_else(|| "Internet receive storage is not initialized.".to_owned())?
-                .suspend(&handle.handle_id);
+            let _ = self.receive_store_handle()
+                .and_then(|store| store.suspend(&handle.handle_id));
             self.state.lock().await.incoming = None;
             return Err(error);
         }
@@ -1245,11 +1220,7 @@ impl NativeInternetSession {
             return Ok(());
         }
         if let Some(transfer) = incoming {
-            {
-                let store = self.receive_store.lock()
-                    .map_err(|_| "Internet receive storage state is poisoned.".to_owned())?;
-                if let Some(store) = store.as_ref() { store.abort(&transfer.handle_id)?; }
-            }
+            self.receive_store_handle()?.abort(&transfer.handle_id)?;
             let _ = self.send_control(json!({
                 "type": "file-cancel",
                 "transferId": transfer.transfer_id,
@@ -1386,11 +1357,7 @@ impl NativeInternetSession {
             );
         }
         if let Some(transfer) = incoming {
-            let store = self.receive_store.lock()
-                .map_err(|_| "Internet receive storage state is poisoned.".to_owned())?;
-            if let Some(store) = store.as_ref() {
-                store.suspend(&transfer.handle_id)?;
-            }
+            self.receive_store_handle()?.suspend(&transfer.handle_id)?;
             self.emit_transfer_progress(
                 &transfer.transfer_id, &transfer.file_name, "RECEIVING",
                 transfer.offset, transfer.size, "INTERRUPTED",
@@ -1451,11 +1418,8 @@ impl NativeInternetSession {
             );
         }
         if let Some(transfer) = incoming {
-            if let Ok(store) = self.receive_store.lock() {
-                if let Some(store) = store.as_ref() {
-                    let _ = store.suspend(&transfer.handle_id);
-                }
-            }
+            let _ = self.receive_store_handle()
+                .and_then(|store| store.suspend(&transfer.handle_id));
             self.emit_transfer_progress(
                 &transfer.transfer_id, &transfer.file_name, "RECEIVING",
                 transfer.offset, transfer.size, "INTERRUPTED",
