@@ -569,6 +569,19 @@ impl ActivePeer {
         }
     }
 
+    async fn notify_upload_complete(&self, transfer_id: &str) -> Result<(), String> {
+        let request_id = Uuid::new_v4().to_string();
+        let frame = protocol::request(
+            &request_id,
+            TRANSFER_STATUS,
+            json!({ "transferId": transfer_id, "status": "COMPLETED" }),
+        )
+        .map_err(|error| error.to_string())?;
+        // This is an advisory finalization signal. Do not wait for a response:
+        // peers that do not yet implement upload history can safely ignore it.
+        self.write_value(&frame).await
+    }
+
     async fn write_value(&self, frame: &Value) -> Result<(), String> {
         let mut writer = self.writer.lock().await;
         protocol::write_frame(&mut *writer, frame)
@@ -1407,10 +1420,7 @@ impl PeerService {
             // file has passed final SHA-256 verification before marking its
             // logical upload complete.
             let completion_requests = sources.iter().map(|source| {
-                source.peer.send_request(
-                    TRANSFER_STATUS,
-                    json!({ "transferId": remote_transfer_id, "status": "COMPLETED" }),
-                )
+                source.peer.notify_upload_complete(&remote_transfer_id)
             });
             let _ = futures::future::join_all(completion_requests).await;
 
