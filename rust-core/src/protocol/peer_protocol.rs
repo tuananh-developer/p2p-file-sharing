@@ -49,7 +49,8 @@ pub struct PeerProtocol;
 
 impl PeerProtocol {
     pub fn handshake(peer_id: Uuid, listening_port: i32) -> ProtocolFrame {
-        Self::handshake_with_device_name(peer_id, listening_port, None)
+        let name = default_device_name(peer_id);
+        Self::handshake_with_device_name(peer_id, listening_port, Some(&name))
             .expect("default device name is always valid")
     }
 
@@ -69,7 +70,8 @@ impl PeerProtocol {
     }
 
     pub fn handshake_accepted(peer_id: Uuid, listening_port: i32) -> ProtocolFrame {
-        Self::handshake_accepted_with_device_name(peer_id, listening_port, None)
+        let name = default_device_name(peer_id);
+        Self::handshake_accepted_with_device_name(peer_id, listening_port, Some(&name))
             .expect("default device name is always valid")
     }
 
