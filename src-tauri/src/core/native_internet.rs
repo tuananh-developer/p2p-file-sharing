@@ -114,13 +114,14 @@ impl NativeInternetSession {
         events: broadcast::Sender<NativeInternetEvent>,
     ) -> Result<Arc<Self>, String> {
         let (signaling, invite) = SignalingClient::join_invite(invite_code, local_peer_id).await?;
+        let policy = invite.ice_transport_policy.clone();
         let session = Self::build(
             local_peer_id,
             signaling,
             Some(invite_code.to_owned()),
             Some(invite),
             false,
-            "all",
+            &policy,
             events,
         ).await?;
         Ok(session)
