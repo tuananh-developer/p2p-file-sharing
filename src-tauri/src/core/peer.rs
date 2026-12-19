@@ -628,6 +628,12 @@ impl PeerService {
         Ok(device_name.to_owned())
     }
 
+    pub fn local_peer_id(&self) -> Option<String> {
+        self.local_snapshot.as_ref()
+            .filter(|snapshot| snapshot.status == "RUNNING")
+            .map(|snapshot| snapshot.peer_id.clone())
+    }
+
     pub async fn device_name(&self) -> String {
         self.device_name.read().await.clone()
     }
