@@ -246,6 +246,10 @@ impl TransferService {
             return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
         }
         let target_path = destination.finalize()?;
+        let target_file_name = target_path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&target_file_name)
+            .to_owned();
         let _ = std::fs::remove_file(manifest_path);
         Ok(TransferResult {
             task_id,
@@ -453,6 +457,10 @@ impl TransferService {
             return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
         }
         let target_path = destination.finalize()?;
+        let target_file_name = target_path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&target_file_name)
+            .to_owned();
         let _ = std::fs::remove_file(&manifest_path);
 
         Ok(TransferResult {
