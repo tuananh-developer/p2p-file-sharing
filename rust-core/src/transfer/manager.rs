@@ -405,12 +405,16 @@ fn progress_callback(
         if let Ok(mut tasks) = tasks.lock() {
             if let Some(task) = tasks.get_mut(&task_id) {
                 if task.snapshot.status.is_terminal() { return; }
+                let status_changed = task.snapshot.status != TransferStatus::Transferring;
                 task.snapshot.status = TransferStatus::Transferring;
                 task.snapshot.received_bytes = (task.snapshot.received_bytes as u64).saturating_add(bytes).min(total_bytes) as i64;
                 task.snapshot.total_bytes = total_bytes as i64;
                 task.snapshot.completed_chunks = task.snapshot.completed_chunks.saturating_add(completed_chunks as i64);
                 task.snapshot.detail = "Receiving verified file ranges.".to_owned();
                 let percent = if total_bytes == 0 { 100.0 } else { (task.snapshot.received_bytes as f64 * 100.0 / total_bytes as f64).min(100.0) };
+                if status_changed {
+                    let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
+                }
                 let _ = task.events.send(TransferEvent::Progress {
                     task_id, received_bytes: task.snapshot.received_bytes, total_bytes: total_bytes as i64,
                     completed_chunks: task.snapshot.completed_chunks, total_chunks: task.snapshot.total_chunks,
