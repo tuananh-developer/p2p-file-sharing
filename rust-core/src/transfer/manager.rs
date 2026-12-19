@@ -461,13 +461,15 @@ impl TransferManager {
         Ok(())
     }
 
-    pub fn close(&self) -> Result<(), TransferError> {
+    /// Mirrors Java AutoCloseable.close(): reject new work, pause active
+    /// downloads, and wait up to five seconds for workers to persist resume state.
+    pub async fn close(&self) -> Result<bool, TransferError> {
         *self.closed.lock().map_err(|_| internal_error("Transfer manager state lock was poisoned."))? = true;
-        Ok(())
+        self.pause_all_and_await(Duration::from_secs(5)).await
     }
 
     pub async fn shutdown(&self, timeout: Duration) -> Result<bool, TransferError> {
-        self.close()?;
+        *self.closed.lock().map_err(|_| internal_error("Transfer manager state lock was poisoned."))? = true;
         self.pause_all_and_await(timeout).await
     }
 
