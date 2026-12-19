@@ -9,3 +9,5 @@ pub mod peer;
 pub mod protocol;
 pub mod sharing;
 pub mod transfer;
+
+pub use transfer::{ResumeManifest, ResumeManifestStore, TransferError};
