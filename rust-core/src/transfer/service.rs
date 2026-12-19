@@ -83,10 +83,10 @@ impl TransferService {
                 if manifest.chunk_bytes as u64 != DEFAULT_CHUNK_BYTES as u64 {
                     continue;
                 }
-                let target = directory.join(&manifest.target_file_name);
-                if std::fs::symlink_metadata(target).is_err() {
-                    manifests.push(manifest);
-                }
+                // A target may have been created by another process while
+                // this task was paused. It is still resumable; finalization
+                // will atomically choose the next available filename.
+                manifests.push(manifest);
             }
         }
         manifests.sort_by_key(|manifest| manifest.task_id);
