@@ -1608,6 +1608,7 @@ struct DownloadRequest {
     resume_existing: bool,
 }
 
+#[derive(Clone)]
 struct RangeSource {
     peer_id: String,
     peer: Arc<ActivePeer>,
