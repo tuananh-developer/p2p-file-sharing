@@ -709,10 +709,19 @@ mod tests {
         fs::create_dir(&shared).unwrap();
         let outside = temporary.path().join("outside.txt");
         fs::write(&outside, b"secret").unwrap();
+        fs::write(shared.join("safe.txt"), b"safe content").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, shared.join("link.txt")).unwrap();
 
         let store = InternetFileStore::new(temporary.path().join("staging"));
+        let handle = store.open_shared_file(Some(shared.to_string_lossy().into_owned()), "safe.txt").unwrap();
+        assert_eq!(handle.size, 12);
+        assert_eq!(
+            store.read_shared_file_chunk(&handle.handle_id, 0, 12).unwrap(),
+            b"safe content",
+        );
+        store.close_shared_file(&handle.handle_id);
+        assert!(store.read_shared_file_chunk(&handle.handle_id, 0, 1).is_err());
         #[cfg(unix)]
         assert!(store.open_shared_file(Some(shared.to_string_lossy().into_owned()), "link.txt").is_err());
     }
