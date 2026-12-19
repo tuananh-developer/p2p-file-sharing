@@ -220,7 +220,7 @@ impl TransferManager {
         let task_id = manifest.task_id;
         {
             let tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
-            if tasks.get(&task_id).is_some_and(|task| !task.snapshot.status.is_terminal()) {
+            if tasks.get(&task_id).is_some_and(task_is_running) {
                 return Err(TransferError::new("TASK_ALREADY_ACTIVE", "This download is already active."));
             }
         }
@@ -326,7 +326,7 @@ impl TransferManager {
         let tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
         Ok(manifests.into_iter().filter_map(|manifest| {
             if tasks.get(&manifest.task_id)
-                .is_some_and(|task| !task.snapshot.status.is_terminal()) {
+                .is_some_and(task_is_running) {
                 return None;
             }
             let completed_bytes = manifest.completed_bytes();
@@ -451,7 +451,7 @@ impl TransferManager {
             return Ok(());
         }
         let mut finished: Vec<_> = tasks.iter()
-            .filter(|(_, task)| task.snapshot.status.is_terminal())
+            .filter(|(_, task)| !task_is_running(task))
             .map(|(id, task)| (*id, task.created_at))
             .collect();
         finished.sort_by_key(|(_, created)| *created);
@@ -482,7 +482,7 @@ impl TransferManager {
             return Err(TransferError::new("INVALID_ARGUMENT", "Between 1 and 16 candidate peers are required."));
         }
         let tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
-        if tasks.values().filter(|task| !task.snapshot.status.is_terminal()).count() >= MAX_TASKS {
+        if tasks.values().filter(|task| task_is_running(task)).count() >= MAX_TASKS {
             return Err(TransferError::new("TRANSFER_LIMIT_REACHED", "Too many active transfer tasks."));
         }
         Ok(())
@@ -505,8 +505,8 @@ impl TransferManager {
     fn insert_or_replace_task(&self, snapshot: TransferSnapshot, destination: PathBuf, cancellation: watch::Sender<bool>) -> Result<(), TransferError> {
         let mut tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
         let replacing_active = tasks.get(&snapshot.task_id)
-            .is_some_and(|task| !task.snapshot.status.is_terminal());
-        let active_count = tasks.values().filter(|task| !task.snapshot.status.is_terminal()).count();
+            .is_some_and(task_is_running);
+        let active_count = tasks.values().filter(|task| task_is_running(task)).count();
         if !replacing_active && active_count >= MAX_TASKS {
             return Err(TransferError::new("TRANSFER_LIMIT_REACHED", "Too many active transfer tasks."));
         }
@@ -534,7 +534,7 @@ impl TransferManager {
 
     fn active_task_ids(&self) -> Result<Vec<Uuid>, TransferError> {
         let tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
-        Ok(tasks.iter().filter(|(_, task)| !task.snapshot.status.is_terminal()).map(|(id, _)| *id).collect())
+        Ok(tasks.iter().filter(|(_, task)| task_is_running(task)).map(|(id, _)| *id).collect())
     }
 
     fn has_valid_manifest(&self, task_id: Uuid) -> Result<bool, TransferError> {
@@ -775,6 +775,11 @@ fn update_finished(
             let _ = task.events.send(activity_event(message, level));
         }
     }
+}
+
+fn task_is_running(task: &ManagedTask) -> bool {
+    !task.snapshot.status.is_terminal()
+        || task.handle.as_ref().is_some_and(|handle| !handle.is_finished())
 }
 
 fn activity_event(message: String, level: &str) -> TransferEvent {
