@@ -48,9 +48,17 @@ impl DownloadDirectoryStore {
     }
 
     pub fn list(&self) -> Result<Vec<PathBuf>, String> {
-        Ok(self.directories.lock()
-            .map_err(|_| "Download directory store lock was poisoned.".to_owned())?
-            .clone())
+        let mut directories = self.directories.lock()
+            .map_err(|_| "Download directory store lock was poisoned.".to_owned())?;
+        let previous_len = directories.len();
+        directories.retain(|path| {
+            fs::symlink_metadata(path)
+                .is_ok_and(|metadata| !metadata.file_type().is_symlink() && metadata.is_dir())
+        });
+        if directories.len() != previous_len {
+            self.persist_locked(&directories)?;
+        }
+        Ok(directories.clone())
     }
 
     pub fn remember(&self, directory: &Path) -> Result<PathBuf, String> {
@@ -136,6 +144,20 @@ mod tests {
         let recovered = DownloadDirectoryStore::new(store_path);
         recovered.load().unwrap();
         assert_eq!(recovered.list().unwrap(), vec![fs::canonicalize(&first).unwrap(), fs::canonicalize(&second).unwrap()]);
+    }
+
+ 
+
+    #[test]
+    fn removes_download_directories_that_were_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("downloads");
+        fs::create_dir(&destination).unwrap();
+        let store = DownloadDirectoryStore::new(root.path().join("settings/download-directories.json"));
+        store.load().unwrap();
+        store.remember(&destination).unwrap();
+        fs::remove_dir(&destination).unwrap();
+        assert!(store.list().unwrap().is_empty());
     }
 
     #[test]
