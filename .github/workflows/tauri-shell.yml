@@ -6,9 +6,12 @@ on:
       - "src-tauri/**"
       - "rust-core/**"
       - "src/renderer/**"
+      - "src/shared/**"
       - "package.json"
+      - ".gitignore"
       - "pnpm-lock.yaml"
       - "vite.config.ts"
+      - "tsconfig.renderer.json"
       - ".github/workflows/tauri-shell.yml"
   push:
     branches:
@@ -39,12 +42,14 @@ jobs:
             patchelf
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
-      - name: Typecheck renderer and Electron compatibility
+      - name: Typecheck renderer
         run: pnpm run typecheck
       - name: Build renderer
         run: pnpm run build:renderer
       - name: Test Tauri bridge contract
         run: pnpm run test:tauri-bridge
+      - name: Test Rust P2P core
+        run: cargo test --manifest-path rust-core/Cargo.toml
       - name: Test Tauri Rust application
         run: cargo test --manifest-path src-tauri/Cargo.toml
       - name: Build Linux Tauri package
