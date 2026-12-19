@@ -288,6 +288,7 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
     ).unwrap();
     resume_manifest.chunk_hashes[0] = Some(hex::encode(Sha256::digest(&large_payload[..chunk_bytes])));
     ResumeManifestStore::save(&resume_manifest_path, &resume_manifest).unwrap();
+    fs::write(resume_directory.join("large-resume.bin"), b"created while download was paused").unwrap();
     let resumable = TransferService::list_resumable_downloads(&resume_directory).unwrap();
     assert_eq!(resumable.len(), 1);
     assert_eq!(resumable[0].task_id, resume_manifest.task_id);
@@ -295,7 +296,9 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
         .resume_download(&[first.peer_id()], &resume_manifest_path)
         .await
         .expect("resume a download after verifying its completed range");
+    assert_eq!(resumed.target_file_name, "large-resume (1).bin");
     assert_eq!(fs::read(&resumed.target_path).unwrap(), large_payload);
+    assert_eq!(fs::read(resume_directory.join("large-resume.bin")).unwrap(), b"created while download was paused");
     assert!(!resume_manifest_path.exists());
 
     // The task manager must cooperatively stop range workers and remove
