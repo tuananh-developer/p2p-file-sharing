@@ -681,7 +681,23 @@ impl PeerConnection {
         let session = self.upload_transfers.lock().await.get(&transfer_id).cloned();
         if let Some(session) = session {
             if session.file_name == file_name {
+                if matches!(status, "FAILED" | "CANCELLED" | "PAUSED") {
+                    session.cancelled.store(true, Ordering::Release);
+                    self.stop_upload_ranges(transfer_id).await;
+                }
                 self.publish_upload_status(&session, status, detail);
+            }
+        }
+    }
+
+    async fn stop_upload_ranges(&self, transfer_id: Uuid) {
+        let active_ids: Vec<String> = self.outbound_transfer_ids.lock().await.iter()
+            .filter_map(|(request_id, id)| (*id == transfer_id).then(|| request_id.clone()))
+            .collect();
+        let active = self.outbound_transfers.lock().await;
+        for request_id in active_ids {
+            if let Some(cancelled) = active.get(&request_id) {
+                cancelled.store(true, Ordering::Release);
             }
         }
     }
