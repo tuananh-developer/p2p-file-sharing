@@ -70,6 +70,7 @@ impl TransferManager {
         if !safe_file_name(file_name) {
             return Err(TransferError::new("INVALID_FILE_NAME", "A safe file name is required."));
         }
+        let destination = resolve_destination(destination)?;
         let task_id = Uuid::new_v4();
         let snapshot = TransferSnapshot {
             task_id,
@@ -91,7 +92,7 @@ impl TransferManager {
         let service = self.service.clone();
         let peers = peer_ids.to_vec();
         let name = file_name.to_owned();
-        let directory = destination.to_path_buf();
+        let directory = destination.clone();
         let progress = progress_callback(Arc::clone(&tasks), task_id);
         let handle = tokio::spawn(async move {
             set_status(&tasks, task_id, TransferStatus::Connecting, "Checking source metadata.");
@@ -125,6 +126,7 @@ impl TransferManager {
             }
         });
         self.set_handle(task_id, handle)?;
+        self.prune_history()?;
         Ok(DownloadAccepted {
             task_id,
             target_file_name: file_name.to_owned(),
@@ -201,6 +203,7 @@ impl TransferManager {
             }
         });
         self.set_handle(task_id, handle)?;
+        self.prune_history()?;
         Ok(DownloadAccepted {
             task_id,
             target_file_name: resumed_target_name,
@@ -649,6 +652,24 @@ mod tests {
         assert_eq!(current.status, TransferStatus::Cancelled);
         assert_eq!(current.received_bytes, 0);
     }
+}
+
+
+fn resolve_destination(directory: &Path) -> Result<PathBuf, TransferError> {
+    let metadata = std::fs::metadata(directory)
+        .map_err(|error| TransferError::with_cause("INVALID_DESTINATION", "The destination directory cannot be accessed.", error))?;
+    if !metadata.is_dir() {
+        return Err(TransferError::new("INVALID_DESTINATION", "The destination must be an existing directory."));
+    }
+    let canonical = std::fs::canonicalize(directory)
+        .map_err(|error| TransferError::with_cause("INVALID_DESTINATION", "The destination directory cannot be accessed.", error))?;
+    let permissions = std::fs::metadata(&canonical)
+        .map_err(|error| TransferError::with_cause("INVALID_DESTINATION", "The destination directory cannot be accessed.", error))?
+        .permissions();
+    if permissions.readonly() {
+        return Err(TransferError::new("PERMISSION_DENIED", "The destination directory is not writable."));
+    }
+    Ok(canonical)
 }
 
 fn safe_file_name(name: &str) -> bool {
