@@ -82,10 +82,19 @@ impl DiscoveryService {
         }
         self.stop().await;
 
-        let socket = UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)).await
-            .map_err(|error| format!("Could not bind LAN discovery UDP port {DISCOVERY_PORT}: {error}"))?;
-        socket.set_broadcast(true)
-            .map_err(|error| format!("Could not enable LAN discovery broadcast: {error}"))?;
+        let socket = match UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)).await {
+            Ok(socket) => socket,
+            Err(error) => {
+                let message = format!("Could not bind LAN discovery UDP port {DISCOVERY_PORT}: {error}");
+                (self.publish)("peerDiscoveryError".to_owned(), json!({ "message": message }));
+                return Err(message);
+            }
+        };
+        if let Err(error) = socket.set_broadcast(true) {
+            let message = format!("Could not enable LAN discovery broadcast: {error}");
+            (self.publish)("peerDiscoveryError".to_owned(), json!({ "message": message }));
+            return Err(message);
+        }
 
         let identity = DiscoveryIdentity {
             peer_id,
