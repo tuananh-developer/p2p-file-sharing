@@ -92,7 +92,11 @@ impl ResumableDownloadStore {
             chunk_bytes,
             chunk_hashes: vec![None; chunks as usize],
         };
-        save_manifest(&manifest_path, &manifest)?;
+        if let Err(error) = save_manifest(&manifest_path, &manifest) {
+            drop(file);
+            let _ = fs::remove_file(&part_path);
+            return Err(error);
+        }
 
         Ok(Self {
             file,
@@ -188,7 +192,7 @@ impl ResumableDownloadStore {
 
         let part_path = part_path(directory, &manifest.target_file_name);
         let target_path = directory.join(&manifest.target_file_name);
-        let mut file = open_existing_regular_file(&part_path, true)?;
+        let file = open_existing_regular_file(&part_path, true)?;
         let actual_size = file
             .metadata()
             .map_err(|error| format!("Could not inspect the partial download: {error}"))?
@@ -312,13 +316,6 @@ impl ResumableDownloadStore {
         let digest = hash_range(&self.file, offset, length)?;
         self.manifest.chunk_hashes[index as usize] = Some(digest);
         save_manifest(&self.manifest_path, &self.manifest)
-    }
-
-    pub fn verify_sha256(&mut self) -> Result<String, String> {
-        self.file
-            .sync_all()
-            .map_err(|error| format!("Could not flush the partial download: {error}"))?;
-        hash_file(&mut self.file)
     }
 
     pub fn publish(self) -> Result<PathBuf, String> {

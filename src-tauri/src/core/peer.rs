@@ -12,7 +12,6 @@ use chrono::{SecondsFormat, Utc};
 use if_addrs::{IfAddr, get_if_addrs};
 use serde::Serialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf, split},
     net::{TcpListener, TcpStream},
@@ -709,15 +708,15 @@ impl PeerService {
         }
 
         let result = self
-            .run_multi_source_download(
-                task_id.clone(),
+            .run_multi_source_download(DownloadRequest {
+                task_id: task_id.clone(),
                 candidates,
-                file_name.to_owned(),
-                destination_directory.to_owned(),
+                file_name: file_name.to_owned(),
+                destination_directory: destination_directory.to_owned(),
                 progress_events,
-                cancel_receiver,
+                cancel: cancel_receiver,
                 resume_existing,
-            )
+            })
             .await;
 
         self.active_downloads.lock().await.remove(&task_id);
@@ -740,14 +739,17 @@ impl PeerService {
 
     async fn run_multi_source_download(
         &self,
-        task_id: String,
-        candidates: Vec<(String, Uuid)>,
-        file_name: String,
-        destination_directory: String,
-        progress_events: Option<broadcast::Sender<DownloadProgressSnapshot>>,
-        mut cancel: watch::Receiver<bool>,
-        resume_existing: bool,
+        request: DownloadRequest,
     ) -> Result<DownloadedFileSnapshot, String> {
+        let DownloadRequest {
+            task_id,
+            candidates,
+            file_name,
+            destination_directory,
+            progress_events,
+            mut cancel,
+            resume_existing,
+        } = request;
         let first_peer_id = candidates
             .first()
             .map(|(peer_id, _)| peer_id.as_str())
@@ -1596,6 +1598,16 @@ async fn stream_shared_file(
 
 
 #[derive(Clone)]
+struct DownloadRequest {
+    task_id: String,
+    candidates: Vec<(String, Uuid)>,
+    file_name: String,
+    destination_directory: String,
+    progress_events: Option<broadcast::Sender<DownloadProgressSnapshot>>,
+    cancel: watch::Receiver<bool>,
+    resume_existing: bool,
+}
+
 struct RangeSource {
     peer_id: String,
     peer: Arc<ActivePeer>,
