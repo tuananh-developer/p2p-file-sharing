@@ -158,6 +158,9 @@ impl TransferService {
             ));
         }
 
+        if *cancellation.borrow() {
+            return Err(TransferError::new("TRANSFER_CANCELLED", "The resume operation was cancelled."));
+        }
         let directory = manifest_path.parent()
             .ok_or_else(|| TransferError::new("RESUME_METADATA_INVALID", "Resume directory is unavailable."))?;
         let destination = DestinationReservation::resume(
@@ -358,6 +361,9 @@ impl TransferService {
             ));
         }
 
+        if *cancellation.borrow() {
+            return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
+        }
         let (target_file_name, destination) = reserve_unique_destination(
             destination_directory,
             file_name,
