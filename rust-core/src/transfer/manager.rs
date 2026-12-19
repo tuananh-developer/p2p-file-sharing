@@ -489,6 +489,9 @@ impl TransferManager {
 
     fn insert_task(&self, snapshot: TransferSnapshot, destination: PathBuf, cancellation: watch::Sender<bool>) -> Result<(), TransferError> {
         let mut tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
+        if tasks.values().filter(|task| !task.snapshot.status.is_terminal()).count() >= MAX_TASKS {
+            return Err(TransferError::new("TRANSFER_LIMIT_REACHED", "Too many active transfer tasks."));
+        }
         tasks.insert(snapshot.task_id, ManagedTask { snapshot: snapshot.clone(), destination, handle: None, cancellation, events: self.events.clone(), created_at: Instant::now() });
         let _ = self.events.send(TransferEvent::StatusChanged(snapshot.clone()));
         let _ = self.events.send(activity_event(
@@ -500,6 +503,12 @@ impl TransferManager {
 
     fn insert_or_replace_task(&self, snapshot: TransferSnapshot, destination: PathBuf, cancellation: watch::Sender<bool>) -> Result<(), TransferError> {
         let mut tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
+        let replacing_active = tasks.get(&snapshot.task_id)
+            .is_some_and(|task| !task.snapshot.status.is_terminal());
+        let active_count = tasks.values().filter(|task| !task.snapshot.status.is_terminal()).count();
+        if !replacing_active && active_count >= MAX_TASKS {
+            return Err(TransferError::new("TRANSFER_LIMIT_REACHED", "Too many active transfer tasks."));
+        }
         tasks.insert(snapshot.task_id, ManagedTask { snapshot: snapshot.clone(), destination, handle: None, cancellation, events: self.events.clone(), created_at: Instant::now() });
         let _ = self.events.send(TransferEvent::StatusChanged(snapshot.clone()));
         let _ = self.events.send(activity_event(
