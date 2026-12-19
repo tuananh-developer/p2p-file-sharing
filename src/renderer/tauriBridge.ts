@@ -227,10 +227,10 @@ export function installTauriBridge(): void {
           : { status: "FAILED", error: "The native Rust Core is not ready." };
       },
       restart: async (): Promise<BackendStatusSnapshot> => {
-        const health = await invoke<{ ready: boolean }>("app_health");
-        return health.ready
-          ? { status: "READY" }
-          : { status: "FAILED", error: "The native Rust Core is not ready." };
+        // Unlike Electron's separately managed Java process, Tauri embeds the
+        // Rust Core. Restart the desktop process after graceful service cleanup.
+        await invoke<void>("restart_native_app");
+        return { status: "READY" };
       },
     },
     peer: {
