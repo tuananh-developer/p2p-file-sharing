@@ -2519,6 +2519,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn multi_source_download_uses_two_mutually_authenticated_peers_and_verifies_the_file() {
+        let directory_a = tempdir().expect("peer A temp directory");
+        let directory_b = tempdir().expect("peer B temp directory");
+        let directory_c = tempdir().expect("peer C temp directory");
+        let shared_a = directory_a.path().join("shared");
+        let shared_b = directory_b.path().join("shared");
+        let shared_c = directory_c.path().join("shared");
+        let downloads = directory_a.path().join("downloads");
+        fs::create_dir_all(&shared_a).expect("create A share");
+        fs::create_dir_all(&shared_b).expect("create B share");
+        fs::create_dir_all(&shared_c).expect("create C share");
+        fs::create_dir_all(&downloads).expect("create download destination");
+
+        // Three ranges are required so the round-robin scheduler must assign
+        // work to both independent source peers.
+        let bytes: Vec<u8> = (0..(MAX_FILE_RANGE_BYTES * 2 + 123))
+            .map(|index| (index % 251) as u8)
+            .collect();
+        fs::write(shared_b.join("large-asset.bin"), &bytes).expect("write B source");
+        fs::write(shared_c.join("large-asset.bin"), &bytes).expect("write C source");
+
+        let service_a = shared_service(&shared_a);
+        service_a.write().await.set_directory(shared_a.to_string_lossy().into_owned())
+            .expect("configure A share");
+        let service_b = shared_service(&shared_b);
+        service_b.write().await.set_directory(shared_b.to_string_lossy().into_owned())
+            .expect("configure B share");
+        let service_c = shared_service(&shared_c);
+        service_c.write().await.set_directory(shared_c.to_string_lossy().into_owned())
+            .expect("configure C share");
+
+        let mut security_a = SecurityContext::open(directory_a.path().join("security"))
+            .expect("create A identity");
+        let security_b = SecurityContext::open(directory_b.path().join("security"))
+            .expect("create B identity");
+        let security_c = SecurityContext::open(directory_c.path().join("security"))
+            .expect("create C identity");
+        security_a.trust_fingerprint(security_b.local_fingerprint())
+            .expect("A trusts B");
+        security_a.trust_fingerprint(security_c.local_fingerprint())
+            .expect("A trusts C");
+
+        let mut security_b = security_b;
+        let mut security_c = security_c;
+        security_b.trust_fingerprint(security_a.local_fingerprint())
+            .expect("B trusts A");
+        security_c.trust_fingerprint(security_a.local_fingerprint())
+            .expect("C trusts A");
+
+        let mut peer_a = PeerService::new(service_a);
+        let mut peer_b = PeerService::new(service_b);
+        let mut peer_c = PeerService::new(service_c);
+        peer_a.start(
+            Some("127.0.0.1".to_owned()),
+            0,
+            "Multi-source receiver".to_owned(),
+            security_a.server_tls_config().expect("A server config"),
+        ).await.expect("start A");
+        let snapshot_b = peer_b.start(
+            Some("127.0.0.1".to_owned()),
+            0,
+            "Source B".to_owned(),
+            security_b.server_tls_config().expect("B server config"),
+        ).await.expect("start B");
+        let snapshot_c = peer_c.start(
+            Some("127.0.0.1".to_owned()),
+            0,
+            "Source C".to_owned(),
+            security_c.server_tls_config().expect("C server config"),
+        ).await.expect("start C");
+
+        let client_config = security_a.client_tls_config().expect("A client config");
+        peer_a.connect(
+            "127.0.0.1".to_owned(),
+            snapshot_b.port,
+            Some(snapshot_b.peer_id.clone()),
+            Arc::clone(&client_config),
+        ).await.expect("connect to source B");
+        peer_a.connect(
+            "127.0.0.1".to_owned(),
+            snapshot_c.port,
+            Some(snapshot_c.peer_id.clone()),
+            client_config,
+        ).await.expect("connect to source C");
+
+        let download = peer_a.download_files_with_progress(
+            Uuid::new_v4().to_string(),
+            vec![snapshot_b.peer_id.clone(), snapshot_c.peer_id.clone()],
+            "large-asset.bin",
+            &downloads.to_string_lossy(),
+            None,
+        ).await.expect("download ranges from both sources");
+
+        assert_eq!(download.size, bytes.len() as u64);
+        assert_eq!(fs::read(&download.path).expect("read completed download"), bytes);
+
+        let uploads_b = peer_b.list_upload_transfers().await;
+        let uploads_c = peer_c.list_upload_transfers().await;
+        let upload_b = uploads_b.iter().find(|item| item.file_name == "large-asset.bin")
+            .expect("source B records its upload");
+        let upload_c = uploads_c.iter().find(|item| item.file_name == "large-asset.bin")
+            .expect("source C records its upload");
+        assert!(upload_b.sent_bytes > 0, "source B must serve at least one range");
+        assert!(upload_c.sent_bytes > 0, "source C must serve at least one range");
+        assert_eq!(upload_b.status, "COMPLETED");
+        assert_eq!(upload_c.status, "COMPLETED");
+        assert_eq!(upload_b.sent_bytes + upload_c.sent_bytes, bytes.len() as u64);
+
+        peer_a.stop().await.expect("stop A");
+        peer_b.stop().await.expect("stop B");
+        peer_c.stop().await.expect("stop C");
+    }
+
+    #[tokio::test]
     async fn a_peer_with_an_untrusted_fingerprint_cannot_connect() {
         let directory_a = tempdir().expect("peer A temp directory");
         let directory_b = tempdir().expect("peer B temp directory");
