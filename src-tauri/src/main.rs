@@ -46,6 +46,7 @@ struct AppConfig {
 #[serde(rename_all = "camelCase")]
 struct BackendStatusSnapshot {
     status: &'static str,
+    runtime: &'static str,
 }
 
 #[derive(Clone, Serialize)]
@@ -202,12 +203,12 @@ fn emit_transfer_events(app: AppHandle, transfers: TransferManager, history: Arc
 
 #[tauri::command]
 fn backend_get_status() -> BackendStatusSnapshot {
-    BackendStatusSnapshot { status: "READY" }
+    BackendStatusSnapshot { status: "READY", runtime: "TAURI_IN_PROCESS" }
 }
 
 #[tauri::command]
 fn backend_restart() -> BackendStatusSnapshot {
-    BackendStatusSnapshot { status: "READY" }
+    BackendStatusSnapshot { status: "READY", runtime: "TAURI_IN_PROCESS" }
 }
 
 #[tauri::command(rename_all = "camelCase")]
