@@ -468,17 +468,17 @@ impl InternetFileStore {
             destination.sync_all().map_err(io_message)?;
             drop(destination);
             drop(source);
-            fs::hard_link(&temporary, &receive.target_path).map_err(io_message)?;
-            Ok(())
+            publish_without_overwrite(&temporary, &receive.target_path)
         })();
         let _ = remove_if_exists(&temporary);
-        if let Err(error) = result {
-            return Err(error);
-        }
+        let published_path = result?;
         let _ = remove_if_exists(&receive.part_path);
         let _ = remove_if_exists(&receive.manifest_path);
+        let published_name = published_path.file_name().and_then(|name| name.to_str())
+            .unwrap_or(target_name)
+            .to_owned();
         Ok(InternetReceiveCompleteResult {
-            file_name: target_name.to_owned(),
+            file_name: published_name,
             size: receive.size,
             sha256: actual_hash,
         })
@@ -563,6 +563,29 @@ impl InternetFileStore {
         }
         Ok(())
     }
+}
+
+
+fn publish_without_overwrite(source: &Path, desired: &Path) -> Result<PathBuf, String> {
+    for suffix in 0..10_000 {
+        let candidate = if suffix == 0 {
+            desired.to_path_buf()
+        } else {
+            let original = desired.file_name().and_then(|name| name.to_str())
+                .ok_or_else(|| "Destination filename is invalid.".to_owned())?;
+            let name = match original.rfind('.') {
+                Some(dot) if dot > 0 => format!("{} ({suffix}){}", &original[..dot], &original[dot..]),
+                _ => format!("{original} ({suffix})"),
+            };
+            desired.with_file_name(name)
+        };
+        match fs::hard_link(source, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(io_message(error)),
+        }
+    }
+    Err("Could not allocate a unique destination filename for the received file.".to_owned())
 }
 
 fn validate_identity(transfer_id: &str, file_name: &str, size: u64, sha256: &str) -> Result<(String, String, u64, String), String> {
@@ -664,6 +687,7 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let staging = temporary.path().join("staging");
         let destination = temporary.path().join("received.bin");
+        fs::write(&destination, b"existing file").unwrap();
         let payload: Vec<u8> = (0..70 * 1024).map(|index| (index % 239) as u8).collect();
         let digest = hex::encode(Sha256::digest(&payload));
         let transfer_id = Uuid::new_v4().to_string();
@@ -694,9 +718,10 @@ mod tests {
             &payload[resumed.offset as usize..],
         ).unwrap();
         let completed = resumed_store.complete_receive(&resumed.handle_id, &digest).unwrap();
-        assert_eq!(completed.file_name, "received.bin");
+        assert_eq!(completed.file_name, "received (1).bin");
         assert_eq!(completed.size, payload.len() as u64);
-        assert_eq!(fs::read(&destination).unwrap(), payload);
+        assert_eq!(fs::read(&destination).unwrap(), b"existing file");
+        assert_eq!(fs::read(temporary.path().join("received (1).bin")).unwrap(), payload);
         assert_eq!(resumed_store.get_resume_offset(
             &transfer_id, "source.bin", completed.size, &digest,
         ).unwrap(), 0);
