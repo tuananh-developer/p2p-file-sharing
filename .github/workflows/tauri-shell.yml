@@ -41,5 +41,5 @@ jobs:
         run: pnpm run typecheck
       - name: Build renderer
         run: pnpm run build:renderer
-      - name: Check Tauri Rust application
-        run: cargo check --manifest-path src-tauri/Cargo.toml
+      - name: Test Tauri Rust application
+        run: cargo test --manifest-path src-tauri/Cargo.toml
