@@ -531,12 +531,17 @@ impl TransferManager {
         for entry in manifests {
             let entry = entry.map_err(|error| TransferError::with_cause("FILE_IO_ERROR", "Could not inspect a transfer file.", error))?;
             if !entry.file_name().to_string_lossy().ends_with(".part.resume") { continue; }
-            if let Ok(manifest) = ResumeManifestStore::load_and_verify(&entry.path()) {
-                if manifest.task_id == task_id {
-                    let part = ResumeManifestStore::part_path_for(&entry.path())?;
-                    let _ = std::fs::remove_file(part);
-                    let _ = std::fs::remove_file(entry.path());
-                }
+            let manifest_path = entry.path();
+            if ResumeManifestStore::task_id_from_file(&manifest_path).is_ok_and(|owner| owner == task_id) {
+                let part = ResumeManifestStore::part_path_for(&manifest_path)?;
+                let target_name = entry.file_name().to_string_lossy()
+                    .strip_suffix(".part.resume").unwrap_or_default().to_owned();
+                let reservation = directory.join(format!(".{target_name}.reserve"));
+                // These are exact task-owned paths derived from the manifest
+                // filename. remove_file unlinks symlinks rather than following them.
+                let _ = std::fs::remove_file(part);
+                let _ = std::fs::remove_file(manifest_path);
+                let _ = std::fs::remove_file(reservation);
             }
         }
         Ok(())
@@ -668,14 +673,16 @@ fn cleanup_manifest_for_task(directory: &Path, task_id: Uuid) {
     let Ok(entries) = std::fs::read_dir(directory) else { return; };
     for entry in entries.filter_map(Result::ok) {
         if !entry.file_name().to_string_lossy().ends_with(".part.resume") { continue; }
-        if let Ok(manifest) = ResumeManifestStore::load_and_verify(&entry.path()) {
-            if manifest.task_id == task_id {
-                if let Ok(part) = ResumeManifestStore::part_path_for(&entry.path()) {
-                    let _ = std::fs::remove_file(part);
-                }
-                let _ = std::fs::remove_file(entry.path());
-                break;
+        let manifest_path = entry.path();
+        if ResumeManifestStore::task_id_from_file(&manifest_path).is_ok_and(|owner| owner == task_id) {
+            if let Ok(part) = ResumeManifestStore::part_path_for(&manifest_path) {
+                let _ = std::fs::remove_file(part);
             }
+            let target_name = entry.file_name().to_string_lossy()
+                .strip_suffix(".part.resume").unwrap_or_default().to_owned();
+            let _ = std::fs::remove_file(manifest_path);
+            let _ = std::fs::remove_file(directory.join(format!(".{target_name}.reserve")));
+            break;
         }
     }
 }
