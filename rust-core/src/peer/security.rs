@@ -796,6 +796,9 @@ mod tests {
         assert!(!reopened.trusted_fingerprints().contains(
             &PeerSecurityContext::normalize_fingerprint(&remote_fingerprint).unwrap()
         ));
+        assert!(reopened.trust_peer_identity(remote_peer_id, &remote_fingerprint).is_err());
+        reopened.trust_fingerprint(&remote_fingerprint).unwrap();
+        assert!(!reopened.trust_peer_identity(remote_peer_id, &remote_fingerprint).unwrap());
         std::fs::remove_dir_all(directory).unwrap();
     }
 }
