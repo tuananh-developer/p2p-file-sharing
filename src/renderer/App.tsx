@@ -1024,7 +1024,7 @@ function App() {
             onChange={(event) => setKeyword(event.target.value)}
             placeholder="Search across discovered LAN devices…"
             aria-label="Search files on discovered LAN devices"
-            disabled={backend.status !== "READY"}
+            disabled={backend.status !== "READY" || peer?.status !== "RUNNING"}
           />
           {keyword && (
             <button
