@@ -578,12 +578,15 @@ mod tests {
     async fn accepts_valid_lan_announcement_and_ignores_own_identity() {
         let events = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
         let captured = Arc::clone(&events);
-        let service = DiscoveryService::new(Arc::new(move |name, data| {
+        let security_directory = std::env::temp_dir()
+            .join(format!("p2p-discovery-test-{}", Uuid::new_v4()));
+        let peer = PeerService::new_with_persisted_identity(&security_directory).unwrap();
+        let local_id = peer.peer_id();
+        let service = DiscoveryService::new(peer, Arc::new(move |name, data| {
             if let Ok(mut events) = captured.try_lock() {
                 events.push((name, data));
             }
         }));
-        let local_id = Uuid::new_v4();
         service.start(local_id, "Local device".to_owned(), 37_611).await.unwrap();
 
         let sender = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
@@ -624,6 +627,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(service.list().await.len(), 1);
         service.stop().await;
+        std::fs::remove_dir_all(security_directory).unwrap();
     }
 
 
