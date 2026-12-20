@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -19,24 +19,28 @@ use sha2::{Digest, Sha256};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use x509_parser::prelude::*;
 use ::time::{Duration as TimeDuration, OffsetDateTime};
+use uuid::Uuid;
 
 use super::PeerError;
 
 pub const TLS_PROTOCOL: &str = "TLSv1.3";
 const IDENTITY_KEY_FILE: &str = "identity-rsa3072.pk8";
 const IDENTITY_CERT_FILE: &str = "identity-rsa3072.cer";
-const TRUSTED_PEERS_FILE: &str = "trusted-peer-fingerprints.txt";
+const TRUSTED_PUBLIC_KEYS_FILE: &str = "trusted-peer-public-keys.txt";
+const BLOCKED_PEER_IDS_FILE: &str = "blocked-peer-ids.txt";
 
-/// Owns a persistent local RSA-3072 X.509 identity and explicit peer pins.
+/// Owns a persistent local TLS identity and public-key pins for trusted peers.
 ///
-/// The same DER filenames and fingerprint format are used by the Java peer
-/// implementation, allowing the Rust runtime to reuse an existing identity.
+/// Peer IDs are derived from the DER-encoded SubjectPublicKeyInfo, not from the
+/// complete certificate. Reissuing a certificate with the same public key therefore
+/// keeps the same device identity.
 pub struct PeerSecurityContext {
     directory: PathBuf,
     private_key_der: Vec<u8>,
     certificate_der: Vec<u8>,
-    local_fingerprint: String,
-    trusted_fingerprints: Arc<RwLock<BTreeSet<String>>>,
+    local_peer_id: Uuid,
+    trusted_public_keys: Arc<RwLock<BTreeMap<Uuid, Vec<u8>>>>,
+    blocked_peer_ids: Arc<RwLock<BTreeSet<Uuid>>>,
     persistence_lock: Mutex<()>,
     crypto_provider: Arc<rustls::crypto::CryptoProvider>,
 }
@@ -103,37 +107,113 @@ impl PeerSecurityContext {
             (key, certificate)
         };
 
-        let local_fingerprint = certificate_fingerprint(&certificate_der)?;
-        let trusted_path = directory.join(TRUSTED_PEERS_FILE);
-        let mut trusted_fingerprints = BTreeSet::new();
+        let local_public_key = certificate_public_key(&certificate_der)?;
+        let local_peer_id = stable_peer_id(&local_public_key);
+
+        let trusted_path = directory.join(TRUSTED_PUBLIC_KEYS_FILE);
+        let mut trusted_public_keys = BTreeMap::new();
         if trusted_path.exists() {
             ensure_not_symlink(&trusted_path)?;
             let content = fs::read_to_string(&trusted_path).map_err(|error| {
                 PeerError::with_cause(
                     "TLS_INITIALIZATION_FAILED",
-                    "Could not read the trusted peer fingerprint store.",
+                    "Could not read the trusted peer public-key store.",
                     error,
                 )
             })?;
             for line in content.lines() {
-                let value = line.trim();
-                if !value.is_empty() {
-                    trusted_fingerprints.insert(Self::normalize_fingerprint(value)?);
+                let mut fields = line.split_whitespace();
+                let peer_id = fields.next()
+                    .and_then(|value| Uuid::parse_str(value).ok())
+                    .ok_or_else(|| PeerError::new(
+                        "TLS_INITIALIZATION_FAILED",
+                        "The trusted peer public-key store contains an invalid peer ID.",
+                    ))?;
+                let encoded_key = fields.next().ok_or_else(|| PeerError::new(
+                    "TLS_INITIALIZATION_FAILED",
+                    "The trusted peer public-key store contains a missing public key.",
+                ))?;
+                if fields.next().is_some() {
+                    return Err(PeerError::new(
+                        "TLS_INITIALIZATION_FAILED",
+                        "The trusted peer public-key store contains malformed data.",
+                    ));
+                }
+                let public_key = hex::decode(encoded_key).map_err(|error| {
+                    PeerError::with_cause(
+                        "TLS_INITIALIZATION_FAILED",
+                        "The trusted peer public-key store contains an invalid public key.",
+                        error,
+                    )
+                })?;
+                if public_key.is_empty() || stable_peer_id(&public_key) != peer_id {
+                    return Err(PeerError::new(
+                        "TLS_INITIALIZATION_FAILED",
+                        "A stored public key does not match its peer ID.",
+                    ));
+                }
+                if trusted_public_keys.insert(peer_id, public_key).is_some() {
+                    return Err(PeerError::new(
+                        "TLS_INITIALIZATION_FAILED",
+                        "The trusted peer public-key store contains a duplicate peer ID.",
+                    ));
                 }
             }
             restrict_file_permissions(&trusted_path);
         }
 
+        let blocked_path = directory.join(BLOCKED_PEER_IDS_FILE);
+        let mut blocked_peer_ids = BTreeSet::new();
+        if blocked_path.exists() {
+            ensure_not_symlink(&blocked_path)?;
+            let content = fs::read_to_string(&blocked_path).map_err(|error| {
+                PeerError::with_cause(
+                    "TLS_INITIALIZATION_FAILED",
+                    "Could not read the revoked peer ID store.",
+                    error,
+                )
+            })?;
+            for line in content.lines() {
+                let value = line.trim();
+                if value.is_empty() {
+                    continue;
+                }
+                let peer_id = Uuid::parse_str(value).map_err(|error| {
+                    PeerError::with_cause(
+                        "TLS_INITIALIZATION_FAILED",
+                        "The revoked peer ID store contains an invalid peer ID.",
+                        error,
+                    )
+                })?;
+                blocked_peer_ids.insert(peer_id);
+            }
+            restrict_file_permissions(&blocked_path);
+        }
+
+        // Certificate fingerprints are not peer identities. Remove the obsolete
+        // fingerprint deny-list; revocation is now persisted only by stable Peer ID.
+        let legacy_blocked_path = directory.join("blocked-peer-fingerprints.txt");
+        if legacy_blocked_path.exists() {
+            ensure_not_symlink(&legacy_blocked_path)?;
+            fs::remove_file(&legacy_blocked_path).map_err(|error| {
+                PeerError::with_cause(
+                    "TLS_INITIALIZATION_FAILED",
+                    "Could not remove the obsolete certificate-fingerprint deny-list.",
+                    error,
+                )
+            })?;
+        }
+
         // Building both configurations validates the saved PKCS#8 key and
         // confirms that it matches the saved certificate.
         let crypto_provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let trusted_fingerprints = Arc::new(RwLock::new(trusted_fingerprints));
         let context = Self {
             directory,
             private_key_der,
             certificate_der,
-            local_fingerprint,
-            trusted_fingerprints,
+            local_peer_id,
+            trusted_public_keys: Arc::new(RwLock::new(trusted_public_keys)),
+            blocked_peer_ids: Arc::new(RwLock::new(blocked_peer_ids)),
             persistence_lock: Mutex::new(()),
             crypto_provider,
         };
@@ -142,45 +222,204 @@ impl PeerSecurityContext {
         Ok(context)
     }
 
-    pub fn local_fingerprint(&self) -> &str {
-        &self.local_fingerprint
+    /// Stable local device identity derived from its persistent public key.
+    pub fn local_peer_id(&self) -> Uuid {
+        self.local_peer_id
     }
 
-    pub fn trusted_fingerprints(&self) -> Vec<String> {
-        read_unpoisoned(&self.trusted_fingerprints)
-            .iter()
-            .cloned()
-            .collect()
+    /// Derives the stable peer ID from the public key in a TLS certificate.
+    pub fn peer_id_for_peer_certificate(&self, der: &[u8]) -> Result<Uuid, PeerError> {
+        let public_key = certificate_public_key(der)?;
+        Ok(stable_peer_id(&public_key))
     }
 
-    pub fn trust_fingerprint(&self, fingerprint: &str) -> Result<(), PeerError> {
-        let normalized = Self::normalize_fingerprint(fingerprint)?;
-        if normalized == self.local_fingerprint {
+    /// Pins the certificate's public key to the peer ID on first use (TOFU).
+    ///
+    /// The peer ID is independently derived from the public key, so a handshake
+    /// cannot bind an arbitrary key to another device's ID. Existing pins reject
+    /// key changes, and revoked IDs cannot be trusted again without an explicit
+    /// restore action.
+    pub fn trust_peer_certificate(
+        &self,
+        peer_id: Uuid,
+        certificate_der: &[u8],
+    ) -> Result<bool, PeerError> {
+        let public_key = certificate_public_key(certificate_der)?;
+        if stable_peer_id(&public_key) != peer_id {
             return Err(PeerError::new(
-                "INVALID_PEER_FINGERPRINT",
-                "A peer cannot trust its own identity fingerprint.",
+                "PEER_IDENTITY_MISMATCH",
+                "The presented public key does not match the peer ID.",
+            ));
+        }
+
+        if read_unpoisoned(&self.blocked_peer_ids).contains(&peer_id) {
+            return Err(PeerError::new(
+                "PEER_IDENTITY_REVOKED",
+                "This peer identity was revoked on this device.",
             ));
         }
 
         let _guard = lock_unpoisoned(&self.persistence_lock);
-        let mut updated = self.trusted_fingerprints();
-        if !updated.contains(&normalized) {
-            updated.push(normalized);
+        let mut updated = read_unpoisoned(&self.trusted_public_keys).clone();
+        if let Some(existing_key) = updated.get(&peer_id) {
+            if existing_key == &public_key {
+                return Ok(false);
+            }
+            return Err(PeerError::new(
+                "PEER_IDENTITY_CHANGED",
+                format!("Peer {peer_id} presented a different public key than the one trusted previously."),
+            ));
         }
-        updated.sort();
-        self.persist_fingerprints(&updated)?;
-        *write_unpoisoned(&self.trusted_fingerprints) = updated.into_iter().collect();
+
+        if updated.iter().any(|(existing_id, existing_key)| {
+            *existing_id != peer_id && existing_key == &public_key
+        }) {
+            return Err(PeerError::new(
+                "PEER_PUBLIC_KEY_REUSED",
+                "This public key is already bound to a different peer identity.",
+            ));
+        }
+
+        updated.insert(peer_id, public_key);
+        self.persist_trusted_public_keys(&updated)?;
+        *write_unpoisoned(&self.trusted_public_keys) = updated;
+        Ok(true)
+    }
+
+    /// Removes a trusted public-key pin without blocking the peer identity.
+    /// A later connection is treated as first use and follows the normal TOFU flow.
+    pub fn forget_peer_identity(&self, peer_id: Uuid) -> Result<(), PeerError> {
+        if peer_id == self.local_peer_id {
+            return Err(PeerError::new(
+                "INVALID_PEER_IDENTITY",
+                "A device cannot forget its own peer identity.",
+            ));
+        }
+
+        let _guard = lock_unpoisoned(&self.persistence_lock);
+        let mut trusted = read_unpoisoned(&self.trusted_public_keys).clone();
+        if trusted.remove(&peer_id).is_none() {
+            return Err(PeerError::new(
+                "PEER_NOT_TRUSTED",
+                "The requested peer is not in the trusted-device list.",
+            ));
+        }
+
+        self.persist_trusted_public_keys(&trusted)?;
+        *write_unpoisoned(&self.trusted_public_keys) = trusted;
         Ok(())
     }
 
-    pub fn remove_trusted_fingerprint(&self, fingerprint: &str) -> Result<(), PeerError> {
-        let normalized = Self::normalize_fingerprint(fingerprint)?;
+    pub fn trusted_peer_ids(&self) -> Vec<Uuid> {
+        read_unpoisoned(&self.trusted_public_keys).keys().copied().collect()
+    }
+
+    pub fn revoked_peer_ids(&self) -> Vec<Uuid> {
+        read_unpoisoned(&self.blocked_peer_ids).iter().copied().collect()
+    }
+
+    /// Revokes a peer identity and persists the deny decision by stable Peer ID.
+    pub fn revoke_peer_identity(&self, peer_id: Uuid) -> Result<(), PeerError> {
+        if peer_id == self.local_peer_id {
+            return Err(PeerError::new(
+                "INVALID_PEER_IDENTITY",
+                "A device cannot revoke its own peer identity.",
+            ));
+        }
+
         let _guard = lock_unpoisoned(&self.persistence_lock);
-        let mut updated = self.trusted_fingerprints();
-        updated.retain(|value| value != &normalized);
-        self.persist_fingerprints(&updated)?;
-        *write_unpoisoned(&self.trusted_fingerprints) = updated.into_iter().collect();
+        let mut trusted = read_unpoisoned(&self.trusted_public_keys).clone();
+        let mut blocked = read_unpoisoned(&self.blocked_peer_ids).clone();
+        if trusted.remove(&peer_id).is_none() {
+            if blocked.contains(&peer_id) {
+                return Ok(());
+            }
+            return Err(PeerError::new(
+                "PEER_NOT_TRUSTED",
+                "The requested peer is not in the trusted-device list.",
+            ));
+        }
+        blocked.insert(peer_id);
+
+        self.persist_trusted_public_keys(&trusted)?;
+        self.persist_blocked_peer_ids(&blocked)?;
+        *write_unpoisoned(&self.trusted_public_keys) = trusted;
+        *write_unpoisoned(&self.blocked_peer_ids) = blocked;
         Ok(())
+    }
+
+    /// Removes a revocation. The peer will be pinned again only after a new
+    /// successful handshake with the same public-key-derived Peer ID.
+    pub fn restore_peer_identity(&self, peer_id: Uuid) -> Result<(), PeerError> {
+        if peer_id == self.local_peer_id {
+            return Err(PeerError::new(
+                "INVALID_PEER_IDENTITY",
+                "A device cannot restore its own peer identity.",
+            ));
+        }
+
+        let _guard = lock_unpoisoned(&self.persistence_lock);
+        let mut blocked = read_unpoisoned(&self.blocked_peer_ids).clone();
+        if !blocked.remove(&peer_id) {
+            return Err(PeerError::new(
+                "PEER_NOT_REVOKED",
+                "The requested peer identity is not revoked.",
+            ));
+        }
+        self.persist_blocked_peer_ids(&blocked)?;
+        *write_unpoisoned(&self.blocked_peer_ids) = blocked;
+        Ok(())
+    }
+
+    fn persist_trusted_public_keys(
+        &self,
+        peers: &BTreeMap<Uuid, Vec<u8>>,
+    ) -> Result<(), PeerError> {
+        let content = peers
+            .iter()
+            .map(|(peer_id, public_key)| format!("{peer_id} {}", hex::encode(public_key)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let content = if content.is_empty() {
+            content
+        } else {
+            format!("{content}\n")
+        };
+        write_identity_file(
+            &self.directory.join(TRUSTED_PUBLIC_KEYS_FILE),
+            content.as_bytes(),
+        )
+        .map_err(|error| {
+            PeerError::with_cause(
+                "TLS_INITIALIZATION_FAILED",
+                "Could not persist trusted peer public keys.",
+                error,
+            )
+        })
+    }
+
+    fn persist_blocked_peer_ids(&self, peer_ids: &BTreeSet<Uuid>) -> Result<(), PeerError> {
+        let content = peer_ids
+            .iter()
+            .map(Uuid::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let content = if content.is_empty() {
+            content
+        } else {
+            format!("{content}\n")
+        };
+        write_identity_file(
+            &self.directory.join(BLOCKED_PEER_IDS_FILE),
+            content.as_bytes(),
+        )
+        .map_err(|error| {
+            PeerError::with_cause(
+                "TLS_INITIALIZATION_FAILED",
+                "Could not persist revoked peer IDs.",
+                error,
+            )
+        })
     }
 
     pub fn tls_acceptor(&self) -> Result<TlsAcceptor, PeerError> {
@@ -189,52 +428,6 @@ impl PeerSecurityContext {
 
     pub fn tls_connector(&self) -> Result<TlsConnector, PeerError> {
         Ok(TlsConnector::from(Arc::new(self.build_client_config()?)))
-    }
-
-    pub fn normalize_fingerprint(value: &str) -> Result<String, PeerError> {
-        let normalized: String = value
-            .chars()
-            .filter(|character| *character != ':' && *character != '-' && !character.is_ascii_whitespace())
-            .flat_map(char::to_uppercase)
-            .collect();
-        if normalized.len() != 64
-            || !normalized
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit())
-        {
-            return Err(PeerError::new(
-                "INVALID_PEER_FINGERPRINT",
-                "Fingerprint must contain exactly 64 hexadecimal characters.",
-            ));
-        }
-
-        let mut formatted = String::with_capacity(95);
-        for index in (0..normalized.len()).step_by(2) {
-            if !formatted.is_empty() {
-                formatted.push(':');
-            }
-            formatted.push_str(&normalized[index..index + 2]);
-        }
-        Ok(formatted)
-    }
-
-    fn persist_fingerprints(&self, fingerprints: &[String]) -> Result<(), PeerError> {
-        let content = if fingerprints.is_empty() {
-            String::new()
-        } else {
-            format!("{}\n", fingerprints.join("\n"))
-        };
-        write_identity_file(
-            &self.directory.join(TRUSTED_PEERS_FILE),
-            content.as_bytes(),
-        )
-        .map_err(|error| {
-            PeerError::with_cause(
-                "INVALID_PEER_FINGERPRINT",
-                "Could not persist trusted peer fingerprints.",
-                error,
-            )
-        })
     }
 
     fn certificate(&self) -> CertificateDer<'static> {
@@ -246,8 +439,7 @@ impl PeerSecurityContext {
     }
 
     fn build_client_config(&self) -> Result<rustls::ClientConfig, PeerError> {
-        let verifier = Arc::new(PinnedServerVerifier {
-            trusted: Arc::clone(&self.trusted_fingerprints),
+        let verifier = Arc::new(TofuServerVerifier {
             provider: Arc::clone(&self.crypto_provider),
         });
         let config = rustls::ClientConfig::builder_with_provider(Arc::clone(&self.crypto_provider))
@@ -261,8 +453,7 @@ impl PeerSecurityContext {
     }
 
     fn build_server_config(&self) -> Result<rustls::ServerConfig, PeerError> {
-        let verifier = Arc::new(PinnedClientVerifier {
-            trusted: Arc::clone(&self.trusted_fingerprints),
+        let verifier = Arc::new(TofuClientVerifier {
             provider: Arc::clone(&self.crypto_provider),
         });
         let config = rustls::ServerConfig::builder_with_provider(Arc::clone(&self.crypto_provider))
@@ -304,35 +495,43 @@ fn generate_identity() -> Result<(Vec<u8>, Vec<u8>), PeerError> {
     Ok((key.serialize_der(), certificate.der().to_vec()))
 }
 
-fn certificate_fingerprint(der: &[u8]) -> Result<String, PeerError> {
-    let (remaining, _) = X509Certificate::from_der(der).map_err(|error| {
+fn certificate_public_key(der: &[u8]) -> Result<Vec<u8>, PeerError> {
+    let (remaining, certificate) = X509Certificate::from_der(der).map_err(|error| {
         PeerError::with_cause(
             "TLS_INITIALIZATION_FAILED",
-            "The saved peer certificate is not valid X.509 DER.",
+            "The peer certificate is not valid X.509 DER.",
             error,
         )
     })?;
     if !remaining.is_empty() {
         return Err(PeerError::new(
             "TLS_INITIALIZATION_FAILED",
-            "The saved peer certificate contains trailing data.",
+            "The peer certificate contains trailing data.",
         ));
     }
-    let digest = Sha256::digest(der);
-    let mut formatted = String::with_capacity(95);
-    for byte in digest {
-        use std::fmt::Write as _;
-        if !formatted.is_empty() {
-            formatted.push(':');
-        }
-        let _ = write!(&mut formatted, "{byte:02X}");
+    let public_key = certificate.public_key().raw;
+    if public_key.is_empty() {
+        return Err(PeerError::new(
+            "TLS_INITIALIZATION_FAILED",
+            "The peer certificate does not contain a public key.",
+        ));
     }
-    Ok(formatted)
+    Ok(public_key.to_vec())
 }
 
-fn verify_pinned_certificate(
+/// Stable 128-bit Peer ID derived from the SHA-256 digest of DER SubjectPublicKeyInfo.
+fn stable_peer_id(public_key_der: &[u8]) -> Uuid {
+    let digest = Sha256::digest(public_key_der);
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    // RFC 4122 UUID variant with a deterministic version-5-style identifier.
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
+fn validate_peer_certificate(
     der: &[u8],
-    trusted: &RwLock<BTreeSet<String>>,
     now: UnixTime,
 ) -> Result<(), rustls::Error> {
     let (remaining, certificate) = X509Certificate::from_der(der)
@@ -351,28 +550,20 @@ fn verify_pinned_certificate(
         return Err(rustls::Error::InvalidCertificate(CertificateError::Expired));
     }
 
-    let fingerprint = certificate_fingerprint(der)
-        .map_err(|_| rustls::Error::General("Could not calculate peer certificate fingerprint.".into()))?;
-    if !read_unpoisoned(trusted).contains(&fingerprint) {
-        return Err(rustls::Error::General(format!(
-            "Peer certificate is not trusted. Verify and add SHA-256 fingerprint {fingerprint} on both devices before connecting."
-        )));
-    }
     Ok(())
 }
 
-struct PinnedServerVerifier {
-    trusted: Arc<RwLock<BTreeSet<String>>>,
+struct TofuServerVerifier {
     provider: Arc<rustls::crypto::CryptoProvider>,
 }
 
-impl fmt::Debug for PinnedServerVerifier {
+impl fmt::Debug for TofuServerVerifier {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("PinnedServerVerifier").finish_non_exhaustive()
+        formatter.debug_struct("TofuServerVerifier").finish_non_exhaustive()
     }
 }
 
-impl ServerCertVerifier for PinnedServerVerifier {
+impl ServerCertVerifier for TofuServerVerifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
@@ -383,10 +574,10 @@ impl ServerCertVerifier for PinnedServerVerifier {
     ) -> Result<ServerCertVerified, rustls::Error> {
         if !intermediates.is_empty() {
             return Err(rustls::Error::General(
-                "Expected exactly one pinned peer certificate.".into(),
+                "Expected exactly one peer certificate.".into(),
             ));
         }
-        verify_pinned_certificate(end_entity.as_ref(), &self.trusted, now)?;
+        validate_peer_certificate(end_entity.as_ref(), now)?;
         Ok(ServerCertVerified::assertion())
     }
 
@@ -423,18 +614,17 @@ impl ServerCertVerifier for PinnedServerVerifier {
     }
 }
 
-struct PinnedClientVerifier {
-    trusted: Arc<RwLock<BTreeSet<String>>>,
+struct TofuClientVerifier {
     provider: Arc<rustls::crypto::CryptoProvider>,
 }
 
-impl fmt::Debug for PinnedClientVerifier {
+impl fmt::Debug for TofuClientVerifier {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("PinnedClientVerifier").finish_non_exhaustive()
+        formatter.debug_struct("TofuClientVerifier").finish_non_exhaustive()
     }
 }
 
-impl ClientCertVerifier for PinnedClientVerifier {
+impl ClientCertVerifier for TofuClientVerifier {
     fn offer_client_auth(&self) -> bool {
         true
     }
@@ -455,10 +645,10 @@ impl ClientCertVerifier for PinnedClientVerifier {
     ) -> Result<ClientCertVerified, rustls::Error> {
         if !intermediates.is_empty() {
             return Err(rustls::Error::General(
-                "Expected exactly one pinned peer certificate.".into(),
+                "Expected exactly one peer certificate.".into(),
             ));
         }
-        verify_pinned_certificate(end_entity.as_ref(), &self.trusted, now)?;
+        validate_peer_certificate(end_entity.as_ref(), now)?;
         Ok(ClientCertVerified::assertion())
     }
 
@@ -514,7 +704,7 @@ fn ensure_not_symlink(path: &Path) -> Result<(), PeerError> {
     if metadata.file_type().is_symlink() {
         return Err(PeerError::new(
             "TLS_INITIALIZATION_FAILED",
-            "Peer identity and fingerprint files must not be symbolic links.",
+            "Peer identity and trust-store files must not be symbolic links.",
         ));
     }
     Ok(())
@@ -584,36 +774,124 @@ fn lock_unpoisoned<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::PeerSecurityContext;
+    use uuid::Uuid;
 
     #[test]
-    fn normalizes_fingerprints_to_uppercase_colon_separated_hex() {
-        let fingerprint = "aa-bb".to_owned() + &"cc".repeat(29) + "dd";
-        let normalized = PeerSecurityContext::normalize_fingerprint(&fingerprint).unwrap();
-        assert_eq!(normalized.len(), 95);
-        assert!(normalized.starts_with("AA:BB:CC:CC"));
-    }
-
-    #[test]
-    fn rejects_malformed_fingerprints() {
-        assert!(PeerSecurityContext::normalize_fingerprint("xyz").is_err());
-        assert!(PeerSecurityContext::normalize_fingerprint("AA:BB").is_err());
-    }
-
-    #[test]
-    fn persists_rsa3072_identity_and_fingerprint_trust() {
-        let directory = std::env::temp_dir().join(format!("p2p-security-test-{}", uuid::Uuid::new_v4()));
+    fn peer_id_is_derived_from_the_public_key_and_survives_restart() {
+        let directory = std::env::temp_dir().join(format!("p2p-security-test-{}", Uuid::new_v4()));
         let context = PeerSecurityContext::new(&directory).unwrap();
-        let fingerprint = context.local_fingerprint().to_owned();
-        assert_eq!(context.trusted_fingerprints(), Vec::<String>::new());
-        assert!(context.trust_fingerprint(&fingerprint).is_err());
+        let local_peer_id = context.local_peer_id();
 
-        let arbitrary = "AB".repeat(32);
-        context.trust_fingerprint(&arbitrary).unwrap();
+        assert_eq!(
+            context.peer_id_for_peer_certificate(&context.certificate_der).unwrap(),
+            local_peer_id
+        );
+        assert!(context.trusted_peer_ids().is_empty());
+        assert!(context.revoked_peer_ids().is_empty());
         drop(context);
 
         let reopened = PeerSecurityContext::new(&directory).unwrap();
-        assert_eq!(reopened.local_fingerprint(), fingerprint);
-        assert_eq!(reopened.trusted_fingerprints(), vec![PeerSecurityContext::normalize_fingerprint(&arbitrary).unwrap()]);
+        assert_eq!(reopened.local_peer_id(), local_peer_id);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn persists_public_key_pins_and_revocations_across_restarts() {
+        let directory = std::env::temp_dir().join(format!("p2p-security-test-{}", Uuid::new_v4()));
+        let context = PeerSecurityContext::new(&directory).unwrap();
+        let remote_directory = directory.join("remote");
+        let remote = PeerSecurityContext::new(&remote_directory).unwrap();
+        let remote_peer_id = remote.local_peer_id();
+
+        assert!(context.trust_peer_certificate(remote_peer_id, &remote.certificate_der).unwrap());
+        assert!(!context.trust_peer_certificate(remote_peer_id, &remote.certificate_der).unwrap());
+        assert_eq!(context.trusted_peer_ids(), vec![remote_peer_id]);
+        drop(context);
+
+        let reopened = PeerSecurityContext::new(&directory).unwrap();
+        assert!(!reopened.trust_peer_certificate(remote_peer_id, &remote.certificate_der).unwrap());
+        reopened.revoke_peer_identity(remote_peer_id).unwrap();
+        assert!(reopened.trusted_peer_ids().is_empty());
+        assert_eq!(reopened.revoked_peer_ids(), vec![remote_peer_id]);
+        assert_eq!(
+            reopened.trust_peer_certificate(remote_peer_id, &remote.certificate_der).unwrap_err().code(),
+            "PEER_IDENTITY_REVOKED"
+        );
+        drop(reopened);
+
+        let reopened = PeerSecurityContext::new(&directory).unwrap();
+        assert_eq!(reopened.revoked_peer_ids(), vec![remote_peer_id]);
+        reopened.restore_peer_identity(remote_peer_id).unwrap();
+        assert!(reopened.revoked_peer_ids().is_empty());
+        assert!(reopened.trust_peer_certificate(remote_peer_id, &remote.certificate_der).unwrap());
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn removes_obsolete_certificate_fingerprint_deny_list_and_uses_peer_id_revocation() {
+        let directory = std::env::temp_dir().join(format!("p2p-security-test-{}", Uuid::new_v4()));
+        let remote = PeerSecurityContext::new(directory.join("remote")).unwrap();
+        let legacy_path = directory.join("blocked-peer-fingerprints.txt");
+        std::fs::create_dir_all(&directory).unwrap();
+        let old_fingerprint = "A".repeat(64);
+        std::fs::write(&legacy_path, format!("{old_fingerprint}\n")).unwrap();
+
+        let context = PeerSecurityContext::new(&directory).unwrap();
+        assert!(!legacy_path.exists());
+        assert!(context
+            .trust_peer_certificate(remote.local_peer_id(), &remote.certificate_der)
+            .unwrap());
+
+        context.revoke_peer_identity(remote.local_peer_id()).unwrap();
+        assert_eq!(
+            context
+                .trust_peer_certificate(remote.local_peer_id(), &remote.certificate_der)
+                .unwrap_err()
+                .code(),
+            "PEER_IDENTITY_REVOKED"
+        );
+        context.restore_peer_identity(remote.local_peer_id()).unwrap();
+        assert!(context
+            .trust_peer_certificate(remote.local_peer_id(), &remote.certificate_der)
+            .unwrap());
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn forgetting_peer_removes_pin_without_revoking_identity() {
+        let directory = std::env::temp_dir().join(format!("p2p-security-test-{}", Uuid::new_v4()));
+        let context = PeerSecurityContext::new(&directory).unwrap();
+        let remote = PeerSecurityContext::new(directory.join("remote")).unwrap();
+        let remote_peer_id = remote.local_peer_id();
+
+        assert!(context
+            .trust_peer_certificate(remote_peer_id, &remote.certificate_der)
+            .unwrap());
+        context.forget_peer_identity(remote_peer_id).unwrap();
+
+        assert!(context.trusted_peer_ids().is_empty());
+        assert!(context.revoked_peer_ids().is_empty());
+        assert!(context
+            .trust_peer_certificate(remote_peer_id, &remote.certificate_der)
+            .unwrap());
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn rejects_a_peer_id_that_does_not_match_the_presented_public_key() {
+        let directory = std::env::temp_dir().join(format!("p2p-security-test-{}", Uuid::new_v4()));
+        let context = PeerSecurityContext::new(&directory).unwrap();
+        let remote = PeerSecurityContext::new(directory.join("remote")).unwrap();
+        let incorrect_peer_id = Uuid::new_v4();
+
+        assert_eq!(
+            context.trust_peer_certificate(incorrect_peer_id, &remote.certificate_der).unwrap_err().code(),
+            "PEER_IDENTITY_MISMATCH"
+        );
+
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

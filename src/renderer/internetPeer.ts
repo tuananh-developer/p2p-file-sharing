@@ -1,7 +1,7 @@
 import type {
   InternetReceiveHandle,
   InternetSharedFileHandle,
-} from "../../electron/shared/contracts";
+} from "../shared/contracts";
 
 const PREFIX = "p2pfs1.";
 const CHUNK_BYTES = 48 * 1024;

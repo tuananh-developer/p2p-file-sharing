@@ -30,6 +30,7 @@ use super::security::{PeerSecurityContext, TLS_PROTOCOL};
 
 pub const DEFAULT_LISTENING_PORT: i32 = 37_611;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const FILE_INFO_TIMEOUT: Duration = Duration::from_secs(60);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const STATUS_STOPPED: u8 = 0;
 const STATUS_STARTING: u8 = 1;
@@ -70,6 +71,15 @@ impl PeerService {
         security_directory: impl AsRef<Path>,
     ) -> Result<Self, PeerError> {
         let security = Arc::new(PeerSecurityContext::new(security_directory)?);
+        Ok(Self::with_security(peer_id, security))
+    }
+
+    /// Creates a peer whose stable network ID is derived from its persisted certificate.
+    pub fn new_with_persisted_identity(
+        security_directory: impl AsRef<Path>,
+    ) -> Result<Self, PeerError> {
+        let security = Arc::new(PeerSecurityContext::new(security_directory)?);
+        let peer_id = security.local_peer_id();
         Ok(Self::with_security(peer_id, security))
     }
 
@@ -267,6 +277,26 @@ impl PeerService {
         host: &str,
         port: i32,
     ) -> Result<RemotePeerSnapshot, PeerError> {
+        self.connect_peer_internal(host, port, None).await
+    }
+
+    /// Connects to a UDP-discovered endpoint and requires the TLS-authenticated
+    /// protocol identity to match the ID carried by the untrusted announcement.
+    pub async fn connect_discovered_peer(
+        &self,
+        expected_peer_id: Uuid,
+        host: &str,
+        port: i32,
+    ) -> Result<RemotePeerSnapshot, PeerError> {
+        self.connect_peer_internal(host, port, Some(expected_peer_id)).await
+    }
+
+    async fn connect_peer_internal(
+        &self,
+        host: &str,
+        port: i32,
+        expected_peer_id: Option<Uuid>,
+    ) -> Result<RemotePeerSnapshot, PeerError> {
         self.inner.ensure_running()?;
         if host.trim().is_empty() || host.len() > 253 || !(1..=65_535).contains(&port) {
             return Err(PeerError::new(
@@ -281,6 +311,12 @@ impl PeerService {
                 && peer.host.eq_ignore_ascii_case(&normalized_host)
                 && peer.port == port
             {
+                if expected_peer_id.is_some_and(|expected| expected != peer.peer_id) {
+                    return Err(PeerError::new(
+                        "DISCOVERY_IDENTITY_MISMATCH",
+                        "The active connection does not match the peer ID advertised by UDP discovery.",
+                    ));
+                }
                 return Ok(peer);
             }
         }
@@ -344,11 +380,21 @@ impl PeerService {
             PeerError::with_cause(
                 "PEER_AUTHENTICATION_FAILED",
                 format!(
-                    "TLS 1.3 mutual authentication failed. Both devices must explicitly trust each other's SHA-256 certificate fingerprint before connecting. {error}"
+                    "TLS 1.3 peer authentication failed. The presented certificate or previously trusted identity was rejected. {error}"
                 ),
                 error,
             )
         })?;
+
+        let remote_certificate = tls_stream.get_ref().1.peer_certificates()
+            .and_then(|certificates| certificates.first())
+            .map(|certificate| certificate.as_ref().to_vec())
+            .ok_or_else(|| PeerError::new(
+                "PEER_AUTHENTICATION_FAILED",
+                "The remote TLS endpoint did not present a peer certificate.",
+            ))?;
+        let certificate_peer_id = self.inner.security
+            .peer_id_for_peer_certificate(&remote_certificate)?;
 
         let mut channel = framed_channel(tls_stream);
         let local_port = self.inner.listening_port.load(Ordering::Acquire) as i32;
@@ -399,7 +445,28 @@ impl PeerService {
                 "A peer cannot connect to itself.",
             ));
         }
+        if remote.peer_id != certificate_peer_id {
+            return Err(PeerError::new(
+                "PEER_IDENTITY_MISMATCH",
+                "The peer ID in the application handshake does not match the presented TLS certificate.",
+            ));
+        }
+        if expected_peer_id.is_some_and(|expected| expected != remote.peer_id) {
+            return Err(PeerError::new(
+                "DISCOVERY_IDENTITY_MISMATCH",
+                "The device answering at this endpoint has a different identity from the UDP discovery announcement.",
+            ));
+        }
         self.inner.ensure_running()?;
+
+        let newly_trusted = self.inner.security
+            .trust_peer_certificate(remote.peer_id, &remote_certificate)?;
+        if newly_trusted {
+            self.inner.log_activity(
+                &format!("Trusted peer {} on first authenticated use (TOFU).", remote.peer_id),
+                "WARN",
+            );
+        }
 
         let snapshot = RemotePeerSnapshot {
             peer_id: remote.peer_id,
@@ -440,32 +507,37 @@ impl PeerService {
         &self,
         remote_peer_id: Uuid,
     ) -> Result<RemotePeerSnapshot, PeerError> {
+        // Remove the active entry first so the connection task's close callback
+        // cannot race this explicit disconnect or overwrite a newer connection.
         let connection = self
             .inner
             .active_connections
-            .read()
+            .write()
             .await
-            .get(&remote_peer_id)
-            .cloned();
-        let mut known = self
-            .inner
-            .known_peers
-            .read()
-            .await
-            .get(&remote_peer_id)
-            .cloned()
-            .ok_or_else(|| {
+            .remove(&remote_peer_id);
+
+        if let Some(connection) = connection {
+            connection.close().await;
+        }
+
+        let snapshot = {
+            let mut known = self.inner.known_peers.write().await;
+            let peer = known.get_mut(&remote_peer_id).ok_or_else(|| {
                 PeerError::new(
                     "UNKNOWN_PEER",
                     format!("No peer is known with id {remote_peer_id}."),
                 )
             })?;
+            peer.status = ConnectionStatus::Disconnected;
+            peer.clone()
+        };
 
-        if let Some(connection) = connection {
-            connection.close().await;
-        }
-        known.status = ConnectionStatus::Disconnected;
-        Ok(known)
+        self.inner.publish("connectionStatusChanged", &snapshot);
+        self.inner.log_activity(
+            &format!("Disconnected from peer {remote_peer_id}; trust was retained."),
+            "INFO",
+        );
+        Ok(snapshot)
     }
 
     pub async fn list_peers(&self) -> Vec<RemotePeerSnapshot> {
@@ -511,30 +583,51 @@ impl PeerService {
     pub fn get_security_snapshot(&self) -> SecuritySnapshot {
         SecuritySnapshot {
             protocol: TLS_PROTOCOL.to_owned(),
-            local_fingerprint: self.inner.security.local_fingerprint().to_owned(),
-            trusted_fingerprints: self.inner.security.trusted_fingerprints(),
+            local_peer_id: self.inner.security.local_peer_id(),
+            trusted_peer_ids: self.inner.security.trusted_peer_ids(),
+            revoked_peer_ids: self.inner.security.revoked_peer_ids(),
         }
     }
 
-    pub fn trust_peer_fingerprint(
+    pub async fn revoke_trusted_peer(
         &self,
-        fingerprint: &str,
+        peer_id: Uuid,
     ) -> Result<SecuritySnapshot, PeerError> {
-        self.inner.security.trust_fingerprint(fingerprint)?;
-        self.inner
-            .log_activity("Trusted peer certificate fingerprint added", "INFO");
+        self.inner.security.revoke_peer_identity(peer_id)?;
+        if self.inner.active_connections.read().await.contains_key(&peer_id) {
+            self.disconnect_peer(peer_id).await?;
+        }
+        self.inner.log_activity(
+            &format!("Blocked peer identity {peer_id}; trust was revoked."),
+            "WARN",
+        );
         Ok(self.get_security_snapshot())
     }
 
-    pub fn remove_trusted_peer_fingerprint(
+    pub async fn forget_trusted_peer(
         &self,
-        fingerprint: &str,
+        peer_id: Uuid,
     ) -> Result<SecuritySnapshot, PeerError> {
-        self.inner
-            .security
-            .remove_trusted_fingerprint(fingerprint)?;
-        self.inner
-            .log_activity("Trusted peer certificate fingerprint removed", "WARN");
+        self.inner.security.forget_peer_identity(peer_id)?;
+        if self.inner.active_connections.read().await.contains_key(&peer_id) {
+            self.disconnect_peer(peer_id).await?;
+        }
+        self.inner.log_activity(
+            &format!("Forgot trusted peer {peer_id}; it was not blocked."),
+            "INFO",
+        );
+        Ok(self.get_security_snapshot())
+    }
+
+    pub fn restore_revoked_peer(
+        &self,
+        peer_id: Uuid,
+    ) -> Result<SecuritySnapshot, PeerError> {
+        self.inner.security.restore_peer_identity(peer_id)?;
+        self.inner.log_activity(
+            &format!("Restored peer identity {peer_id}; it will be pinned again on next connection."),
+            "INFO",
+        );
         Ok(self.get_security_snapshot())
     }
 
@@ -693,7 +786,7 @@ impl PeerService {
             payload["transferId"] = json!(transfer_id.to_string());
         }
         connection
-            .send_request(REQUEST_FILE_INFO, Some(payload), CONNECT_TIMEOUT)
+            .send_request(REQUEST_FILE_INFO, Some(payload), FILE_INFO_TIMEOUT)
             .await
     }
 
@@ -803,6 +896,19 @@ impl PeerService {
                 file_name, file_size, sha256, offset, length, transfer_id, Duration::from_secs(30), cancellation, on_chunk,
             )
             .await
+    }
+
+    pub async fn list_upload_transfers(&self) -> Vec<Value> {
+        let connections = self.inner.active_connections.read().await.values().cloned().collect::<Vec<_>>();
+        let mut uploads = Vec::new();
+        for connection in connections {
+            uploads.extend(connection.list_upload_transfers().await);
+        }
+        uploads.sort_by(|left, right| {
+            left.get("startedAt").and_then(Value::as_str)
+                .cmp(&right.get("startedAt").and_then(Value::as_str))
+        });
+        uploads
     }
 
     pub async fn cancel_upload_transfer(
@@ -1000,7 +1106,7 @@ impl PeerServiceInner {
         self.shared_directory.open_file_range(file_name, expected_size).map_err(Into::into)
     }
 
-    pub(super) fn handle_remote_request(
+    pub(super) async fn handle_remote_request(
         &self,
         operation: &str,
         payload: &Value,
@@ -1049,7 +1155,20 @@ impl PeerServiceInner {
                         "A safe file name is required.",
                     ));
                 }
-                let source: SharedFileSource = self.shared_directory.open_file(name)?;
+                // Hashing a shared file may take several seconds (or longer for large
+                // files). Keep blocking disk I/O off the Tokio connection read loop,
+                // otherwise the peer cannot process requests or stream responses.
+                let file_name = name.to_owned();
+                let shared_directory = Arc::clone(&self.shared_directory);
+                let source: SharedFileSource = tokio::task::spawn_blocking(move || {
+                    shared_directory.open_file(&file_name)
+                })
+                .await
+                .map_err(|error| PeerError::with_cause(
+                    "FILE_METADATA_WORKER_FAILED",
+                    "The file metadata worker terminated unexpectedly.",
+                    error,
+                ))??;
                 Ok(json!({
                     "fileName": source.file_name(),
                     "size": source.size(),
@@ -1146,7 +1265,7 @@ impl PeerServiceInner {
         });
     }
 
-    fn log_activity(&self, message: &str, level: &str) {
+    pub(super) fn log_activity(&self, message: &str, level: &str) {
         let data = json!({
             "id": Uuid::new_v4().to_string(),
             "timestamp": now_rfc3339(),
@@ -1193,6 +1312,17 @@ async fn handle_incoming(
         _ => return,
     };
 
+    let remote_certificate = match tls_stream.get_ref().1.peer_certificates()
+        .and_then(|certificates| certificates.first()) {
+        Some(certificate) => certificate.as_ref().to_vec(),
+        None => return,
+    };
+    let certificate_peer_id = match inner.security
+        .peer_id_for_peer_certificate(&remote_certificate) {
+        Ok(peer_id) => peer_id,
+        Err(_) => return,
+    };
+
     let mut channel = framed_channel(tls_stream);
     let request = match timeout(HANDSHAKE_TIMEOUT, channel.read_json()).await {
         Ok(Ok(Some(frame))) => frame,
@@ -1218,6 +1348,25 @@ async fn handle_incoming(
             .write_json(&PeerProtocol::handshake_rejected("SELF_CONNECTION"))
             .await;
         return;
+    }
+    if remote.peer_id != certificate_peer_id {
+        let _ = channel
+            .write_json(&PeerProtocol::handshake_rejected("PEER_IDENTITY_MISMATCH"))
+            .await;
+        return;
+    }
+    let newly_trusted = match inner.security.trust_peer_certificate(remote.peer_id, &remote_certificate) {
+        Ok(newly_trusted) => newly_trusted,
+        Err(error) => {
+            let _ = channel.write_json(&PeerProtocol::handshake_rejected(error.code())).await;
+            return;
+        }
+    };
+    if newly_trusted {
+        inner.log_activity(
+            &format!("Trusted peer {} on first authenticated use (TOFU).", remote.peer_id),
+            "WARN",
+        );
     }
     if inner.peer_status() != PeerStatus::Running {
         let _ = channel

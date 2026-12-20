@@ -46,8 +46,8 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
             .expect("create second persistent peer identity"),
     );
 
-    let first = PeerService::with_security(Uuid::new_v4(), Arc::clone(&first_security));
-    let second = PeerService::with_security(Uuid::new_v4(), Arc::clone(&second_security));
+    let first = PeerService::with_security(first_security.local_peer_id(), Arc::clone(&first_security));
+    let second = PeerService::with_security(second_security.local_peer_id(), Arc::clone(&second_security));
 
     let first_share = temp.child("first-share");
     fs::create_dir(&first_share).unwrap();
@@ -68,19 +68,6 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
         .await
         .expect("start second peer on an ephemeral port");
 
-    let untrusted = second
-        .connect_peer("127.0.0.1", first_started.port)
-        .await
-        .expect_err("a peer without an explicit fingerprint pin must be rejected");
-    assert_eq!(untrusted.code(), "PEER_AUTHENTICATION_FAILED");
-    assert!(second.list_peers().await.is_empty());
-
-    first
-        .trust_peer_fingerprint(second.get_security_snapshot().local_fingerprint.as_str())
-        .expect("first peer trusts second certificate");
-    second
-        .trust_peer_fingerprint(first.get_security_snapshot().local_fingerprint.as_str())
-        .expect("second peer trusts first certificate");
     first
         .set_shared_directory(first_share.to_str().unwrap())
         .expect("configure first peer shared directory");
@@ -93,7 +80,9 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
     let remote = second
         .connect_peer("127.0.0.1", first_started.port)
         .await
-        .expect("perform TCP, TLS 1.3 and protocol-v1 handshake");
+        .expect("perform TCP, TLS 1.3 and first-use identity handshake");
+    assert!(first.get_security_snapshot().trusted_peer_ids.contains(&second.peer_id()));
+    assert!(second.get_security_snapshot().trusted_peer_ids.contains(&first.peer_id()));
     assert_eq!(remote.peer_id, first.peer_id());
     assert_eq!(remote.status, ConnectionStatus::Connected);
 
@@ -475,11 +464,8 @@ async fn simultaneous_connect_attempts_converge_to_one_preferred_connection() {
     let temp = TestDirectory::new();
     let first_security = Arc::new(PeerSecurityContext::new(temp.child("sim-first")).unwrap());
     let second_security = Arc::new(PeerSecurityContext::new(temp.child("sim-second")).unwrap());
-    let first = PeerService::with_security(Uuid::new_v4(), Arc::clone(&first_security));
-    let second = PeerService::with_security(Uuid::new_v4(), Arc::clone(&second_security));
-
-    first.trust_peer_fingerprint(second.get_security_snapshot().local_fingerprint.as_str()).unwrap();
-    second.trust_peer_fingerprint(first.get_security_snapshot().local_fingerprint.as_str()).unwrap();
+    let first = PeerService::with_security(first_security.local_peer_id(), Arc::clone(&first_security));
+    let second = PeerService::with_security(second_security.local_peer_id(), Arc::clone(&second_security));
 
     let first_started = first.start_peer(Some("127.0.0.1"), 0).await.unwrap();
     let second_started = second.start_peer(Some("127.0.0.1"), 0).await.unwrap();
@@ -533,11 +519,71 @@ async fn wait_for_peer_status(
     .expect("remote peer did not reach the expected connection state");
 }
 
-#[test]
-fn fingerprint_normalization_accepts_java_compatible_separators() {
-    let raw = "aa-bb".to_owned() + &"cc".repeat(29) + "dd";
-    let normalized = PeerSecurityContext::normalize_fingerprint(&raw).unwrap();
-    assert_eq!(normalized.len(), 95);
-    assert!(normalized.starts_with("AA:BB:CC:CC"));
-    assert!(PeerSecurityContext::normalize_fingerprint("not-a-fingerprint").is_err());
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disconnect_keeps_trust_and_forget_removes_pin_without_blocking_reconnect() {
+    let temp = TestDirectory::new();
+    let first_security = Arc::new(PeerSecurityContext::new(temp.child("forget-first")).unwrap());
+    let second_security = Arc::new(PeerSecurityContext::new(temp.child("forget-second")).unwrap());
+    let first = PeerService::with_security(first_security.local_peer_id(), Arc::clone(&first_security));
+    let second = PeerService::with_security(second_security.local_peer_id(), Arc::clone(&second_security));
+
+    let first_started = first.start_peer(Some("127.0.0.1"), 0).await.unwrap();
+    let second_started = second.start_peer(Some("127.0.0.1"), 0).await.unwrap();
+    second.connect_peer("127.0.0.1", first_started.port).await.unwrap();
+
+    wait_for_peer_status(&first, second.peer_id(), ConnectionStatus::Connected).await;
+    wait_for_peer_status(&second, first.peer_id(), ConnectionStatus::Connected).await;
+
+    // Disconnect only closes the active session; both public-key pins remain.
+    second.disconnect_peer(first.peer_id()).await.unwrap();
+    wait_for_peer_status(&first, second.peer_id(), ConnectionStatus::Disconnected).await;
+    assert!(first.get_security_snapshot().trusted_peer_ids.contains(&second.peer_id()));
+    assert!(second.get_security_snapshot().trusted_peer_ids.contains(&first.peer_id()));
+
+    // Forget removes only this device's pin and closes the active session.
+    // It does not add the peer to the blocked list.
+    first.connect_peer("127.0.0.1", second_started.port).await.unwrap();
+    wait_for_peer_status(&first, second.peer_id(), ConnectionStatus::Connected).await;
+    first.forget_trusted_peer(second.peer_id()).await.unwrap();
+    let forgotten = first.get_security_snapshot();
+    assert!(!forgotten.trusted_peer_ids.contains(&second.peer_id()));
+    assert!(!forgotten.revoked_peer_ids.contains(&second.peer_id()));
+    wait_for_peer_status(&first, second.peer_id(), ConnectionStatus::Disconnected).await;
+    wait_for_peer_status(&second, first.peer_id(), ConnectionStatus::Disconnected).await;
+
+    // The next valid handshake is a normal first-use TOFU, not a block.
+    first.connect_peer("127.0.0.1", second_started.port).await.unwrap();
+    wait_for_peer_status(&first, second.peer_id(), ConnectionStatus::Connected).await;
+    assert!(first.get_security_snapshot().trusted_peer_ids.contains(&second.peer_id()));
+    assert!(!first.get_security_snapshot().revoked_peer_ids.contains(&second.peer_id()));
+
+    first.close().await.unwrap();
+    second.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoking_a_peer_closes_its_session_and_blocks_reconnection() {
+    let temp = TestDirectory::new();
+    let first_security = Arc::new(PeerSecurityContext::new(temp.child("revoke-first")).unwrap());
+    let second_security = Arc::new(PeerSecurityContext::new(temp.child("revoke-second")).unwrap());
+    let first = PeerService::with_security(first_security.local_peer_id(), Arc::clone(&first_security));
+    let second = PeerService::with_security(second_security.local_peer_id(), Arc::clone(&second_security));
+
+    let first_started = first.start_peer(Some("127.0.0.1"), 0).await.unwrap();
+    second.start_peer(Some("127.0.0.1"), 0).await.unwrap();
+    second.connect_peer("127.0.0.1", first_started.port).await.unwrap();
+
+    wait_for_peer_status(&first, second.peer_id(), ConnectionStatus::Connected).await;
+    wait_for_peer_status(&second, first.peer_id(), ConnectionStatus::Connected).await;
+
+    let snapshot = first.revoke_trusted_peer(second.peer_id()).await.unwrap();
+    assert!(snapshot.revoked_peer_ids.contains(&second.peer_id()));
+    assert!(!snapshot.trusted_peer_ids.contains(&second.peer_id()));
+
+    wait_for_peer_status(&second, first.peer_id(), ConnectionStatus::Disconnected).await;
+    assert!(second.connect_peer("127.0.0.1", first_started.port).await.is_err());
+
+    first.close().await.unwrap();
+    second.close().await.unwrap();
 }

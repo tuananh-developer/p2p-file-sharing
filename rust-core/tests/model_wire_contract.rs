@@ -164,15 +164,17 @@ fn remaining_models_preserve_camel_case_field_names() {
 
     let security = SecuritySnapshot {
         protocol: "TLSv1.3".to_owned(),
-        local_fingerprint: "aa:bb".to_owned(),
-        trusted_fingerprints: vec!["cc:dd".to_owned()],
+        local_peer_id: Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap(),
+        trusted_peer_ids: vec![Uuid::parse_str("00000000-0000-0000-0000-000000000002").unwrap()],
+        revoked_peer_ids: vec![Uuid::parse_str("00000000-0000-0000-0000-000000000003").unwrap()],
     };
     assert_eq!(
         serde_json::to_value(security).unwrap(),
         json!({
             "protocol": "TLSv1.3",
-            "localFingerprint": "aa:bb",
-            "trustedFingerprints": ["cc:dd"]
+            "localPeerId": "00000000-0000-0000-0000-000000000001",
+            "trustedPeerIds": ["00000000-0000-0000-0000-000000000002"],
+            "revokedPeerIds": ["00000000-0000-0000-0000-000000000003"]
         })
     );
 
