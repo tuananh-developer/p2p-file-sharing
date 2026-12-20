@@ -1650,10 +1650,10 @@ function App() {
                     Available results are still shown.
                   </div>
                 )}
-                {connectedPeers.length === 0 && (
+                {connectedPeers.length === 0 && discoveredPeers.length === 0 && (
                   <div className="empty-line">
                     <Icon name="monitor" />
-                    Connect to a device before searching its files.
+                    No LAN devices discovered yet. Start Peer on the other devices and keep them on the same network.
                     <button
                       className="text-link"
                       onClick={() => setActivePage("devices")}
@@ -1666,7 +1666,7 @@ function App() {
                   <Empty
                     icon="search"
                     title="No files to show yet"
-                    detail="Search connected devices to see files available for download."
+                    detail="Run Search devices to list files shared by every discovered peer."
                   />
                 ) : (
                   <div className="remote-table">
