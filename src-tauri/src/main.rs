@@ -85,7 +85,7 @@ impl AppState {
 
         let transfers = TransferManager::new(TransferService::new(peer.clone()));
         let app_handle = app.handle().clone();
-        let discovery = Arc::new(DiscoveryService::new(Arc::new(move |event, data| {
+        let discovery = Arc::new(DiscoveryService::new(peer.clone(), Arc::new(move |event, data| {
             let payload = BackendEvent { event, data };
             let _ = app_handle.emit("p2p:event", payload);
         })));
