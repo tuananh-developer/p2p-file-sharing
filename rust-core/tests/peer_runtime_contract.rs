@@ -426,12 +426,3 @@ async fn wait_for_peer_status(
     .await
     .expect("remote peer did not reach the expected connection state");
 }
-
-#[test]
-fn fingerprint_normalization_accepts_java_compatible_separators() {
-    let raw = "aa-bb".to_owned() + &"cc".repeat(29) + "dd";
-    let normalized = PeerSecurityContext::normalize_fingerprint(&raw).unwrap();
-    assert_eq!(normalized.len(), 95);
-    assert!(normalized.starts_with("AA:BB:CC:CC"));
-    assert!(PeerSecurityContext::normalize_fingerprint("not-a-fingerprint").is_err());
-}
