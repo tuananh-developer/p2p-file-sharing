@@ -437,7 +437,7 @@ async fn disconnect_keeps_trust_and_forget_removes_pin_without_blocking_reconnec
     let second = PeerService::with_security(second_security.local_peer_id(), Arc::clone(&second_security));
 
     let first_started = first.start_peer(Some("127.0.0.1"), 0).await.unwrap();
-    second.start_peer(Some("127.0.0.1"), 0).await.unwrap();
+    let second_started = second.start_peer(Some("127.0.0.1"), 0).await.unwrap();
     second.connect_peer("127.0.0.1", first_started.port).await.unwrap();
 
     wait_for_peer_status(&first, second.peer_id(), ConnectionStatus::Connected).await;
@@ -451,7 +451,7 @@ async fn disconnect_keeps_trust_and_forget_removes_pin_without_blocking_reconnec
 
     // Forget removes only this device's pin and closes the active session.
     // It does not add the peer to the blocked list.
-    first.connect_peer("127.0.0.1", second.listening_port().await).await.unwrap();
+    first.connect_peer("127.0.0.1", second_started.port).await.unwrap();
     wait_for_peer_status(&first, second.peer_id(), ConnectionStatus::Connected).await;
     first.forget_trusted_peer(second.peer_id()).await.unwrap();
     let forgotten = first.get_security_snapshot();
@@ -461,7 +461,7 @@ async fn disconnect_keeps_trust_and_forget_removes_pin_without_blocking_reconnec
     wait_for_peer_status(&second, first.peer_id(), ConnectionStatus::Disconnected).await;
 
     // The next valid handshake is a normal first-use TOFU, not a block.
-    first.connect_peer("127.0.0.1", second.listening_port().await).await.unwrap();
+    first.connect_peer("127.0.0.1", second_started.port).await.unwrap();
     wait_for_peer_status(&first, second.peer_id(), ConnectionStatus::Connected).await;
     assert!(first.get_security_snapshot().trusted_peer_ids.contains(&second.peer_id()));
     assert!(!first.get_security_snapshot().revoked_peer_ids.contains(&second.peer_id()));
