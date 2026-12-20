@@ -1989,7 +1989,7 @@ function App() {
                 <div className="surface-heading">
                   <div>
                     <h2>Connected devices</h2>
-                    <p>Peers currently known to this device.</p>
+                    <p>Authenticated peers with their device name, IP address, TCP port and Peer ID.</p>
                   </div>
                   <button
                     className="button secondary small"
@@ -2774,9 +2774,9 @@ function App() {
               <section className="surface">
                 <div className="surface-heading">
                   <div>
-                    <h2>Local peer network</h2>
+                    <h2>This device network interfaces</h2>
                     <p>
-                      Configure how this device listens for direct connections.
+                      Local addresses this device listens on for direct connections. These are not remote devices.
                     </p>
                   </div>
                   <span
@@ -3220,9 +3220,20 @@ function PeerList({
           <span className="peer-icon">
             <Icon name="monitor" />
           </span>
-          <div>
+          <div className="peer-main">
             <b>{item.deviceName || "Unknown device"}</b>
-            <small>{item.host}:{item.port} · {item.peerId.slice(0, 8)}</small>
+            <small>
+              IP address: {item.host} · TCP port: {item.port}
+            </small>
+            <small>
+              Peer ID: <code>{item.peerId}</code>
+            </small>
+            <small>
+              {item.direction === "INCOMING" ? "Incoming connection" : "Outgoing connection"}
+              {item.connectedAt
+                ? " · Connected " + new Date(item.connectedAt).toLocaleString()
+                : ""}
+            </small>
           </div>
           <span
             className={
