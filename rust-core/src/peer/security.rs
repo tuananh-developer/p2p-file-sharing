@@ -268,7 +268,7 @@ impl PeerSecurityContext {
         }
 
         // Keep revoked fingerprints from older versions effective during migration.
-        let legacy_fingerprint = certificate_fingerprint(certificate_der)?;
+        let legacy_fingerprint = legacy_revocation_fingerprint(certificate_der)?;
         if self.legacy_blocked_certificates.contains(&legacy_fingerprint) {
             return Err(PeerError::new(
                 "PEER_IDENTITY_REVOKED",
@@ -531,7 +531,7 @@ fn stable_peer_id(public_key_der: &[u8]) -> Uuid {
 }
 
 /// Used only to honor certificate revocations written by older MESH versions.
-fn certificate_fingerprint(der: &[u8]) -> Result<String, PeerError> {
+fn legacy_revocation_fingerprint(der: &[u8]) -> Result<String, PeerError> {
     let (remaining, _) = X509Certificate::from_der(der).map_err(|error| {
         PeerError::with_cause(
             "TLS_INITIALIZATION_FAILED",
@@ -609,7 +609,7 @@ impl ServerCertVerifier for TofuServerVerifier {
     ) -> Result<ServerCertVerified, rustls::Error> {
         if !intermediates.is_empty() {
             return Err(rustls::Error::General(
-                "Expected exactly one pinned peer certificate.".into(),
+                "Expected exactly one peer certificate.".into(),
             ));
         }
         validate_peer_certificate(end_entity.as_ref(), now)?;
@@ -680,7 +680,7 @@ impl ClientCertVerifier for TofuClientVerifier {
     ) -> Result<ClientCertVerified, rustls::Error> {
         if !intermediates.is_empty() {
             return Err(rustls::Error::General(
-                "Expected exactly one pinned peer certificate.".into(),
+                "Expected exactly one peer certificate.".into(),
             ));
         }
         validate_peer_certificate(end_entity.as_ref(), now)?;
