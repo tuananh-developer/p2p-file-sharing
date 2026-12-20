@@ -30,6 +30,7 @@ use super::security::{PeerSecurityContext, TLS_PROTOCOL};
 
 pub const DEFAULT_LISTENING_PORT: i32 = 37_611;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const FILE_INFO_TIMEOUT: Duration = Duration::from_secs(60);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const STATUS_STOPPED: u8 = 0;
 const STATUS_STARTING: u8 = 1;
@@ -785,7 +786,7 @@ impl PeerService {
             payload["transferId"] = json!(transfer_id.to_string());
         }
         connection
-            .send_request(REQUEST_FILE_INFO, Some(payload), CONNECT_TIMEOUT)
+            .send_request(REQUEST_FILE_INFO, Some(payload), FILE_INFO_TIMEOUT)
             .await
     }
 
@@ -1073,7 +1074,7 @@ impl PeerServiceInner {
         self.shared_directory.open_file_range(file_name, expected_size).map_err(Into::into)
     }
 
-    pub(super) fn handle_remote_request(
+    pub(super) async fn handle_remote_request(
         &self,
         operation: &str,
         payload: &Value,
@@ -1122,7 +1123,20 @@ impl PeerServiceInner {
                         "A safe file name is required.",
                     ));
                 }
-                let source: SharedFileSource = self.shared_directory.open_file(name)?;
+                // Hashing a shared file may take several seconds (or longer for large
+                // files). Keep blocking disk I/O off the Tokio connection read loop,
+                // otherwise the peer cannot process requests or stream responses.
+                let file_name = name.to_owned();
+                let shared_directory = Arc::clone(&self.shared_directory);
+                let source: SharedFileSource = tokio::task::spawn_blocking(move || {
+                    shared_directory.open_file(&file_name)
+                })
+                .await
+                .map_err(|error| PeerError::with_cause(
+                    "FILE_METADATA_WORKER_FAILED",
+                    "The file metadata worker terminated unexpectedly.",
+                    error,
+                ))??;
                 Ok(json!({
                     "fileName": source.file_name(),
                     "size": source.size(),
@@ -1219,7 +1233,7 @@ impl PeerServiceInner {
         });
     }
 
-    fn log_activity(&self, message: &str, level: &str) {
+    pub(super) fn log_activity(&self, message: &str, level: &str) {
         let data = json!({
             "id": Uuid::new_v4().to_string(),
             "timestamp": now_rfc3339(),
