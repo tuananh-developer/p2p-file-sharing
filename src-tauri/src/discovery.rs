@@ -383,6 +383,20 @@ async fn record_authenticated_peer(
     }
 }
 
+fn report_scan_activity(
+    publish: &Arc<dyn Fn(String, Value) + Send + Sync>,
+    level: &str,
+    message: String,
+) {
+    publish("activityLogged".to_owned(), json!({
+        "id": Uuid::new_v4().to_string(),
+        "timestamp": OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_default(),
+        "category": "LAN_DISCOVERY",
+        "level": level,
+        "message": message,
+    }));
+}
+
 async fn scan_local_subnets(
     peer: PeerService,
     state: Arc<Mutex<DiscoveryState>>,
@@ -390,8 +404,26 @@ async fn scan_local_subnets(
     port: u16,
 ) {
     let targets = subnet_scan_targets();
+    let target_count = targets.len();
+    if target_count == 0 {
+        report_scan_activity(
+            &publish,
+            "WARN",
+            "LAN auto-scan found no eligible IPv4 subnets to inspect.".to_owned(),
+        );
+        return;
+    }
+    report_scan_activity(
+        &publish,
+        "INFO",
+        format!(
+            "LAN auto-scan started: {target_count} IPv4 address(es), TCP port {port}.",
+        ),
+    );
     let mut targets = targets.into_iter();
     let mut probes = JoinSet::new();
+    let mut open_endpoints = 0_usize;
+    let mut authenticated_peers = 0_usize;
 
     loop {
         while probes.len() < MAX_CONCURRENT_PROBES {
@@ -415,7 +447,13 @@ async fn scan_local_subnets(
             continue;
         };
 
+        open_endpoints += 1;
         let host = ip.to_string();
+        report_scan_activity(
+            &publish,
+            "INFO",
+            format!("LAN scan found TCP listener at {host}:{port}; verifying MESH identity."),
+        );
         let connected = peer.list_peers().await.into_iter().any(|known| {
             known.status == ConnectionStatus::Connected
                 && known.host == host
@@ -440,10 +478,39 @@ async fn scan_local_subnets(
                 None => peer.connect_peer(&host, port as i32).await,
             }
         }).await;
-        if let Ok(Ok(remote)) = connection {
-            record_authenticated_peer(&state, &publish, remote).await;
+        match connection {
+            Ok(Ok(remote)) => {
+                authenticated_peers += 1;
+                report_scan_activity(
+                    &publish,
+                    "INFO",
+                    format!(
+                        "Automatically connected to {} at {}:{} (Peer ID {}).",
+                        remote.device_name, remote.host, remote.port, remote.peer_id,
+                    ),
+                );
+                record_authenticated_peer(&state, &publish, remote).await;
+            }
+            Ok(Err(error)) => report_scan_activity(
+                &publish,
+                "WARN",
+                format!("TCP listener {host}:{port} rejected MESH authentication: {error}."),
+            ),
+            Err(_) => report_scan_activity(
+                &publish,
+                "WARN",
+                format!("MESH authentication timed out for {host}:{port}."),
+            ),
         }
     }
+    report_scan_activity(
+        &publish,
+        if authenticated_peers > 0 { "INFO" } else if open_endpoints > 0 { "WARN" } else { "INFO" },
+        format!(
+            "LAN auto-scan finished: {} address(es) checked, {open_endpoints} TCP listener(s), {authenticated_peers} authenticated peer(s).",
+            target_count,
+        ),
+    );
 }
 
 async fn handle_message(
