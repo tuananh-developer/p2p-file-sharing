@@ -46,7 +46,7 @@ Source-level command parity and unit tests do not prove end-to-end behavior. Run
 
 ## Tauri 3 CEF runtime
 
-- Pinned to the Tauri `3.0.0-alpha.8` runtime family and `tauri-runtime-cef` so Linux uses bundled Chromium rather than WebKitGTK.
+- Pinned to `tauri` `3.0.0-alpha.7`, `tauri-build` `3.0.0-alpha.5`, `tauri-runtime-cef` `3.0.0-alpha.8`, and dialog plugin `3.0.0-alpha.0` so Linux uses bundled Chromium rather than WebKitGTK.
 - The binary entry point uses `#[tauri_runtime_cef::cef_entry_point]` so Chromium renderer/GPU/network helper processes are dispatched before Tauri initializes.
 - `tauri-plugin-dialog` is pinned to its Tauri 3 alpha and uses `xdg-portal` with default GTK 3 features disabled; CEF's Linux runtime uses GTK 4.
 - The first build downloads the CEF distribution (about 1 GB) into `~/.cache/tauri-cef`; generated packages include Chromium and are substantially larger.
@@ -54,10 +54,10 @@ Source-level command parity and unit tests do not prove end-to-end behavior. Run
 
 ## Development on Linux
 
-Install Node.js 24+, pnpm 12.17.0, Rust 1.95+, Tauri CLI 3.0 alpha and the Tauri Linux dependencies (GTK 4, XDG Desktop Portal, libxdo, OpenSSL, NSS/NSPR, CUPS, GBM, ALSA, xkbcommon-x11, librsvg and patchelf).
+Install Node.js 24+, pnpm 12.17.0, Rust 1.95+, Tauri CLI 3.0 alpha and the Tauri Linux dependencies (GTK 4, `xdg-desktop-portal` plus a desktop portal backend, libxdo, OpenSSL, NSS/NSPR, CUPS, GBM, ALSA, xkbcommon-x11, librsvg and patchelf).
 
 ```bash
-cargo install tauri-cli --version "^3.0.0-alpha" --locked
+cargo install tauri-cli --version "^3.0.0-alpha" --locked --force
 pnpm install --frozen-lockfile
 pnpm dev
 ```

@@ -28,7 +28,7 @@
 - WebRTC DataChannel truyền file theo chunk có ACK và backpressure.
 - Xác minh safety code từ DTLS fingerprints trước khi bật truyền file.
 - Rust quản lý file handle, ghi nhận checkpoint nhận file, xác minh SHA-256 và publish an toàn.
-- WebRTC API và signaling client vẫn chạy trong React renderer/WebView; không còn phụ thuộc Java hoặc Electron.
+- WebRTC API và signaling client vẫn chạy trong React renderer/Chromium; không còn phụ thuộc Java hoặc Electron.
 
 ## Kiến trúc
 
@@ -99,7 +99,7 @@ src/shared/
 
 ## Chạy trên Linux
 
-Tauri 3 CEF đóng gói Chromium cùng ứng dụng. Lần build đầu tải khoảng 1 GB CEF vào `~/.cache/tauri-cef`; bundle lớn hơn WebKitGTK và cần GTK 4 cùng XDG Desktop Portal. Trên Linux, plugin dialog dùng `xdg-portal` để không nạp GTK 3 vào cùng tiến trình GTK 4.
+Tauri 3 CEF đóng gói Chromium cùng ứng dụng. Lần build đầu tải khoảng 1 GB CEF vào `~/.cache/tauri-cef`; bundle lớn hơn runtime dùng WebKitGTK và cần GTK 4 cùng dịch vụ XDG Desktop Portal (`xdg-desktop-portal` và backend phù hợp desktop). Trên Linux, plugin dialog dùng `xdg-portal` để không nạp GTK 3 vào cùng tiến trình GTK 4.
 
 Cài Tauri CLI:
 

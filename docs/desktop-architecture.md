@@ -34,7 +34,7 @@ The app selects `tauri_runtime_cef::Cef` and annotates the actual binary entry p
 - `rust-core` is an independent Cargo package named `p2p-core`. It has no Tauri dependency and contains framework-neutral P2P domain and networking logic.
 - `src-tauri` is the desktop integration package. It depends on `p2p-core` and provides the native application lifecycle, commands, app-data persistence and native dialogs.
 - `src/shared/contracts.ts` contains only TypeScript data shapes shared by the renderer and bridge; it is not a backend implementation.
-- `src/renderer` owns UI and browser APIs that require a WebView, including WebRTC negotiation and DataChannel.
+- `src/renderer` owns UI and browser APIs supplied by CEF/Chromium, including WebRTC negotiation and DataChannel.
 
 ## LAN data path
 
@@ -53,7 +53,7 @@ The renderer uses WebRTC signaling and an ordered DataChannel inside the Tauri C
 
 The renderer asks Rust to open a file inside the configured shared directory. Rust returns a bounded file handle and exposes chunk reads. For incoming files, Rust writes chunks to restricted staging storage, persists checkpoints, validates the complete SHA-256 and publishes without overwriting an existing destination.
 
-WebRTC itself remains renderer-side because the current transport uses the WebView's browser WebRTC APIs. This does not reintroduce Java or Electron.
+WebRTC itself remains renderer-side because the current transport uses Chromium's browser WebRTC APIs. This does not reintroduce Java or Electron.
 
 ## Security boundaries
 
