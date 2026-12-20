@@ -387,12 +387,13 @@ impl PeerService {
 
         let remote_certificate = tls_stream.get_ref().1.peer_certificates()
             .and_then(|certificates| certificates.first())
+            .map(|certificate| certificate.as_ref().to_vec())
             .ok_or_else(|| PeerError::new(
                 "PEER_AUTHENTICATION_FAILED",
                 "The remote TLS endpoint did not present a peer certificate.",
             ))?;
         let certificate_peer_id = self.inner.security
-            .peer_id_for_peer_certificate(remote_certificate.as_ref())?;
+            .peer_id_for_peer_certificate(&remote_certificate)?;
 
         let mut channel = framed_channel(tls_stream);
         let local_port = self.inner.listening_port.load(Ordering::Acquire) as i32;
@@ -458,7 +459,7 @@ impl PeerService {
         self.inner.ensure_running()?;
 
         let newly_trusted = self.inner.security
-            .trust_peer_certificate(remote.peer_id, remote_certificate.as_ref())?;
+            .trust_peer_certificate(remote.peer_id, &remote_certificate)?;
         if newly_trusted {
             self.inner.log_activity(
                 &format!("Trusted peer {} on first authenticated use (TOFU).", remote.peer_id),
@@ -1245,11 +1246,11 @@ async fn handle_incoming(
 
     let remote_certificate = match tls_stream.get_ref().1.peer_certificates()
         .and_then(|certificates| certificates.first()) {
-        Some(certificate) => certificate,
+        Some(certificate) => certificate.as_ref().to_vec(),
         None => return,
     };
     let certificate_peer_id = match inner.security
-        .peer_id_for_peer_certificate(remote_certificate.as_ref()) {
+        .peer_id_for_peer_certificate(&remote_certificate) {
         Ok(peer_id) => peer_id,
         Err(_) => return,
     };
@@ -1286,7 +1287,7 @@ async fn handle_incoming(
             .await;
         return;
     }
-    let newly_trusted = match inner.security.trust_peer_certificate(remote.peer_id, remote_certificate.as_ref()) {
+    let newly_trusted = match inner.security.trust_peer_certificate(remote.peer_id, &remote_certificate) {
         Ok(newly_trusted) => newly_trusted,
         Err(error) => {
             let _ = channel.write_json(&PeerProtocol::handshake_rejected(error.code())).await;
