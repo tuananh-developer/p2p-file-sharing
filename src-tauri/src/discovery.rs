@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -299,12 +299,43 @@ fn subnet_scan_hosts(address: Ipv4Addr, netmask: Ipv4Addr) -> Vec<Ipv4Addr> {
         .collect()
 }
 
+fn interleave_subnet_targets(
+    subnets: impl IntoIterator<Item = Vec<Ipv4Addr>>,
+    local_addresses: &BTreeSet<Ipv4Addr>,
+) -> Vec<Ipv4Addr> {
+    let subnets = subnets.into_iter().collect::<Vec<_>>();
+    let max_len = subnets.iter().map(Vec::len).max().unwrap_or(0);
+    let mut targets = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for index in 0..max_len {
+        for subnet in &subnets {
+            let Some(target) = subnet.get(index).copied() else {
+                continue;
+            };
+            if target.is_unspecified()
+                || target.is_loopback()
+                || target.is_multicast()
+                || local_addresses.contains(&target)
+                || !seen.insert(target)
+            {
+                continue;
+            }
+            targets.push(target);
+            if targets.len() >= MAX_SCAN_TARGETS {
+                return targets;
+            }
+        }
+    }
+    targets
+}
+
 fn subnet_scan_targets() -> Vec<Ipv4Addr> {
     let Ok(interfaces) = getifaddrs::getifaddrs() else {
         return Vec::new();
     };
     let mut local_addresses = BTreeSet::new();
-    let mut targets = BTreeSet::new();
+    let mut subnet_targets = BTreeMap::<(u32, u32), Vec<Ipv4Addr>>::new();
 
     for interface in interfaces {
         if !interface.flags.contains(getifaddrs::InterfaceFlags::UP)
@@ -321,24 +352,16 @@ fn subnet_scan_targets() -> Vec<Ipv4Addr> {
         let Some(IpAddr::V4(netmask)) = interface.address.netmask() else {
             continue;
         };
-        for target in subnet_scan_hosts(address, netmask) {
-            if target.is_unspecified() || target.is_loopback() || target.is_multicast() {
-                continue;
-            }
-            targets.insert(target);
-            if targets.len() >= MAX_SCAN_TARGETS {
-                break;
-            }
+        let prefix = u32::from(netmask).count_ones();
+        if !(23..=30).contains(&prefix) {
+            continue;
         }
-        if targets.len() >= MAX_SCAN_TARGETS {
-            break;
-        }
+        let network = u32::from(address) & u32::from(netmask);
+        subnet_targets.entry((network, u32::from(netmask)))
+            .or_insert_with(|| subnet_scan_hosts(address, netmask));
     }
 
-    targets
-        .into_iter()
-        .filter(|target| !local_addresses.contains(target))
-        .collect()
+    interleave_subnet_targets(subnet_targets.into_values(), &local_addresses)
 }
 
 async fn record_authenticated_peer(
@@ -941,6 +964,27 @@ mod tests {
         drop(peer_a);
         drop(peer_b);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn interleaves_targets_from_multiple_local_subnets() {
+        let local = BTreeSet::from([Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(192, 168, 122, 1)]);
+        let targets = interleave_subnet_targets(
+            vec![
+                vec![Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 3)],
+                vec![Ipv4Addr::new(192, 168, 122, 2), Ipv4Addr::new(192, 168, 122, 3)],
+            ],
+            &local,
+        );
+        assert_eq!(
+            targets,
+            vec![
+                Ipv4Addr::new(10, 0, 0, 2),
+                Ipv4Addr::new(192, 168, 122, 2),
+                Ipv4Addr::new(10, 0, 0, 3),
+                Ipv4Addr::new(192, 168, 122, 3),
+            ],
+        );
     }
 
     #[test]
