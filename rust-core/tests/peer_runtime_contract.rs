@@ -45,8 +45,8 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
             .expect("create second persistent peer identity"),
     );
 
-    let first = PeerService::with_security(Uuid::new_v4(), Arc::clone(&first_security));
-    let second = PeerService::with_security(Uuid::new_v4(), Arc::clone(&second_security));
+    let first = PeerService::with_security(first_security.local_peer_id(), Arc::clone(&first_security));
+    let second = PeerService::with_security(second_security.local_peer_id(), Arc::clone(&second_security));
 
     let first_share = temp.child("first-share");
     fs::create_dir(&first_share).unwrap();
@@ -67,19 +67,6 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
         .await
         .expect("start second peer on an ephemeral port");
 
-    let untrusted = second
-        .connect_peer("127.0.0.1", first_started.port)
-        .await
-        .expect_err("a peer without an explicit fingerprint pin must be rejected");
-    assert_eq!(untrusted.code(), "PEER_AUTHENTICATION_FAILED");
-    assert!(second.list_peers().await.is_empty());
-
-    first
-        .trust_peer_fingerprint(second.get_security_snapshot().local_fingerprint.as_str())
-        .expect("first peer trusts second certificate");
-    second
-        .trust_peer_fingerprint(first.get_security_snapshot().local_fingerprint.as_str())
-        .expect("second peer trusts first certificate");
     first
         .set_shared_directory(first_share.to_str().unwrap())
         .expect("configure first peer shared directory");
@@ -92,7 +79,13 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
     let remote = second
         .connect_peer("127.0.0.1", first_started.port)
         .await
-        .expect("perform TCP, TLS 1.3 and protocol-v1 handshake");
+        .expect("perform TCP, TLS 1.3 and first-use identity handshake");
+    assert!(first.get_security_snapshot().trusted_fingerprints.contains(
+        &second.get_security_snapshot().local_fingerprint
+    ));
+    assert!(second.get_security_snapshot().trusted_fingerprints.contains(
+        &first.get_security_snapshot().local_fingerprint
+    ));
     assert_eq!(remote.peer_id, first.peer_id());
     assert_eq!(remote.status, ConnectionStatus::Connected);
 
@@ -383,11 +376,8 @@ async fn simultaneous_connect_attempts_converge_to_one_preferred_connection() {
     let temp = TestDirectory::new();
     let first_security = Arc::new(PeerSecurityContext::new(temp.child("sim-first")).unwrap());
     let second_security = Arc::new(PeerSecurityContext::new(temp.child("sim-second")).unwrap());
-    let first = PeerService::with_security(Uuid::new_v4(), Arc::clone(&first_security));
-    let second = PeerService::with_security(Uuid::new_v4(), Arc::clone(&second_security));
-
-    first.trust_peer_fingerprint(second.get_security_snapshot().local_fingerprint.as_str()).unwrap();
-    second.trust_peer_fingerprint(first.get_security_snapshot().local_fingerprint.as_str()).unwrap();
+    let first = PeerService::with_security(first_security.local_peer_id(), Arc::clone(&first_security));
+    let second = PeerService::with_security(second_security.local_peer_id(), Arc::clone(&second_security));
 
     let first_started = first.start_peer(Some("127.0.0.1"), 0).await.unwrap();
     let second_started = second.start_peer(Some("127.0.0.1"), 0).await.unwrap();
