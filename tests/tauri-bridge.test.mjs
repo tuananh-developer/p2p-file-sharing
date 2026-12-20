@@ -77,6 +77,7 @@ test("Tauri bridge maps every public bridge method to the native API", async (t)
   await api.files.search("report");
   await api.security.getStatus();
   await api.security.revokePeer("peer-id");
+  await api.security.forgetPeer("peer-id");
   await api.security.restorePeer("peer-id");
   await api.transfer.download("peer-id", "report.pdf");
   await api.transfer.downloadMulti(["peer-a", "peer-b"], "report.pdf");
@@ -103,7 +104,7 @@ test("Tauri bridge maps every public bridge method to the native API", async (t)
     "peer_connect", "peer_disconnect", "peer_get_device_name", "peer_set_device_name",
     "share_set_directory", "share_get_directory", "share_list_local_files",
     "files_list_remote", "files_search",
-    "security_get_status", "security_revoke_peer", "security_restore_peer",
+    "security_get_status", "security_revoke_peer", "security_forget_peer", "security_restore_peer",
     "transfer_download", "transfer_download_multi", "transfer_cancel", "transfer_list",
     "transfer_list_resumable", "download_directories_list", "transfer_list_resumable", "transfer_resume",
     "upload_transfer_list", "upload_transfer_cancel",
@@ -205,7 +206,7 @@ test("Tauri bridge commands are implemented and registered by the Rust runtime",
 
   assert.deepEqual(missingRegistration, [], "every bridge invocation must be registered in generate_handler!");
   assert.deepEqual(missingImplementation, [], "every bridge invocation must have a #[tauri::command] Rust implementation");
-  assert.equal(bridgeCommands.size, 36, "update the parity audit when the public bridge contract changes");
+  assert.equal(bridgeCommands.size, 37, "update the parity audit when the public bridge contract changes");
 });
 
 
