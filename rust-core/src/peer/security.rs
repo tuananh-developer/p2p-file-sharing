@@ -811,7 +811,7 @@ mod tests {
         let legacy_path = directory.join("blocked-peer-fingerprints.txt");
         std::fs::create_dir_all(&directory).unwrap();
         let old_fingerprint = hex::encode_upper(Sha256::digest(&remote.certificate_der));
-        std::fs::write(&legacy_path, format!("{old_fingerprint}\\n")).unwrap();
+        std::fs::write(&legacy_path, format!("{old_fingerprint}\n")).unwrap();
 
         let context = PeerSecurityContext::new(&directory).unwrap();
         assert!(!legacy_path.exists());
