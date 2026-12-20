@@ -379,7 +379,7 @@ impl PeerService {
             PeerError::with_cause(
                 "PEER_AUTHENTICATION_FAILED",
                 format!(
-                    "TLS 1.3 mutual authentication failed. Both devices must explicitly trust each other's SHA-256 certificate fingerprint before connecting. {error}"
+                    "TLS 1.3 peer authentication failed. The presented certificate or previously trusted identity was rejected. {error}"
                 ),
                 error,
             )
@@ -393,6 +393,8 @@ impl PeerService {
             ))?;
         let remote_fingerprint = self.inner.security
             .fingerprint_for_peer_certificate(remote_certificate.as_ref())?;
+        let certificate_peer_id = self.inner.security
+            .peer_id_for_peer_certificate(remote_certificate.as_ref())?;
 
         let mut channel = framed_channel(tls_stream);
         let local_port = self.inner.listening_port.load(Ordering::Acquire) as i32;
@@ -441,6 +443,12 @@ impl PeerService {
             return Err(PeerError::new(
                 "HANDSHAKE_FAILED",
                 "A peer cannot connect to itself.",
+            ));
+        }
+        if remote.peer_id != certificate_peer_id {
+            return Err(PeerError::new(
+                "PEER_IDENTITY_MISMATCH",
+                "The peer ID in the application handshake does not match the presented TLS certificate.",
             ));
         }
         if expected_peer_id.is_some_and(|expected| expected != remote.peer_id) {
@@ -1243,6 +1251,11 @@ async fn handle_incoming(
         Ok(fingerprint) => fingerprint,
         Err(_) => return,
     };
+    let certificate_peer_id = match inner.security
+        .peer_id_for_peer_certificate(remote_certificate.as_ref()) {
+        Ok(peer_id) => peer_id,
+        Err(_) => return,
+    };
 
     let mut channel = framed_channel(tls_stream);
     let request = match timeout(HANDSHAKE_TIMEOUT, channel.read_json()).await {
@@ -1267,6 +1280,12 @@ async fn handle_incoming(
     if remote.peer_id == inner.peer_id {
         let _ = channel
             .write_json(&PeerProtocol::handshake_rejected("SELF_CONNECTION"))
+            .await;
+        return;
+    }
+    if remote.peer_id != certificate_peer_id {
+        let _ = channel
+            .write_json(&PeerProtocol::handshake_rejected("PEER_IDENTITY_MISMATCH"))
             .await;
         return;
     }
