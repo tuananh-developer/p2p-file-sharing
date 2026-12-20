@@ -1,20 +1,26 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use p2p_core::model::{ConnectionStatus, RemotePeerSnapshot};
+use p2p_core::peer::PeerService;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
-use tokio::net::UdpSocket;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Mutex;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use uuid::Uuid;
 
 const DISCOVERY_PORT: u16 = 37_612;
 const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(3);
+const SCAN_INTERVAL: Duration = Duration::from_secs(10);
+const TCP_PROBE_TIMEOUT: Duration = Duration::from_millis(350);
+const AUTO_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_CONCURRENT_PROBES: usize = 32;
+const MAX_SCAN_TARGETS: usize = 2_048;
 const PEER_TTL: Duration = Duration::from_secs(15);
 const MAX_DATAGRAM_BYTES: usize = 4_096;
 const MAX_DISCOVERED_PEERS: usize = 100;
@@ -62,14 +68,19 @@ struct DiscoveryState {
 }
 
 pub struct DiscoveryService {
+    peer: PeerService,
     state: Arc<Mutex<DiscoveryState>>,
     task: Mutex<Option<JoinHandle<()>>>,
     publish: Arc<dyn Fn(String, Value) + Send + Sync>,
 }
 
 impl DiscoveryService {
-    pub fn new(publish: Arc<dyn Fn(String, Value) + Send + Sync>) -> Self {
+    pub fn new(
+        peer: PeerService,
+        publish: Arc<dyn Fn(String, Value) + Send + Sync>,
+    ) -> Self {
         Self {
+            peer,
             state: Arc::new(Mutex::new(DiscoveryState::default())),
             task: Mutex::new(None),
             publish,
@@ -110,12 +121,25 @@ impl DiscoveryService {
 
         let state = Arc::clone(&self.state);
         let publish = Arc::clone(&self.publish);
+        let peer = self.peer.clone();
+        let peer_port = identity.port;
         let task = tokio::spawn(async move {
             let mut announce = tokio::time::interval(ANNOUNCE_INTERVAL);
             let mut expire = tokio::time::interval(ANNOUNCE_INTERVAL);
+            let mut scan = tokio::time::interval(SCAN_INTERVAL);
+            let mut scan_tasks = JoinSet::new();
             let mut buffer = [0_u8; MAX_DATAGRAM_BYTES + 1];
             loop {
                 tokio::select! {
+                    _ = scan.tick(), if scan_tasks.is_empty() => {
+                        let peer = peer.clone();
+                        let state = Arc::clone(&state);
+                        let publish = Arc::clone(&publish);
+                        scan_tasks.spawn(async move {
+                            scan_local_subnets(peer, state, publish, peer_port).await;
+                        });
+                    }
+                    Some(_) = scan_tasks.join_next(), if !scan_tasks.is_empty() => {}
                     _ = announce.tick() => {
                         let current_identity = state.lock().await.identity.clone();
                         if let Some(identity) = current_identity {
@@ -202,7 +226,10 @@ fn broadcast_targets() -> Vec<Ipv4Addr> {
     let mut targets = BTreeSet::new();
     if let Ok(interfaces) = getifaddrs::getifaddrs() {
         for interface in interfaces {
-            if !interface.flags.contains(getifaddrs::InterfaceFlags::UP) || interface.flags.contains(getifaddrs::InterfaceFlags::LOOPBACK) {
+            if !interface.flags.contains(getifaddrs::InterfaceFlags::UP)
+                || interface.flags.contains(getifaddrs::InterfaceFlags::LOOPBACK)
+                || is_container_interface(&interface.name)
+            {
                 continue;
             }
             let Some(IpAddr::V4(address)) = interface.address.ip_addr() else { continue; };
@@ -233,6 +260,181 @@ fn broadcast_targets() -> Vec<Ipv4Addr> {
 
 fn broadcast_from_netmask(address: Ipv4Addr, netmask: Ipv4Addr) -> Ipv4Addr {
     Ipv4Addr::from(u32::from(address) | !u32::from(netmask))
+}
+
+fn is_container_interface(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name == "docker0"
+        || name.starts_with("docker")
+        || name.starts_with("podman")
+        || name.starts_with("veth")
+        || name.starts_with("cni")
+        || (name.starts_with("br-")
+            && name[3..].len() >= 6
+            && name[3..].bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+fn subnet_scan_hosts(address: Ipv4Addr, netmask: Ipv4Addr) -> Vec<Ipv4Addr> {
+    let mask = u32::from(netmask);
+    let prefix = mask.count_ones();
+    if !(23..=30).contains(&prefix) {
+        return Vec::new();
+    }
+    let expected_mask = u32::MAX << (32 - prefix);
+    if mask != expected_mask {
+        return Vec::new();
+    }
+
+    let address_bits = u32::from(address);
+    let network = address_bits & mask;
+    let broadcast = network | !mask;
+    if broadcast <= network + 1 {
+        return Vec::new();
+    }
+
+    (network + 1..broadcast)
+        .filter(|candidate| *candidate != address_bits)
+        .map(Ipv4Addr::from)
+        .collect()
+}
+
+fn subnet_scan_targets() -> Vec<Ipv4Addr> {
+    let Ok(interfaces) = getifaddrs::getifaddrs() else {
+        return Vec::new();
+    };
+    let mut local_addresses = BTreeSet::new();
+    let mut targets = BTreeSet::new();
+
+    for interface in interfaces {
+        if !interface.flags.contains(getifaddrs::InterfaceFlags::UP)
+            || interface.flags.contains(getifaddrs::InterfaceFlags::LOOPBACK)
+            || is_container_interface(&interface.name)
+        {
+            continue;
+        }
+        let Some(IpAddr::V4(address)) = interface.address.ip_addr() else {
+            continue;
+        };
+        local_addresses.insert(address);
+
+        let Some(IpAddr::V4(netmask)) = interface.address.netmask() else {
+            continue;
+        };
+        for target in subnet_scan_hosts(address, netmask) {
+            if target.is_unspecified() || target.is_loopback() || target.is_multicast() {
+                continue;
+            }
+            targets.insert(target);
+            if targets.len() >= MAX_SCAN_TARGETS {
+                break;
+            }
+        }
+        if targets.len() >= MAX_SCAN_TARGETS {
+            break;
+        }
+    }
+
+    targets
+        .into_iter()
+        .filter(|target| !local_addresses.contains(target))
+        .collect()
+}
+
+async fn record_authenticated_peer(
+    state: &Arc<Mutex<DiscoveryState>>,
+    publish: &Arc<dyn Fn(String, Value) + Send + Sync>,
+    remote: RemotePeerSnapshot,
+) {
+    if remote.status != ConnectionStatus::Connected {
+        return;
+    }
+    let peer_id = remote.peer_id;
+    let now = Instant::now();
+    let last_seen_at = OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_default();
+    let should_publish;
+    {
+        let mut state = state.lock().await;
+        if state.identity.as_ref().is_some_and(|identity| identity.peer_id == peer_id) {
+            return;
+        }
+        if !state.peers.contains_key(&peer_id) && state.peers.len() >= MAX_DISCOVERED_PEERS {
+            return;
+        }
+        let changed = state.peers.get(&peer_id).is_none_or(|existing| {
+            existing.snapshot.device_name != remote.device_name
+                || existing.snapshot.host != remote.host
+                || existing.snapshot.port != remote.port
+        });
+        state.peers.insert(peer_id, DiscoveredPeer {
+            snapshot: DiscoveredPeerSnapshot {
+                peer_id: peer_id.to_string(),
+                device_name: remote.device_name,
+                host: remote.host,
+                port: remote.port,
+                last_seen_at,
+            },
+            last_seen: now,
+            last_published: now,
+        });
+        should_publish = changed;
+    }
+    if should_publish {
+        publish_snapshot(state, publish).await;
+    }
+}
+
+async fn scan_local_subnets(
+    peer: PeerService,
+    state: Arc<Mutex<DiscoveryState>>,
+    publish: Arc<dyn Fn(String, Value) + Send + Sync>,
+    port: u16,
+) {
+    let targets = subnet_scan_targets();
+    let mut targets = targets.into_iter();
+    let mut probes = JoinSet::new();
+
+    loop {
+        while probes.len() < MAX_CONCURRENT_PROBES {
+            let Some(ip) = targets.next() else { break; };
+            let endpoint = SocketAddr::new(IpAddr::V4(ip), port);
+            probes.spawn(async move {
+                match tokio::time::timeout(TCP_PROBE_TIMEOUT, TcpStream::connect(endpoint)).await {
+                    Ok(Ok(stream)) => {
+                        drop(stream);
+                        Some(ip)
+                    }
+                    _ => None,
+                }
+            });
+        }
+
+        let Some(result) = probes.join_next().await else {
+            break;
+        };
+        let Ok(Some(ip)) = result else {
+            continue;
+        };
+
+        let host = ip.to_string();
+        let connected = peer.list_peers().await.into_iter().any(|known| {
+            known.status == ConnectionStatus::Connected
+                && known.host == host
+                && known.port == port as i32
+        });
+        if connected {
+            continue;
+        }
+
+        // The TCP probe only locates a candidate. The actual connection must
+        // complete MESH's TLS 1.3 certificate and protocol handshake before
+        // it is exposed as discovered or pinned through TOFU.
+        if let Ok(Ok(remote)) = tokio::time::timeout(
+            AUTO_CONNECT_TIMEOUT,
+            peer.connect_peer(&host, port as i32),
+        ).await {
+            record_authenticated_peer(&state, &publish, remote).await;
+        }
+    }
 }
 
 async fn handle_message(
@@ -501,6 +703,23 @@ mod tests {
 
         let peers = state.lock().await.peers.len();
         assert_eq!(peers, 1, "the incoming peer should be recorded");
+    }
+
+    #[test]
+    fn scans_only_bounded_local_subnets_and_skips_the_local_address() {
+        let hosts = subnet_scan_hosts(
+            Ipv4Addr::new(192, 168, 122, 1),
+            Ipv4Addr::new(255, 255, 255, 0),
+        );
+        assert_eq!(hosts.len(), 253);
+        assert!(hosts.contains(&Ipv4Addr::new(192, 168, 122, 2)));
+        assert!(hosts.contains(&Ipv4Addr::new(192, 168, 122, 254)));
+        assert!(!hosts.contains(&Ipv4Addr::new(192, 168, 122, 1)));
+
+        assert!(subnet_scan_hosts(
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(255, 255, 0, 0),
+        ).is_empty());
     }
 
     #[test]
