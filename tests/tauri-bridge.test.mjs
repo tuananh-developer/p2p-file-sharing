@@ -76,8 +76,8 @@ test("Tauri bridge maps every public bridge method to the native API", async (t)
   await api.files.listRemote("peer-id");
   await api.files.search("report");
   await api.security.getStatus();
-  await api.security.trustPeer("aa:bb");
-  await api.security.untrustPeer("aa:bb");
+  await api.security.revokePeer("peer-id");
+  await api.security.restorePeer("peer-id");
   await api.transfer.download("peer-id", "report.pdf");
   await api.transfer.downloadMulti(["peer-a", "peer-b"], "report.pdf");
   await api.transfer.cancel("task-id");
@@ -103,7 +103,7 @@ test("Tauri bridge maps every public bridge method to the native API", async (t)
     "peer_connect", "peer_disconnect", "peer_get_device_name", "peer_set_device_name",
     "share_set_directory", "share_get_directory", "share_list_local_files",
     "files_list_remote", "files_search",
-    "security_get_status", "security_trust_peer", "security_untrust_peer",
+    "security_get_status", "security_revoke_peer", "security_restore_peer",
     "transfer_download", "transfer_download_multi", "transfer_cancel", "transfer_list",
     "transfer_list_resumable", "download_directories_list", "transfer_list_resumable", "transfer_resume",
     "upload_transfer_list", "upload_transfer_cancel",
