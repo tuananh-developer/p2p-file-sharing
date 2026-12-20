@@ -844,7 +844,35 @@ impl PeerConnection {
             return;
         }
 
-        let result = service.handle_remote_request(operation, payload);
+        let metadata_name = (operation == REQUEST_FILE_INFO)
+            .then(|| payload.get("fileName").and_then(Value::as_str))
+            .flatten()
+            .unwrap_or("<invalid filename>");
+        if operation == REQUEST_FILE_INFO {
+            service.log_activity(
+                &format!("Received file metadata request for '{}' from {}.", metadata_name, self.remote.device_name),
+                "INFO",
+            );
+        }
+
+        let result = service.handle_remote_request(operation, payload).await;
+        if operation == REQUEST_FILE_INFO {
+            match &result {
+                Ok(data) => service.log_activity(
+                    &format!(
+                        "Prepared metadata for '{}' ({} bytes) for {}.",
+                        metadata_name,
+                        data.get("size").and_then(Value::as_u64).unwrap_or_default(),
+                        self.remote.device_name,
+                    ),
+                    "INFO",
+                ),
+                Err(error) => service.log_activity(
+                    &format!("Could not prepare metadata for '{}' for {}: {}", metadata_name, self.remote.device_name, error),
+                    "ERROR",
+                ),
+            }
+        }
         if let Ok(data) = &result {
             if operation == REQUEST_FILE_INFO {
                 self.begin_upload_transfer(payload, data).await;
