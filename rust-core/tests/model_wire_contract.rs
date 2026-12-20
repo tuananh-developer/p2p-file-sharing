@@ -1,7 +1,7 @@
 use p2p_core::model::{
     ConnectionDirection, ConnectionStatus, FileSearchError, FileSearchResponse,
     NetworkAddressSnapshot, PeerSnapshot, PeerStatus, SharedDirectorySnapshot,
-    SecuritySnapshot, TransferSnapshot, TransferStatus,
+    TransferSnapshot, TransferStatus,
 };
 use serde_json::json;
 use uuid::Uuid;
