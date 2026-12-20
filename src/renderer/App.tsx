@@ -2038,7 +2038,7 @@ function App() {
                 )}
                 <small className="hint">
                   Discovery only finds a device endpoint; it does not authenticate the peer.
-                  TLS certificate fingerprint verification is still required before a trusted connection.
+                  MESH verifies the certificate's public key against the peer's stable ID and pins it after the first successful handshake.
                   Manual IP connection remains available below.
                 </small>
               </section>
