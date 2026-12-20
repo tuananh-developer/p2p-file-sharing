@@ -1,11 +1,11 @@
-# Rust + Tauri 2 migration
+# Rust + Tauri 3 + CEF migration
 
-The desktop runtime on this branch is Tauri 2 + Rust. The legacy Java backend, Electron Main/Preload runtime, Gradle build and JSON Lines child-process bridge have been removed. React + TypeScript remains the UI layer.
+The desktop runtime on this branch is Tauri 3 + CEF + Rust. The legacy Java backend, Electron Main/Preload runtime, Gradle build and JSON Lines child-process bridge have been removed. React + TypeScript remains the UI layer.
 
 ## Runtime layout
 
 - `rust-core/`: independent Cargo package `p2p-core` for domain models, TCP protocol, sharing, TLS-authenticated peers and LAN transfers.
-- `src-tauri/`: Tauri 2 desktop package. It owns native commands, LAN discovery, settings, transfer history, download-directory history and safe Internet file storage.
+- `src-tauri/`: Tauri 3 desktop package using CEF/Chromium. It owns native commands, LAN discovery, settings, transfer history, download-directory history and safe Internet file storage.
 - `src/renderer/`: React + TypeScript UI and WebRTC browser transport.
 - `src/shared/contracts.ts`: renderer-facing API and event contracts.
 - `src/renderer/tauriBridge.ts`: maps the typed `window.p2p` API to Tauri commands and `p2p:event`.
@@ -26,7 +26,7 @@ No Java process is spawned. All former Java P2P model, protocol, sharing, peer a
 
 ## Runtime boundary
 
-The WebRTC peer connection, ICE negotiation, signaling client and DataChannel remain in `src/renderer/internetPeer.ts`, using the WebView's browser WebRTC APIs. Rust owns file access, receive staging and durable checkpoints. This is not a Java dependency; it is the renderer's browser-networking layer.
+The WebRTC peer connection, ICE negotiation, signaling client and DataChannel remain in `src/renderer/internetPeer.ts`, using Chromium's browser WebRTC APIs through the Tauri 3 CEF runtime. Rust owns file access, receive staging and durable checkpoints. This is not a Java dependency; it is the renderer's browser-networking layer.
 
 ## Parity status
 
@@ -39,17 +39,25 @@ The WebRTC peer connection, ICE negotiation, signaling client and DataChannel re
 | LAN transfer | Rust transfer manager, ranges, multi-source, resume | Two-device loss/restart/cancel tests |
 | Upload/download history | Persistent Rust stores | Restart recovery in packaged app |
 | Tauri bridge | All public calls mapped to native commands | Run UI flows against actual desktop process |
-| Internet transfer | Renderer WebRTC + Rust file adapter | WebKitGTK Direct ICE and TURN relay tests |
+| Internet transfer | Renderer WebRTC + Rust file adapter | CEF/Chromium Direct ICE and TURN relay tests |
 | Packaging | Tauri Linux targets configured | Install and launch DEB/AppImage/RPM on target distros |
 
 Source-level command parity and unit tests do not prove end-to-end behavior. Runtime validation on Linux remains necessary.
 
+## Tauri 3 CEF runtime
+
+- Pinned to the Tauri `3.0.0-alpha.8` runtime family and `tauri-runtime-cef` so Linux uses bundled Chromium rather than WebKitGTK.
+- The binary entry point uses `#[tauri_runtime_cef::cef_entry_point]` so Chromium renderer/GPU/network helper processes are dispatched before Tauri initializes.
+- `tauri-plugin-dialog` is pinned to its Tauri 3 alpha and uses `xdg-portal` with default GTK 3 features disabled; CEF's Linux runtime uses GTK 4.
+- The first build downloads the CEF distribution (about 1 GB) into `~/.cache/tauri-cef`; generated packages include Chromium and are substantially larger.
+- WebRTC functionality is not considered fixed until `RTCPeerConnection`, ICE candidate gathering, DataChannel messaging and a real file transfer pass on both Fedora and the Ubuntu VM.
+
 ## Development on Linux
 
-Install Node.js 24+, pnpm 12.17.0, stable Rust, Tauri CLI 2 and the Tauri Linux dependencies (WebKitGTK 4.1, AppIndicator, librsvg and patchelf).
+Install Node.js 24+, pnpm 12.17.0, Rust 1.95+, Tauri CLI 3.0 alpha and the Tauri Linux dependencies (GTK 4, XDG Desktop Portal, libxdo, OpenSSL, NSS/NSPR, CUPS, GBM, ALSA, xkbcommon-x11, librsvg and patchelf).
 
 ```bash
-cargo install tauri-cli --version "^2" --locked
+cargo install tauri-cli --version "^3.0.0-alpha" --locked
 pnpm install --frozen-lockfile
 pnpm dev
 ```
@@ -65,4 +73,4 @@ cargo test --manifest-path src-tauri/Cargo.toml
 cargo tauri build --bundles deb
 ```
 
-A successful CI run is not a substitute for two-device LAN testing or WebRTC validation in the packaged Tauri WebView.
+A successful CI run is not a substitute for two-device LAN testing or WebRTC validation in the packaged Tauri CEF/Chromium.

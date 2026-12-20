@@ -2,7 +2,7 @@
   "name": "p2p-file-sharing-desktop",
   "version": "1.0.0",
   "private": true,
-  "description": "P2P file sharing desktop app powered by Tauri 2 and Rust",
+  "description": "P2P file sharing desktop app powered by Tauri 3 CEF and Rust",
   "engines": {
     "node": ">=24.0.0",
     "pnpm": ">=12.17.0"

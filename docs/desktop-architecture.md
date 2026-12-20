@@ -2,7 +2,7 @@
 
 ## Runtime ownership
 
-Tauri 2 is the only desktop shell. The React renderer runs in the Tauri WebView and calls a typed `window.p2p` API. Tauri commands validate inputs and dispatch work to Rust application services and the independent `p2p-core` crate.
+Tauri 3 with the CEF runtime is the only desktop shell; Linux embeds Chromium instead of relying on the system WebKitGTK. The React renderer runs in the Tauri CEF/Chromium and calls a typed `window.p2p` API. Tauri commands validate inputs and dispatch work to Rust application services and the independent `p2p-core` crate.
 
 ```text
 React + TypeScript renderer
@@ -11,7 +11,7 @@ React + TypeScript renderer
    └── window.p2p
           │ Tauri invoke / events
           ▼
-Tauri 2 application process
+Tauri 3 application process (CEF / Chromium)
    ├── Native commands, dialogs and app-data
    ├── LAN discovery and transfer-history stores
    ├── Internet file handle / receive store
@@ -24,6 +24,10 @@ Tauri 2 application process
 ```
 
 The old Java child process, Electron Main/Preload, JSON Lines process bridge and Gradle build are not part of this runtime.
+
+## Runtime choice
+
+The app selects `tauri_runtime_cef::Cef` and annotates the actual binary entry point with `cef_entry_point`. This is required because Chromium re-launches the same executable for renderer, GPU, network and utility processes. On Linux the runtime uses GTK 4; the dialog plugin is configured for XDG Desktop Portal with its GTK 3 default backend disabled.
 
 ## Rust package boundaries
 
@@ -45,7 +49,7 @@ TCP peer traffic does not pass through the WebView. The renderer receives progre
 
 ## Internet data path
 
-The renderer uses WebRTC signaling and an ordered DataChannel inside the Tauri WebView. The signaling service carries room metadata, SDP and ICE messages only; it never receives file bytes. Both peers compare the safety code derived from DTLS certificate fingerprints before enabling file transfer.
+The renderer uses WebRTC signaling and an ordered DataChannel inside the Tauri CEF/Chromium renderer. The signaling service carries room metadata, SDP and ICE messages only; it never receives file bytes. Both peers compare the safety code derived from DTLS certificate fingerprints before enabling file transfer.
 
 The renderer asks Rust to open a file inside the configured shared directory. Rust returns a bounded file handle and exposes chunk reads. For incoming files, Rust writes chunks to restricted staging storage, persists checkpoints, validates the complete SHA-256 and publishes without overwriting an existing destination.
 

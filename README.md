@@ -3,7 +3,7 @@
 [![Rust Core CI](https://github.com/tuananh-developer/p2p-file-sharing/actions/workflows/rust-core.yml/badge.svg?branch=main)](https://github.com/tuananh-developer/p2p-file-sharing/actions/workflows/rust-core.yml)
 [![Tauri Shell CI](https://github.com/tuananh-developer/p2p-file-sharing/actions/workflows/tauri-shell.yml/badge.svg?branch=main)](https://github.com/tuananh-developer/p2p-file-sharing/actions/workflows/tauri-shell.yml)
 
-Ứng dụng desktop chia sẻ tập tin ngang hàng (P2P). Desktop runtime dùng **Tauri 2 + Rust**; giao diện dùng **React + TypeScript**. Java backend, Electron runtime và Gradle build đã được loại khỏi ứng dụng.
+Ứng dụng desktop chia sẻ tập tin ngang hàng (P2P). Desktop runtime dùng **Tauri 3 + CEF + Rust**; giao diện dùng **React + TypeScript**. Java backend, Electron runtime và Gradle build đã được loại khỏi ứng dụng.
 
 Ứng dụng không lưu trữ nội dung file trên máy chủ trung tâm. Với LAN, các peer truyền file trực tiếp qua TCP/TLS 1.3. Với Internet, signaling chỉ hỗ trợ thiết lập phiên WebRTC; file được truyền trực tiếp qua DataChannel hoặc TURN relay khi topology mạng yêu cầu.
 
@@ -33,12 +33,12 @@
 ## Kiến trúc
 
 ```text
-React + TypeScript (Tauri WebView)
+React + TypeScript (Tauri CEF / Chromium)
   ├── UI và WebRTC signaling/DataChannel
   └── window.p2p
         │ Tauri invoke / events
         ▼
-Tauri 2 desktop process
+Tauri 3 desktop process (CEF / Chromium)
   ├── src-tauri: native commands, discovery, settings, history, file adapter
   └── rust-core (p2p-core)
         ├── model
@@ -91,18 +91,20 @@ src/shared/
 
 - Node.js 24 trở lên.
 - pnpm 12.17.0.
-- Rust stable (edition 2024; tối thiểu Rust 1.85).
-- Tauri CLI 2.
-- Linux: WebKitGTK 4.1, AppIndicator, librsvg và patchelf.
+- Rust 1.95 trở lên (edition 2024).
+- Tauri CLI 3.0 alpha.
+- Linux: GTK 4, XDG Desktop Portal, libxdo, OpenSSL, NSS/NSPR, CUPS, GBM, ALSA, xkbcommon-x11, librsvg và patchelf.
 
 **Không cần JDK, JVM, Gradle hoặc Electron.**
 
 ## Chạy trên Linux
 
+Tauri 3 CEF đóng gói Chromium cùng ứng dụng. Lần build đầu tải khoảng 1 GB CEF vào `~/.cache/tauri-cef`; bundle lớn hơn WebKitGTK và cần GTK 4 cùng XDG Desktop Portal. Trên Linux, plugin dialog dùng `xdg-portal` để không nạp GTK 3 vào cùng tiến trình GTK 4.
+
 Cài Tauri CLI:
 
 ```bash
-cargo install tauri-cli --version "^2" --locked
+cargo install tauri-cli --version "^3.0.0-alpha" --locked
 ```
 
 Cài frontend dependencies:
@@ -148,10 +150,10 @@ Cần ít nhất hai thiết bị để kiểm tra đầy đủ:
 3. Liệt kê, tìm kiếm và tải file qua LAN.
 4. Multi-source, progress, cancel, pause/resume.
 5. Khởi động lại ứng dụng và phục hồi transfer history.
-6. Internet signaling, WebRTC DataChannel, Direct ICE và TURN relay trong Tauri WebView.
+6. Internet signaling, WebRTC DataChannel, Direct ICE và TURN relay trong Tauri CEF / Chromium.
 7. File rỗng, file lớn, tên Unicode, file trùng tên, mất mạng và thư mục đích không còn truy cập được.
 
-CI/unit tests không thay thế kiểm thử hai thiết bị và WebRTC trên WebKitGTK. Trạng thái kiểm thử chi tiết nằm trong [docs/tauri-migration.md](docs/tauri-migration.md).
+CI/unit tests không thay thế kiểm thử hai thiết bị và WebRTC trên CEF/Chromium. Trạng thái kiểm thử chi tiết nằm trong [docs/tauri-migration.md](docs/tauri-migration.md).
 
 ## Signaling và TURN
 

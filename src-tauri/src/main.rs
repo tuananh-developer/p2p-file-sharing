@@ -615,8 +615,10 @@ async fn upload_transfer_cancel(
     Ok(snapshot)
 }
 
+#[tauri_runtime_cef::cef_entry_point]
 fn main() {
     tauri::Builder::default()
+        .runtime(tauri_runtime_cef::Cef::default())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let state = AppState::initialize(app)?;
