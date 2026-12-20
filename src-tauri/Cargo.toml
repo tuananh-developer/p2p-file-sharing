@@ -7,16 +7,16 @@ publish = false
 
 [build-dependencies]
 base64 = "0.22"
-tauri-build = { version = "3.0.0-alpha.8", features = [] }
+tauri-build = { version = "=3.0.0-alpha.5", features = [] }
 
 [dependencies]
 base64 = "0.22"
 p2p-core = { path = "../rust-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tauri = { version = "3.0.0-alpha.8", features = [] }
-tauri-runtime-cef = "3.0.0-alpha.8"
-tauri-plugin-dialog = { version = "3.0.0-alpha.0", default-features = false, features = ["xdg-portal"] }
+tauri = { version = "=3.0.0-alpha.7", features = [] }
+tauri-runtime-cef = "=3.0.0-alpha.8"
+tauri-plugin-dialog = { version = "=3.0.0-alpha.0", default-features = false, features = ["xdg-portal"] }
 tokio = { version = "1", features = ["sync", "time", "rt", "macros", "net"] }
 time = { version = "0.3", features = ["formatting"] }
 sha2 = "0.10"
