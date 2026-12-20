@@ -73,6 +73,15 @@ impl PeerService {
         Ok(Self::with_security(peer_id, security))
     }
 
+    /// Creates a peer whose stable network ID is derived from its persisted certificate.
+    pub fn new_with_persisted_identity(
+        security_directory: impl AsRef<Path>,
+    ) -> Result<Self, PeerError> {
+        let security = Arc::new(PeerSecurityContext::new(security_directory)?);
+        let peer_id = security.local_peer_id();
+        Ok(Self::with_security(peer_id, security))
+    }
+
     pub fn with_security(peer_id: Uuid, security: Arc<PeerSecurityContext>) -> Self {
         let (events, _) = broadcast::channel(256);
         Self {
@@ -267,6 +276,26 @@ impl PeerService {
         host: &str,
         port: i32,
     ) -> Result<RemotePeerSnapshot, PeerError> {
+        self.connect_peer_internal(host, port, None).await
+    }
+
+    /// Connects to a UDP-discovered endpoint and requires the TLS-authenticated
+    /// protocol identity to match the ID carried by the untrusted announcement.
+    pub async fn connect_discovered_peer(
+        &self,
+        expected_peer_id: Uuid,
+        host: &str,
+        port: i32,
+    ) -> Result<RemotePeerSnapshot, PeerError> {
+        self.connect_peer_internal(host, port, Some(expected_peer_id)).await
+    }
+
+    async fn connect_peer_internal(
+        &self,
+        host: &str,
+        port: i32,
+        expected_peer_id: Option<Uuid>,
+    ) -> Result<RemotePeerSnapshot, PeerError> {
         self.inner.ensure_running()?;
         if host.trim().is_empty() || host.len() > 253 || !(1..=65_535).contains(&port) {
             return Err(PeerError::new(
@@ -281,6 +310,12 @@ impl PeerService {
                 && peer.host.eq_ignore_ascii_case(&normalized_host)
                 && peer.port == port
             {
+                if expected_peer_id.is_some_and(|expected| expected != peer.peer_id) {
+                    return Err(PeerError::new(
+                        "DISCOVERY_IDENTITY_MISMATCH",
+                        "The active connection does not match the peer ID advertised by UDP discovery.",
+                    ));
+                }
                 return Ok(peer);
             }
         }
@@ -350,6 +385,15 @@ impl PeerService {
             )
         })?;
 
+        let remote_certificate = tls_stream.get_ref().1.peer_certificates()
+            .and_then(|certificates| certificates.first())
+            .ok_or_else(|| PeerError::new(
+                "PEER_AUTHENTICATION_FAILED",
+                "The remote TLS endpoint did not present a peer certificate.",
+            ))?;
+        let remote_fingerprint = self.inner.security
+            .fingerprint_for_peer_certificate(remote_certificate.as_ref())?;
+
         let mut channel = framed_channel(tls_stream);
         let local_port = self.inner.listening_port.load(Ordering::Acquire) as i32;
         let device_name = self.inner.device_name.read().await.clone();
@@ -399,7 +443,22 @@ impl PeerService {
                 "A peer cannot connect to itself.",
             ));
         }
+        if expected_peer_id.is_some_and(|expected| expected != remote.peer_id) {
+            return Err(PeerError::new(
+                "DISCOVERY_IDENTITY_MISMATCH",
+                "The device answering at this endpoint has a different identity from the UDP discovery announcement.",
+            ));
+        }
         self.inner.ensure_running()?;
+
+        let newly_trusted = self.inner.security
+            .trust_peer_identity(remote.peer_id, &remote_fingerprint)?;
+        if newly_trusted {
+            self.inner.log_activity(
+                &format!("Trusted peer {} on first authenticated use (TOFU).", remote.peer_id),
+                "WARN",
+            );
+        }
 
         let snapshot = RemotePeerSnapshot {
             peer_id: remote.peer_id,
@@ -1174,6 +1233,17 @@ async fn handle_incoming(
         _ => return,
     };
 
+    let remote_certificate = match tls_stream.get_ref().1.peer_certificates()
+        .and_then(|certificates| certificates.first()) {
+        Some(certificate) => certificate,
+        None => return,
+    };
+    let remote_fingerprint = match inner.security
+        .fingerprint_for_peer_certificate(remote_certificate.as_ref()) {
+        Ok(fingerprint) => fingerprint,
+        Err(_) => return,
+    };
+
     let mut channel = framed_channel(tls_stream);
     let request = match timeout(HANDSHAKE_TIMEOUT, channel.read_json()).await {
         Ok(Ok(Some(frame))) => frame,
@@ -1199,6 +1269,19 @@ async fn handle_incoming(
             .write_json(&PeerProtocol::handshake_rejected("SELF_CONNECTION"))
             .await;
         return;
+    }
+    let newly_trusted = match inner.security.trust_peer_identity(remote.peer_id, &remote_fingerprint) {
+        Ok(newly_trusted) => newly_trusted,
+        Err(error) => {
+            let _ = channel.write_json(&PeerProtocol::handshake_rejected(error.code())).await;
+            return;
+        }
+    };
+    if newly_trusted {
+        inner.log_activity(
+            &format!("Trusted peer {} on first authenticated use (TOFU).", remote.peer_id),
+            "WARN",
+        );
     }
     if inner.peer_status() != PeerStatus::Running {
         let _ = channel
