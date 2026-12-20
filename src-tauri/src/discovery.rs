@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -64,6 +64,7 @@ struct DiscoveredPeer {
 struct DiscoveryState {
     identity: Option<DiscoveryIdentity>,
     peers: HashMap<Uuid, DiscoveredPeer>,
+    connecting_endpoints: HashSet<String>,
     last_error_at: Option<Instant>,
 }
 
@@ -159,7 +160,7 @@ impl DiscoveryService {
                     received = socket.recv_from(&mut buffer) => {
                         match received {
                             Ok((length, remote)) => {
-                                handle_message(&socket, &state, &publish, &buffer[..length], remote).await;
+                                handle_message(&socket, &peer, &state, &publish, &buffer[..length], remote).await;
                             }
                             Err(error) => {
                                 report_error(&state, &publish, error.to_string()).await;
@@ -397,6 +398,76 @@ fn report_scan_activity(
     }));
 }
 
+async fn auto_connect_peer(
+    peer: PeerService,
+    state: Arc<Mutex<DiscoveryState>>,
+    publish: Arc<dyn Fn(String, Value) + Send + Sync>,
+    expected_peer_id: Option<Uuid>,
+    host: String,
+    port: i32,
+) {
+    if host.is_empty() || !(1..=65_535).contains(&port) {
+        return;
+    }
+    let endpoint_key = format!("{host}:{port}");
+    {
+        let mut state = state.lock().await;
+        if !state.connecting_endpoints.insert(endpoint_key.clone()) {
+            return;
+        }
+    }
+
+    let already_connected = peer.list_peers().await.into_iter().any(|known| {
+        known.status == ConnectionStatus::Connected
+            && known.host == host
+            && known.port == port
+            && expected_peer_id.is_none_or(|expected| expected == known.peer_id)
+    });
+    if already_connected {
+        state.lock().await.connecting_endpoints.remove(&endpoint_key);
+        return;
+    }
+
+    report_scan_activity(
+        &publish,
+        "INFO",
+        format!("MESH is authenticating discovered endpoint {host}:{port}."),
+    );
+
+    let result = tokio::time::timeout(AUTO_CONNECT_TIMEOUT, async {
+        match expected_peer_id {
+            Some(expected_peer_id) => peer.connect_discovered_peer(expected_peer_id, &host, port).await,
+            None => peer.connect_peer(&host, port).await,
+        }
+    }).await;
+
+    state.lock().await.connecting_endpoints.remove(&endpoint_key);
+
+    match result {
+        Ok(Ok(remote)) => {
+            report_scan_activity(
+                &publish,
+                "INFO",
+                format!(
+                    "Automatically connected to {} at {}:{} (Peer ID {}).",
+                    remote.device_name, remote.host, remote.port, remote.peer_id,
+                ),
+            );
+            record_authenticated_peer(&state, &publish, remote).await;
+        }
+        Ok(Err(error)) => report_scan_activity(
+            &publish,
+            "WARN",
+            format!("Automatic MESH connection to {host}:{port} failed: {error}."),
+        ),
+        Err(_) => report_scan_activity(
+            &publish,
+            "WARN",
+            format!("Automatic MESH connection to {host}:{port} timed out."),
+        ),
+    }
+}
+
 async fn scan_local_subnets(
     peer: PeerService,
     state: Arc<Mutex<DiscoveryState>>,
@@ -463,44 +534,29 @@ async fn scan_local_subnets(
             continue;
         }
 
-        // If UDP already advertised an identity for this endpoint, bind
-        // the TLS handshake to that ID. Otherwise the certificate and MESH
-        // protocol handshake establish the identity for this TCP-scan result.
+        // Bind a discovered endpoint to its advertised Peer ID when known;
+        // otherwise the authenticated TLS certificate establishes identity.
         let expected_peer_id = {
             let state = state.lock().await;
             state.peers.values()
                 .find(|known| known.snapshot.host == host && known.snapshot.port == port as i32)
                 .and_then(|known| Uuid::parse_str(&known.snapshot.peer_id).ok())
         };
-        let connection = tokio::time::timeout(AUTO_CONNECT_TIMEOUT, async {
-            match expected_peer_id {
-                Some(expected_peer_id) => peer.connect_discovered_peer(expected_peer_id, &host, port as i32).await,
-                None => peer.connect_peer(&host, port as i32).await,
-            }
-        }).await;
-        match connection {
-            Ok(Ok(remote)) => {
-                authenticated_peers += 1;
-                report_scan_activity(
-                    &publish,
-                    "INFO",
-                    format!(
-                        "Automatically connected to {} at {}:{} (Peer ID {}).",
-                        remote.device_name, remote.host, remote.port, remote.peer_id,
-                    ),
-                );
-                record_authenticated_peer(&state, &publish, remote).await;
-            }
-            Ok(Err(error)) => report_scan_activity(
-                &publish,
-                "WARN",
-                format!("TCP listener {host}:{port} rejected MESH authentication: {error}."),
-            ),
-            Err(_) => report_scan_activity(
-                &publish,
-                "WARN",
-                format!("MESH authentication timed out for {host}:{port}."),
-            ),
+        let before = peer.list_peers().await.into_iter().any(|known| {
+            known.status == ConnectionStatus::Connected && known.host == host && known.port == port as i32
+        });
+        auto_connect_peer(
+            peer.clone(),
+            Arc::clone(&state),
+            Arc::clone(&publish),
+            expected_peer_id,
+            host,
+            port as i32,
+        ).await;
+        if !before && peer.list_peers().await.into_iter().any(|known| {
+            known.status == ConnectionStatus::Connected && known.host == ip.to_string() && known.port == port as i32
+        }) {
+            authenticated_peers += 1;
         }
     }
     report_scan_activity(
@@ -515,6 +571,7 @@ async fn scan_local_subnets(
 
 async fn handle_message(
     socket: &UdpSocket,
+    peer: &PeerService,
     state: &Arc<Mutex<DiscoveryState>>,
     publish: &Arc<dyn Fn(String, Value) + Send + Sync>,
     message: &[u8],
@@ -584,6 +641,25 @@ async fn handle_message(
     if changed {
         publish_snapshot(state, publish).await;
     }
+
+    // A valid UDP announcement is a candidate endpoint, not an identity
+    // proof. Initiate the TLS 1.3 + MESH handshake immediately and bind the
+    // presented certificate to the advertised Peer ID before trusting it.
+    let peer_service = peer.clone();
+    let state = Arc::clone(state);
+    let publish = Arc::clone(publish);
+    let host = remote.ip().to_string();
+    let port = announcement.port as i32;
+    tokio::spawn(async move {
+        auto_connect_peer(
+            peer_service,
+            state,
+            publish,
+            Some(peer_id),
+            host,
+            port,
+        ).await;
+    });
 }
 
 async fn expire_stale_peers(
@@ -709,7 +785,10 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn announcement_receives_unicast_response_without_response_loop() {
-        let local_id = Uuid::new_v4();
+        let local_security_dir = std::env::temp_dir()
+            .join(format!("p2p-discovery-response-test-{}", Uuid::new_v4()));
+        let peer = PeerService::new_with_persisted_identity(&local_security_dir).unwrap();
+        let local_id = peer.peer_id();
         let remote_id = Uuid::new_v4();
         let receiver = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
         let sender = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
@@ -739,6 +818,7 @@ mod tests {
         }).to_string();
         handle_message(
             &receiver,
+            &peer,
             &state,
             &publish,
             announcement.as_bytes(),
@@ -756,6 +836,8 @@ mod tests {
         assert_eq!(response["deviceName"], "Local device");
         assert_eq!(response["port"], 37_611);
 
+        let remote_security_dir = local_security_dir.join("remote");
+        let remote_peer = PeerService::new_with_persisted_identity(&remote_security_dir).unwrap();
         let remote_state = Arc::new(Mutex::new(DiscoveryState {
             identity: Some(DiscoveryIdentity {
                 peer_id: remote_id,
@@ -766,6 +848,7 @@ mod tests {
         }));
         handle_message(
             &sender,
+            &remote_peer,
             &remote_state,
             &publish,
             &buffer[..length],
@@ -783,6 +866,9 @@ mod tests {
 
         let peers = state.lock().await.peers.len();
         assert_eq!(peers, 1, "the incoming peer should be recorded");
+        drop(remote_peer);
+        drop(peer);
+        std::fs::remove_dir_all(local_security_dir).unwrap();
     }
 
     #[test]
