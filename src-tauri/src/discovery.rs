@@ -17,7 +17,7 @@ use uuid::Uuid;
 const DISCOVERY_PORT: u16 = 37_612;
 const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(3);
 const SCAN_INTERVAL: Duration = Duration::from_secs(10);
-const TCP_PROBE_TIMEOUT: Duration = Duration::from_millis(350);
+const TCP_PROBE_TIMEOUT: Duration = Duration::from_millis(900);
 const AUTO_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CONCURRENT_PROBES: usize = 32;
 const MAX_SCAN_TARGETS: usize = 2_048;
