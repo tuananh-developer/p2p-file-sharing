@@ -28,6 +28,7 @@ const IDENTITY_KEY_FILE: &str = "identity-rsa3072.pk8";
 const IDENTITY_CERT_FILE: &str = "identity-rsa3072.cer";
 const TRUSTED_PEERS_FILE: &str = "trusted-peer-fingerprints.txt";
 const TRUSTED_IDENTITIES_FILE: &str = "trusted-peer-identities.txt";
+const BLOCKED_FINGERPRINTS_FILE: &str = "blocked-peer-fingerprints.txt";
 
 /// Owns a persistent local RSA-3072 X.509 identity and explicit peer pins.
 ///
@@ -41,6 +42,7 @@ pub struct PeerSecurityContext {
     local_peer_id: Uuid,
     trusted_fingerprints: Arc<RwLock<BTreeSet<String>>>,
     trusted_identities: Arc<RwLock<BTreeMap<Uuid, String>>>,
+    blocked_fingerprints: Arc<RwLock<BTreeSet<String>>>,
     persistence_lock: Mutex<()>,
     crypto_provider: Arc<rustls::crypto::CryptoProvider>,
 }
@@ -161,6 +163,26 @@ impl PeerSecurityContext {
             restrict_file_permissions(&identities_path);
         }
 
+        let blocked_path = directory.join(BLOCKED_FINGERPRINTS_FILE);
+        let mut blocked_fingerprints = BTreeSet::new();
+        if blocked_path.exists() {
+            ensure_not_symlink(&blocked_path)?;
+            let content = fs::read_to_string(&blocked_path).map_err(|error| {
+                PeerError::with_cause(
+                    "TLS_INITIALIZATION_FAILED",
+                    "Could not read the blocked peer fingerprint store.",
+                    error,
+                )
+            })?;
+            for line in content.lines() {
+                let value = line.trim();
+                if !value.is_empty() {
+                    blocked_fingerprints.insert(Self::normalize_fingerprint(value)?);
+                }
+            }
+            restrict_file_permissions(&blocked_path);
+        }
+
         // Building both configurations validates the saved PKCS#8 key and
         // confirms that it matches the saved certificate.
         let crypto_provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -173,6 +195,7 @@ impl PeerSecurityContext {
             local_peer_id,
             trusted_fingerprints,
             trusted_identities: Arc::new(RwLock::new(trusted_identities)),
+            blocked_fingerprints: Arc::new(RwLock::new(blocked_fingerprints)),
             persistence_lock: Mutex::new(()),
             crypto_provider,
         };
@@ -211,6 +234,12 @@ impl PeerSecurityContext {
             return Err(PeerError::new("INVALID_PEER_IDENTITY", "A device cannot trust its own peer identity."));
         }
         let normalized = Self::normalize_fingerprint(fingerprint)?;
+        if read_unpoisoned(&self.blocked_fingerprints).contains(&normalized) {
+            return Err(PeerError::new(
+                "PEER_IDENTITY_REVOKED",
+                "This peer certificate was explicitly untrusted on this device. Re-trust its fingerprint manually before connecting again.",
+            ));
+        }
         let _guard = lock_unpoisoned(&self.persistence_lock);
         let mut updated = read_unpoisoned(&self.trusted_identities).clone();
 
@@ -240,7 +269,13 @@ impl PeerSecurityContext {
 
     pub fn trusted_fingerprints(&self) -> Vec<String> {
         let mut fingerprints = read_unpoisoned(&self.trusted_fingerprints).clone();
-        fingerprints.extend(read_unpoisoned(&self.trusted_identities).values().cloned());
+        let blocked = read_unpoisoned(&self.blocked_fingerprints);
+        fingerprints.extend(
+            read_unpoisoned(&self.trusted_identities).values()
+                .filter(|fingerprint| !blocked.contains(*fingerprint))
+                .cloned(),
+        );
+        fingerprints.retain(|fingerprint| !blocked.contains(fingerprint));
         fingerprints.into_iter().collect()
     }
 
@@ -256,25 +291,29 @@ impl PeerSecurityContext {
         let _guard = lock_unpoisoned(&self.persistence_lock);
         let mut updated = self.trusted_fingerprints();
         if !updated.contains(&normalized) {
-            updated.push(normalized);
+            updated.push(normalized.clone());
         }
         updated.sort();
+        let mut blocked = read_unpoisoned(&self.blocked_fingerprints).clone();
+        blocked.remove(&normalized);
         self.persist_fingerprints(&updated)?;
+        self.persist_blocked_fingerprints(&blocked)?;
         *write_unpoisoned(&self.trusted_fingerprints) = updated.into_iter().collect();
+        *write_unpoisoned(&self.blocked_fingerprints) = blocked;
         Ok(())
     }
 
     pub fn remove_trusted_fingerprint(&self, fingerprint: &str) -> Result<(), PeerError> {
         let normalized = Self::normalize_fingerprint(fingerprint)?;
         let _guard = lock_unpoisoned(&self.persistence_lock);
-        let mut updated = self.trusted_fingerprints();
-        updated.retain(|value| value != &normalized);
-        let mut identities = read_unpoisoned(&self.trusted_identities).clone();
-        identities.retain(|_, value| value != &normalized);
-        self.persist_fingerprints(&updated)?;
-        self.persist_peer_identities(&identities)?;
-        *write_unpoisoned(&self.trusted_fingerprints) = updated.into_iter().collect();
-        *write_unpoisoned(&self.trusted_identities) = identities;
+        let mut updated = read_unpoisoned(&self.trusted_fingerprints).clone();
+        updated.remove(&normalized);
+        let mut blocked = read_unpoisoned(&self.blocked_fingerprints).clone();
+        blocked.insert(normalized.clone());
+        self.persist_fingerprints(&updated.iter().cloned().collect::<Vec<_>>())?;
+        self.persist_blocked_fingerprints(&blocked)?;
+        *write_unpoisoned(&self.trusted_fingerprints) = updated;
+        *write_unpoisoned(&self.blocked_fingerprints) = blocked;
         Ok(())
     }
 
@@ -330,6 +369,20 @@ impl PeerSecurityContext {
                 error,
             )
         })
+    }
+
+    fn persist_blocked_fingerprints(&self, fingerprints: &BTreeSet<String>) -> Result<(), PeerError> {
+        let content = if fingerprints.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", fingerprints.iter().cloned().collect::<Vec<_>>().join("\n"))
+        };
+        write_identity_file(&self.directory.join(BLOCKED_FINGERPRINTS_FILE), content.as_bytes())
+            .map_err(|error| PeerError::with_cause(
+                "TLS_INITIALIZATION_FAILED",
+                "Could not persist blocked peer fingerprints.",
+                error,
+            ))
     }
 
     fn persist_peer_identities(&self, identities: &BTreeMap<Uuid, String>) -> Result<(), PeerError> {
