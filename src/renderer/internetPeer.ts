@@ -751,13 +751,18 @@ export class InternetPeerSession {
         expiresAt: room.expiresAt,
         iceTransportPolicy: this.iceTransportPolicy,
       });
+
+      // Show the invite as soon as the signaling room exists. TURN/WebRTC setup
+      // may take longer or fail independently; it must not hide a valid room code.
+      this.publish();
+
       await this.createConnection(true);
       this.startPolling();
       this.publish();
       return this.inviteCode;
     } catch (error) {
-      // Do not leave a copyable invite behind when its ICE transport could not be created.
-      this.inviteCode = null;
+      // Keep a successfully created invite visible so the user can inspect/copy it
+      // and see the separate WebRTC setup error in the session status.
       this.fail(error);
       throw error;
     }
