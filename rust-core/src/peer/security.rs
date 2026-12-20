@@ -834,7 +834,7 @@ mod tests {
         let remote = PeerSecurityContext::new(directory.join("remote")).unwrap();
         let legacy_path = directory.join("blocked-peer-fingerprints.txt");
         std::fs::create_dir_all(&directory).unwrap();
-        let old_fingerprint = hex::encode_upper(Sha256::digest(&remote.certificate_der));
+        let old_fingerprint = "A".repeat(64);
         std::fs::write(&legacy_path, format!("{old_fingerprint}\n")).unwrap();
 
         let context = PeerSecurityContext::new(&directory).unwrap();
