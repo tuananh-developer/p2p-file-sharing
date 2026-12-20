@@ -185,6 +185,7 @@ export interface P2PBridgeApi {
   security: {
     getStatus(): Promise<SecuritySnapshot>;
     revokePeer(peerId: string): Promise<SecuritySnapshot>;
+    forgetPeer(peerId: string): Promise<SecuritySnapshot>;
     restorePeer(peerId: string): Promise<SecuritySnapshot>;
   };
   transfer: {

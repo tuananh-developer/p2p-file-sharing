@@ -304,6 +304,16 @@ async fn security_revoke_peer(
     state.peer.revoke_trusted_peer(peer_id).await.map_err(|error| error.to_string())
 }
 
+#[tauri::command(rename_all = "camelCase")]
+async fn security_forget_peer(
+    state: State<'_, AppState>,
+    peer_id: String,
+) -> Result<SecuritySnapshot, String> {
+    let peer_id = Uuid::parse_str(&peer_id)
+        .map_err(|error| format!("Invalid peer ID: {error}"))?;
+    state.peer.forget_trusted_peer(peer_id).await.map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 fn security_restore_peer(
     state: State<'_, AppState>,
@@ -632,6 +642,7 @@ fn main() {
             peer_set_device_name,
             security_get_status,
             security_revoke_peer,
+            security_forget_peer,
             security_restore_peer,
             share_set_directory,
             share_get_directory,

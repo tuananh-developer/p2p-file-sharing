@@ -61,6 +61,7 @@ export function createTauriBridge(): P2PBridgeApi {
     security: {
       getStatus: () => invoke("security_get_status"),
       revokePeer: (peerId) => invoke("security_revoke_peer", { peerId }),
+      forgetPeer: (peerId) => invoke("security_forget_peer", { peerId }),
       restorePeer: (peerId) => invoke("security_restore_peer", { peerId }),
     },
     transfer: {

@@ -286,6 +286,30 @@ impl PeerSecurityContext {
         Ok(true)
     }
 
+    /// Removes a trusted public-key pin without blocking the peer identity.
+    /// A later connection is treated as first use and follows the normal TOFU flow.
+    pub fn forget_peer_identity(&self, peer_id: Uuid) -> Result<(), PeerError> {
+        if peer_id == self.local_peer_id {
+            return Err(PeerError::new(
+                "INVALID_PEER_IDENTITY",
+                "A device cannot forget its own peer identity.",
+            ));
+        }
+
+        let _guard = lock_unpoisoned(&self.persistence_lock);
+        let mut trusted = read_unpoisoned(&self.trusted_public_keys).clone();
+        if trusted.remove(&peer_id).is_none() {
+            return Err(PeerError::new(
+                "PEER_NOT_TRUSTED",
+                "The requested peer is not in the trusted-device list.",
+            ));
+        }
+
+        self.persist_trusted_public_keys(&trusted)?;
+        *write_unpoisoned(&self.trusted_public_keys) = trusted;
+        Ok(())
+    }
+
     pub fn trusted_peer_ids(&self) -> Vec<Uuid> {
         read_unpoisoned(&self.trusted_public_keys).keys().copied().collect()
     }
@@ -830,6 +854,27 @@ mod tests {
         context.restore_peer_identity(remote.local_peer_id()).unwrap();
         assert!(context
             .trust_peer_certificate(remote.local_peer_id(), &remote.certificate_der)
+            .unwrap());
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn forgetting_peer_removes_pin_without_revoking_identity() {
+        let directory = std::env::temp_dir().join(format!("p2p-security-test-{}", Uuid::new_v4()));
+        let context = PeerSecurityContext::new(&directory).unwrap();
+        let remote = PeerSecurityContext::new(directory.join("remote")).unwrap();
+        let remote_peer_id = remote.local_peer_id();
+
+        assert!(context
+            .trust_peer_certificate(remote_peer_id, &remote.certificate_der)
+            .unwrap());
+        context.forget_peer_identity(remote_peer_id).unwrap();
+
+        assert!(context.trusted_peer_ids().is_empty());
+        assert!(context.revoked_peer_ids().is_empty());
+        assert!(context
+            .trust_peer_certificate(remote_peer_id, &remote.certificate_der)
             .unwrap());
 
         std::fs::remove_dir_all(directory).unwrap();

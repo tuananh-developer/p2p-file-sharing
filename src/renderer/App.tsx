@@ -534,13 +534,38 @@ function App() {
     });
   };
 
-  const handleRevokePeer = (peerId: string) => {
-    void runAction("security-revoke-" + peerId, async () => {
+  const handleBlockPeer = (peerId: string) => {
+    const device = peers.find((item) => item.peerId === peerId);
+    const label = device?.deviceName || peerId;
+    if (!window.confirm(
+      `Block ${label}? This disconnects the device and rejects this Peer ID until you restore it.`,
+    )) return;
+
+    void runAction("security-block-" + peerId, async () => {
       const snapshot = await window.p2p.security.revokePeer(peerId);
       setSecurity(snapshot);
+      setPeers(await window.p2p.peer.list());
       setNotice({
         kind: "info",
-        message: "Peer revoked. Its active connection was closed and future connections using the same public key are blocked.",
+        message: "Device blocked. Its connection was closed and this Peer ID will be rejected until restored.",
+      });
+    });
+  };
+
+  const handleForgetPeer = (peerId: string) => {
+    const device = peers.find((item) => item.peerId === peerId);
+    const label = device?.deviceName || peerId;
+    if (!window.confirm(
+      `Forget ${label}? This disconnects it and removes the saved public-key pin, but does not block it.`,
+    )) return;
+
+    void runAction("security-forget-" + peerId, async () => {
+      const snapshot = await window.p2p.security.forgetPeer(peerId);
+      setSecurity(snapshot);
+      setPeers(await window.p2p.peer.list());
+      setNotice({
+        kind: "success",
+        message: "Device forgotten. It is not blocked; its next connection will be treated as a first-use TOFU connection.",
       });
     });
   };
@@ -551,7 +576,7 @@ function App() {
       setSecurity(snapshot);
       setNotice({
         kind: "success",
-        message: "Peer revocation removed. It will be pinned again after its next successful connection.",
+        message: "Device unblocked. Its identity will be checked and pinned again on the next successful connection.",
       });
     });
   };
@@ -2727,8 +2752,8 @@ function App() {
                   <div>
                     <h2>Trusted devices</h2>
                     <p>
-                      Public keys pinned to their stable Peer IDs. Revoke a device to
-                      close its active session and block future connections.
+                      Saved public-key pins. Disconnect keeps trust, Forget removes the pin,
+                      and Block rejects the Peer ID until you restore it.
                     </p>
                   </div>
                   <span className="count-chip">
@@ -2737,19 +2762,49 @@ function App() {
                 </div>
                 {security?.trustedPeerIds.length ? (
                   <div className="trusted-list">
-                    {security.trustedPeerIds.map((peerId) => (
-                      <div className="trusted-row" key={peerId}>
-                        <Icon name="monitor" />
-                        <code>{peerId}</code>
-                        <button
-                          className="button secondary small"
-                          onClick={() => handleRevokePeer(peerId)}
-                          disabled={!!busy["security-revoke-" + peerId]}
-                        >
-                          {busy["security-revoke-" + peerId] ? "Revoking…" : "Revoke"}
-                        </button>
-                      </div>
-                    ))}
+                    {security.trustedPeerIds.map((peerId) => {
+                      const device = peers.find((item) => item.peerId === peerId);
+                      const isConnected = device?.status === "CONNECTED";
+                      return (
+                        <div className="trusted-row" key={peerId}>
+                          <Icon name="monitor" />
+                          <div className="trusted-device-meta">
+                            <b>{device?.deviceName || "Saved device"}</b>
+                            <small>
+                              {device
+                                ? `${device.host}:${device.port} · ${device.status}`
+                                : "Not currently connected"}
+                            </small>
+                            <code>{peerId}</code>
+                          </div>
+                          <div className="trusted-actions">
+                            {isConnected && (
+                              <button
+                                className="button secondary small"
+                                onClick={() => handleDisconnect(peerId)}
+                                disabled={!!busy["peer-disconnect-" + peerId]}
+                              >
+                                {busy["peer-disconnect-" + peerId] ? "Disconnecting…" : "Disconnect"}
+                              </button>
+                            )}
+                            <button
+                              className="button secondary small"
+                              onClick={() => handleForgetPeer(peerId)}
+                              disabled={!!busy["security-forget-" + peerId]}
+                            >
+                              {busy["security-forget-" + peerId] ? "Forgetting…" : "Forget"}
+                            </button>
+                            <button
+                              className="button secondary small"
+                              onClick={() => handleBlockPeer(peerId)}
+                              disabled={!!busy["security-block-" + peerId]}
+                            >
+                              {busy["security-block-" + peerId] ? "Blocking…" : "Block"}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
                 ) : (
                   <div className="empty-line">
@@ -2761,11 +2816,11 @@ function App() {
               <section className="surface">
                 <div className="surface-heading">
                   <div>
-                    <h2>Revoked devices</h2>
-                    <p>These Peer IDs remain blocked until explicitly restored.</p>
+                    <h2>Blocked devices</h2>
+                    <p>These Peer IDs are rejected until you explicitly restore them.</p>
                   </div>
                   <span className="count-chip">
-                    {security?.revokedPeerIds.length ?? 0} revoked
+                    {security?.revokedPeerIds.length ?? 0} blocked
                   </span>
                 </div>
                 {security?.revokedPeerIds.length ? (
@@ -2787,7 +2842,7 @@ function App() {
                 ) : (
                   <div className="empty-line">
                     <Icon name="shield" />
-                    No revoked devices.
+                    No blocked devices.
                   </div>
                 )}
               </section>

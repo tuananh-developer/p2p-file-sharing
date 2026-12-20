@@ -506,32 +506,37 @@ impl PeerService {
         &self,
         remote_peer_id: Uuid,
     ) -> Result<RemotePeerSnapshot, PeerError> {
+        // Remove the active entry first so the connection task's close callback
+        // cannot race this explicit disconnect or overwrite a newer connection.
         let connection = self
             .inner
             .active_connections
-            .read()
+            .write()
             .await
-            .get(&remote_peer_id)
-            .cloned();
-        let mut known = self
-            .inner
-            .known_peers
-            .read()
-            .await
-            .get(&remote_peer_id)
-            .cloned()
-            .ok_or_else(|| {
+            .remove(&remote_peer_id);
+
+        if let Some(connection) = connection {
+            connection.close().await;
+        }
+
+        let snapshot = {
+            let mut known = self.inner.known_peers.write().await;
+            let peer = known.get_mut(&remote_peer_id).ok_or_else(|| {
                 PeerError::new(
                     "UNKNOWN_PEER",
                     format!("No peer is known with id {remote_peer_id}."),
                 )
             })?;
+            peer.status = ConnectionStatus::Disconnected;
+            peer.clone()
+        };
 
-        if let Some(connection) = connection {
-            connection.close().await;
-        }
-        known.status = ConnectionStatus::Disconnected;
-        Ok(known)
+        self.inner.publish("connectionStatusChanged", &snapshot);
+        self.inner.log_activity(
+            &format!("Disconnected from peer {remote_peer_id}; trust was retained."),
+            "INFO",
+        );
+        Ok(snapshot)
     }
 
     pub async fn list_peers(&self) -> Vec<RemotePeerSnapshot> {
@@ -588,11 +593,28 @@ impl PeerService {
         peer_id: Uuid,
     ) -> Result<SecuritySnapshot, PeerError> {
         self.inner.security.revoke_peer_identity(peer_id)?;
-        let active_connection = self.inner.active_connections.read().await.get(&peer_id).cloned();
-        if let Some(connection) = active_connection {
-            connection.close().await;
+        if self.inner.active_connections.read().await.contains_key(&peer_id) {
+            self.disconnect_peer(peer_id).await?;
         }
-        self.inner.log_activity(&format!("Revoked trusted peer identity {peer_id}"), "WARN");
+        self.inner.log_activity(
+            &format!("Blocked peer identity {peer_id}; trust was revoked."),
+            "WARN",
+        );
+        Ok(self.get_security_snapshot())
+    }
+
+    pub async fn forget_trusted_peer(
+        &self,
+        peer_id: Uuid,
+    ) -> Result<SecuritySnapshot, PeerError> {
+        self.inner.security.forget_peer_identity(peer_id)?;
+        if self.inner.active_connections.read().await.contains_key(&peer_id) {
+            self.disconnect_peer(peer_id).await?;
+        }
+        self.inner.log_activity(
+            &format!("Forgot trusted peer {peer_id}; it was not blocked."),
+            "INFO",
+        );
         Ok(self.get_security_snapshot())
     }
 
