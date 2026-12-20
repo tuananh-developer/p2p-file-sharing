@@ -425,13 +425,22 @@ async fn scan_local_subnets(
             continue;
         }
 
-        // The TCP probe only locates a candidate. The actual connection must
-        // complete MESH's TLS 1.3 certificate and protocol handshake before
-        // it is exposed as discovered or pinned through TOFU.
-        if let Ok(Ok(remote)) = tokio::time::timeout(
-            AUTO_CONNECT_TIMEOUT,
-            peer.connect_peer(&host, port as i32),
-        ).await {
+        // If UDP already advertised an identity for this endpoint, bind
+        // the TLS handshake to that ID. Otherwise the certificate and MESH
+        // protocol handshake establish the identity for this TCP-scan result.
+        let expected_peer_id = {
+            let state = state.lock().await;
+            state.peers.values()
+                .find(|known| known.snapshot.host == host && known.snapshot.port == port as i32)
+                .and_then(|known| Uuid::parse_str(&known.snapshot.peer_id).ok())
+        };
+        let connection = tokio::time::timeout(AUTO_CONNECT_TIMEOUT, async {
+            match expected_peer_id {
+                Some(expected_peer_id) => peer.connect_discovered_peer(expected_peer_id, &host, port as i32).await,
+                None => peer.connect_peer(&host, port as i32).await,
+            }
+        }).await;
+        if let Ok(Ok(remote)) = connection {
             record_authenticated_peer(&state, &publish, remote).await;
         }
     }
