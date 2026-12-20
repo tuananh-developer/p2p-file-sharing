@@ -330,15 +330,16 @@ impl PeerSecurityContext {
         let _guard = lock_unpoisoned(&self.persistence_lock);
         let mut trusted = read_unpoisoned(&self.trusted_public_keys).clone();
         let mut blocked = read_unpoisoned(&self.blocked_peer_ids).clone();
-        if trusted.remove(&peer_id).is_none() && blocked.contains(&peer_id) {
-            return Ok(());
-        }
-        if !blocked.insert(peer_id) && !trusted.contains_key(&peer_id) {
+        if trusted.remove(&peer_id).is_none() {
+            if blocked.contains(&peer_id) {
+                return Ok(());
+            }
             return Err(PeerError::new(
                 "PEER_NOT_TRUSTED",
                 "The requested peer is not in the trusted-device list.",
             ));
         }
+        blocked.insert(peer_id);
 
         self.persist_trusted_public_keys(&trusted)?;
         self.persist_blocked_peer_ids(&blocked)?;
@@ -738,7 +739,7 @@ fn ensure_not_symlink(path: &Path) -> Result<(), PeerError> {
     if metadata.file_type().is_symlink() {
         return Err(PeerError::new(
             "TLS_INITIALIZATION_FAILED",
-            "Peer identity and fingerprint files must not be symbolic links.",
+            "Peer identity and trust-store files must not be symbolic links.",
         ));
     }
     Ok(())
