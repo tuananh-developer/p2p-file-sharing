@@ -691,6 +691,7 @@ fn lock_unpoisoned<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::PeerSecurityContext;
+    use uuid::Uuid;
 
     #[test]
     fn normalizes_fingerprints_to_uppercase_colon_separated_hex() {
@@ -707,20 +708,41 @@ mod tests {
     }
 
     #[test]
-    fn persists_rsa3072_identity_and_fingerprint_trust() {
-        let directory = std::env::temp_dir().join(format!("p2p-security-test-{}", uuid::Uuid::new_v4()));
+    fn persists_identity_and_tofo_peer_pins_across_restarts() {
+        let directory = std::env::temp_dir().join(format!("p2p-security-test-{}", Uuid::new_v4()));
         let context = PeerSecurityContext::new(&directory).unwrap();
         let fingerprint = context.local_fingerprint().to_owned();
+        let local_peer_id = context.local_peer_id();
         assert_eq!(context.trusted_fingerprints(), Vec::<String>::new());
         assert!(context.trust_fingerprint(&fingerprint).is_err());
 
         let arbitrary = "AB".repeat(32);
         context.trust_fingerprint(&arbitrary).unwrap();
+
+        let remote_peer_id = Uuid::new_v4();
+        let remote_fingerprint = "CD".repeat(32);
+        assert!(context.trust_peer_identity(remote_peer_id, &remote_fingerprint).unwrap());
+        assert!(!context.trust_peer_identity(remote_peer_id, &remote_fingerprint).unwrap());
+        assert!(context.trust_peer_identity(remote_peer_id, &"EF".repeat(32)).is_err());
+        assert!(context.trusted_fingerprints().contains(
+            &PeerSecurityContext::normalize_fingerprint(&remote_fingerprint).unwrap()
+        ));
         drop(context);
 
         let reopened = PeerSecurityContext::new(&directory).unwrap();
         assert_eq!(reopened.local_fingerprint(), fingerprint);
-        assert_eq!(reopened.trusted_fingerprints(), vec![PeerSecurityContext::normalize_fingerprint(&arbitrary).unwrap()]);
+        assert_eq!(reopened.local_peer_id(), local_peer_id);
+        assert!(reopened.trusted_fingerprints().contains(
+            &PeerSecurityContext::normalize_fingerprint(&arbitrary).unwrap()
+        ));
+        assert!(reopened.trusted_fingerprints().contains(
+            &PeerSecurityContext::normalize_fingerprint(&remote_fingerprint).unwrap()
+        ));
+        assert!(reopened.trust_peer_identity(remote_peer_id, &"EF".repeat(32)).is_err());
+        reopened.remove_trusted_fingerprint(&remote_fingerprint).unwrap();
+        assert!(!reopened.trusted_fingerprints().contains(
+            &PeerSecurityContext::normalize_fingerprint(&remote_fingerprint).unwrap()
+        ));
         std::fs::remove_dir_all(directory).unwrap();
     }
 }
