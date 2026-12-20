@@ -3,6 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 mod discovery;
@@ -16,7 +19,7 @@ use discovery::{DiscoveredPeerSnapshot, DiscoveryService};
 use download_directories::DownloadDirectoryStore;
 use internet_files::{InternetFileStore, InternetReceiveCompleteResult, InternetReceiveHandle, InternetReceiveWriteResult, InternetSharedFileHandle};
 use p2p_core::model::{
-    FileSearchResponse, PeerSnapshot, RemoteFileSearchResult, RemotePeerSnapshot,
+    FileSearchError, FileSearchResponse, PeerSnapshot, RemoteFileSearchResult, RemotePeerSnapshot,
     SecuritySnapshot, SharedDirectorySnapshot, SharedFileSnapshot, TransferSnapshot,
     DownloadAccepted,
 };
@@ -68,9 +71,9 @@ impl AppState {
         fs::create_dir_all(&app_data)?;
         let config_path = app_data.join("app-config.json");
         let config = read_config(&config_path);
-        let peer_id = Uuid::new_v4();
-        let peer = PeerService::new(peer_id, app_data.join("security"))
+        let peer = PeerService::new_with_persisted_identity(app_data.join("security"))
             .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let peer_id = peer.peer_id();
 
         if let Some(directory) = config.shared_directory.as_deref() {
             let _ = peer.set_shared_directory(directory);
@@ -329,7 +332,55 @@ async fn files_list_remote(state: State<'_, AppState>, peer_id: String) -> Resul
 
 #[tauri::command]
 async fn files_search(state: State<'_, AppState>, keyword: String) -> Result<FileSearchResponse, String> {
-    state.peer.search_files(Some(&keyword), None).await.map_err(|error| error.to_string())
+    // UDP announcements are only discovery hints. Search first opens an
+    // authenticated TLS session to every discovered endpoint and checks that
+    // its protocol identity matches the announced stable peer ID.
+    let discovered = state.discovery.list().await;
+    let permits = Arc::new(Semaphore::new(12));
+    let mut connect_tasks = JoinSet::new();
+
+    for candidate in discovered {
+        let expected_peer_id = match Uuid::parse_str(&candidate.peer_id) {
+            Ok(peer_id) => peer_id,
+            Err(_) => continue,
+        };
+        let peer = state.peer.clone();
+        let permits = Arc::clone(&permits);
+        let host = candidate.host;
+        let port = candidate.port;
+        connect_tasks.spawn(async move {
+            let _permit = permits.acquire_owned().await;
+            let result = peer.connect_discovered_peer(expected_peer_id, &host, port).await;
+            (expected_peer_id, result)
+        });
+    }
+
+    let mut connection_errors = Vec::new();
+    while let Some(outcome) = connect_tasks.join_next().await {
+        match outcome {
+            Ok((peer_id, Ok(_))) => {
+                let _ = peer_id;
+            }
+            Ok((peer_id, Err(error))) => connection_errors.push(FileSearchError {
+                peer_id: Some(peer_id),
+                code: error.code().to_owned(),
+                message: error.message().to_owned(),
+            }),
+            Err(error) => connection_errors.push(FileSearchError {
+                peer_id: None,
+                code: "PEER_CONNECT_TASK_FAILED".to_owned(),
+                message: format!("A discovered peer connection task failed: {error}"),
+            }),
+        }
+    }
+
+    // Search all active connections, including peers connected manually or
+    // discovered in an earlier scan. One unavailable peer never discards
+    // results returned by the other devices.
+    let mut response = state.peer.search_files(Some(&keyword), None).await
+        .map_err(|error| error.to_string())?;
+    response.errors.extend(connection_errors);
+    Ok(response)
 }
 
 #[tauri::command(rename_all = "camelCase")]
