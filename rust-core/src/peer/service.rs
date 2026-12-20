@@ -391,8 +391,6 @@ impl PeerService {
                 "PEER_AUTHENTICATION_FAILED",
                 "The remote TLS endpoint did not present a peer certificate.",
             ))?;
-        let remote_fingerprint = self.inner.security
-            .fingerprint_for_peer_certificate(remote_certificate.as_ref())?;
         let certificate_peer_id = self.inner.security
             .peer_id_for_peer_certificate(remote_certificate.as_ref())?;
 
@@ -460,7 +458,7 @@ impl PeerService {
         self.inner.ensure_running()?;
 
         let newly_trusted = self.inner.security
-            .trust_peer_identity(remote.peer_id, &remote_fingerprint)?;
+            .trust_peer_certificate(remote.peer_id, remote_certificate.as_ref())?;
         if newly_trusted {
             self.inner.log_activity(
                 &format!("Trusted peer {} on first authenticated use (TOFU).", remote.peer_id),
@@ -578,30 +576,34 @@ impl PeerService {
     pub fn get_security_snapshot(&self) -> SecuritySnapshot {
         SecuritySnapshot {
             protocol: TLS_PROTOCOL.to_owned(),
-            local_fingerprint: self.inner.security.local_fingerprint().to_owned(),
-            trusted_fingerprints: self.inner.security.trusted_fingerprints(),
+            local_peer_id: self.inner.security.local_peer_id(),
+            trusted_peer_ids: self.inner.security.trusted_peer_ids(),
+            revoked_peer_ids: self.inner.security.revoked_peer_ids(),
         }
     }
 
-    pub fn trust_peer_fingerprint(
+    pub async fn revoke_trusted_peer(
         &self,
-        fingerprint: &str,
+        peer_id: Uuid,
     ) -> Result<SecuritySnapshot, PeerError> {
-        self.inner.security.trust_fingerprint(fingerprint)?;
-        self.inner
-            .log_activity("Trusted peer certificate fingerprint added", "INFO");
+        self.inner.security.revoke_peer_identity(peer_id)?;
+        let active_connection = self.inner.active_connections.read().await.get(&peer_id).cloned();
+        if let Some(connection) = active_connection {
+            connection.close().await;
+        }
+        self.inner.log_activity(&format!("Revoked trusted peer identity {peer_id}"), "WARN");
         Ok(self.get_security_snapshot())
     }
 
-    pub fn remove_trusted_peer_fingerprint(
+    pub fn restore_revoked_peer(
         &self,
-        fingerprint: &str,
+        peer_id: Uuid,
     ) -> Result<SecuritySnapshot, PeerError> {
-        self.inner
-            .security
-            .remove_trusted_fingerprint(fingerprint)?;
-        self.inner
-            .log_activity("Trusted peer certificate fingerprint removed", "WARN");
+        self.inner.security.restore_peer_identity(peer_id)?;
+        self.inner.log_activity(
+            &format!("Restored peer identity {peer_id}; it will be pinned again on next connection."),
+            "INFO",
+        );
         Ok(self.get_security_snapshot())
     }
 
@@ -1246,11 +1248,6 @@ async fn handle_incoming(
         Some(certificate) => certificate,
         None => return,
     };
-    let remote_fingerprint = match inner.security
-        .fingerprint_for_peer_certificate(remote_certificate.as_ref()) {
-        Ok(fingerprint) => fingerprint,
-        Err(_) => return,
-    };
     let certificate_peer_id = match inner.security
         .peer_id_for_peer_certificate(remote_certificate.as_ref()) {
         Ok(peer_id) => peer_id,
@@ -1289,7 +1286,7 @@ async fn handle_incoming(
             .await;
         return;
     }
-    let newly_trusted = match inner.security.trust_peer_identity(remote.peer_id, &remote_fingerprint) {
+    let newly_trusted = match inner.security.trust_peer_certificate(remote.peer_id, remote_certificate.as_ref()) {
         Ok(newly_trusted) => newly_trusted,
         Err(error) => {
             let _ = channel.write_json(&PeerProtocol::handshake_rejected(error.code())).await;
