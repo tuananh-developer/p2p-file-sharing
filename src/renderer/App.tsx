@@ -656,15 +656,23 @@ function App() {
     event.preventDefault();
     void runAction("file-search", async () => {
       const result = await window.p2p.files.search(keyword);
+      const activePeers = await window.p2p.peer.list();
+      setPeers(activePeers);
       setSearchResults(result.results);
       setSearchErrors(result.errors);
+      const authenticatedPeerCount = activePeers.filter(
+        (item) => item.status === "CONNECTED",
+      ).length;
       setNotice({
-        kind: "success",
+        kind: result.errors.length > 0 ? "info" : "success",
         message:
           result.results.length +
           " file result(s) from " +
-          new Set(result.results.map((item) => item.peerId)).size +
-          " peer(s).",
+          authenticatedPeerCount +
+          " authenticated peer(s)." +
+          (result.errors.length > 0
+            ? " " + result.errors.length + " discovered peer(s) could not be queried."
+            : ""),
       });
     });
   };
@@ -1014,8 +1022,8 @@ function App() {
           <input
             value={keyword}
             onChange={(event) => setKeyword(event.target.value)}
-            placeholder="Search across connected devices…"
-            aria-label="Search files on connected devices"
+            placeholder="Search across discovered LAN devices…"
+            aria-label="Search files on discovered LAN devices"
             disabled={backend.status !== "READY"}
           />
           {keyword && (
@@ -1610,7 +1618,7 @@ function App() {
                 <div className="surface-heading">
                   <div>
                     <h2>Find files on your network</h2>
-                    <p>Search connected peers for a file by name.</p>
+                    <p>Search all devices discovered on your LAN. Leave the field empty to list every shared file.</p>
                   </div>
                   <span className="count-chip">
                     {searchResults.length} results
@@ -1621,7 +1629,7 @@ function App() {
                   <input
                     value={keyword}
                     onChange={(event) => setKeyword(event.target.value)}
-                    placeholder="Try a file name, for example report.pdf"
+                    placeholder="Enter a file name or leave empty to list all shared files"
                     disabled={backend.status !== "READY"}
                   />
                   <button
@@ -1629,7 +1637,7 @@ function App() {
                     type="submit"
                     disabled={
                       backend.status !== "READY" ||
-                      connectedPeers.length === 0 ||
+                      peer?.status !== "RUNNING" ||
                       !!busy["file-search"]
                     }
                   >
