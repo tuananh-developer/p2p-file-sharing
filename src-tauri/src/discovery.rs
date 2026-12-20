@@ -119,14 +119,7 @@ impl DiscoveryService {
                     _ = announce.tick() => {
                         let current_identity = state.lock().await.identity.clone();
                         if let Some(identity) = current_identity {
-                            let packet = json!({
-                                "protocol": "p2p-file-sharing",
-                                "version": 1,
-                                "type": "announce",
-                                "peerId": identity.peer_id.to_string(),
-                                "deviceName": identity.device_name,
-                                "port": identity.port,
-                            }).to_string();
+                            let packet = announcement_packet(&identity, "announce");
                             if packet.len() <= MAX_DATAGRAM_BYTES {
                                 for target in broadcast_targets() {
                                     if let Err(error) = socket.send_to(packet.as_bytes(), (target, DISCOVERY_PORT)).await {
@@ -142,7 +135,7 @@ impl DiscoveryService {
                     received = socket.recv_from(&mut buffer) => {
                         match received {
                             Ok((length, remote)) => {
-                                handle_message(&state, &publish, &buffer[..length], remote).await;
+                                handle_message(&socket, &state, &publish, &buffer[..length], remote).await;
                             }
                             Err(error) => {
                                 report_error(&state, &publish, error.to_string()).await;
@@ -194,6 +187,17 @@ impl DiscoveryService {
 }
 
 
+fn announcement_packet(identity: &DiscoveryIdentity, message_type: &str) -> String {
+    json!({
+        "protocol": "p2p-file-sharing",
+        "version": 1,
+        "type": message_type,
+        "peerId": identity.peer_id.to_string(),
+        "deviceName": identity.device_name,
+        "port": identity.port,
+    }).to_string()
+}
+
 fn broadcast_targets() -> Vec<Ipv4Addr> {
     let mut targets = BTreeSet::new();
     if let Ok(interfaces) = getifaddrs::getifaddrs() {
@@ -232,6 +236,7 @@ fn broadcast_from_netmask(address: Ipv4Addr, netmask: Ipv4Addr) -> Ipv4Addr {
 }
 
 async fn handle_message(
+    socket: &UdpSocket,
     state: &Arc<Mutex<DiscoveryState>>,
     publish: &Arc<dyn Fn(String, Value) + Send + Sync>,
     message: &[u8],
@@ -243,7 +248,7 @@ async fn handle_message(
     let Ok(announcement) = serde_json::from_slice::<DiscoveryAnnouncement>(message) else { return; };
     if announcement.protocol != "p2p-file-sharing"
         || announcement.version != 1
-        || announcement.message_type != "announce"
+        || (announcement.message_type != "announce" && announcement.message_type != "response")
         || !safe_device_name(&announcement.device_name)
         || !(1..=65_535).contains(&announcement.port) {
         return;
@@ -284,6 +289,20 @@ async fn handle_message(
             last_published: now,
         });
     }
+    // A broadcast may reach one direction only (for example across a NAT
+    // bridge). Reply to an announcement directly to the sender so that the
+    // sender learns about us even when its own broadcast did not get through.
+    // Responses are deliberately not answered, preventing a discovery loop.
+    if announcement.message_type == "announce" {
+        let identity = state.lock().await.identity.clone();
+        if let Some(identity) = identity {
+            let response = announcement_packet(&identity, "response");
+            if let Err(error) = socket.send_to(response.as_bytes(), remote).await {
+                report_error(state, publish, error.to_string()).await;
+            }
+        }
+    }
+
     if changed {
         publish_snapshot(state, publish).await;
     }
@@ -403,6 +422,72 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(service.list().await.len(), 1);
         service.stop().await;
+    }
+
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn announcement_receives_unicast_response_without_response_loop() {
+        let local_id = Uuid::new_v4();
+        let remote_id = Uuid::new_v4();
+        let receiver = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let sender = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let events = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let captured = Arc::clone(&events);
+        let publish: Arc<dyn Fn(String, Value) + Send + Sync> = Arc::new(move |name, data| {
+            if let Ok(mut events) = captured.try_lock() {
+                events.push((name, data));
+            }
+        });
+        let state = Arc::new(Mutex::new(DiscoveryState {
+            identity: Some(DiscoveryIdentity {
+                peer_id: local_id,
+                device_name: "Local device".to_owned(),
+                port: 37_611,
+            }),
+            ..DiscoveryState::default()
+        }));
+
+        let announcement = json!({
+            "protocol": "p2p-file-sharing",
+            "version": 1,
+            "type": "announce",
+            "peerId": remote_id.to_string(),
+            "deviceName": "Remote device",
+            "port": 37_611,
+        }).to_string();
+        handle_message(
+            &receiver,
+            &state,
+            &publish,
+            announcement.as_bytes(),
+            sender.local_addr().unwrap(),
+        ).await;
+
+        let mut buffer = [0_u8; MAX_DATAGRAM_BYTES];
+        let (length, _) = tokio::time::timeout(
+            Duration::from_secs(1),
+            sender.recv_from(&mut buffer),
+        ).await.expect("an announcement should receive a unicast response").unwrap();
+        let response: Value = serde_json::from_slice(&buffer[..length]).unwrap();
+        assert_eq!(response["type"], "response");
+        assert_eq!(response["peerId"], local_id.to_string());
+        assert_eq!(response["deviceName"], "Local device");
+        assert_eq!(response["port"], 37_611);
+
+        handle_message(
+            &receiver,
+            &state,
+            &publish,
+            &buffer[..length],
+            sender.local_addr().unwrap(),
+        ).await;
+        assert!(tokio::time::timeout(
+            Duration::from_millis(100),
+            sender.recv_from(&mut buffer),
+        ).await.is_err(), "a response must not trigger another response");
+
+        let peers = state.lock().await.peers.len();
+        assert_eq!(peers, 1, "the incoming peer should be recorded");
     }
 
     #[test]
