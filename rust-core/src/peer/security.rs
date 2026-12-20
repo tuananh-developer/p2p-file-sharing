@@ -195,6 +195,13 @@ impl PeerSecurityContext {
         certificate_fingerprint(der)
     }
 
+    /// Derives the peer ID from the presented certificate so an endpoint
+    /// cannot claim another device's ID in the application-level handshake.
+    pub fn peer_id_for_peer_certificate(&self, der: &[u8]) -> Result<Uuid, PeerError> {
+        certificate_fingerprint(der)?;
+        Ok(stable_peer_id(der))
+    }
+
     /// Trusts a peer certificate on first use and permanently binds it to its
     /// stable peer ID. A different certificate for the same peer ID is rejected.
     /// This is TOFU: it detects identity changes after first contact, but does
