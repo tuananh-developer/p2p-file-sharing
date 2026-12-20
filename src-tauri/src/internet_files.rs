@@ -63,7 +63,6 @@ struct OutgoingFile {
     file: File,
     file_name: String,
     size: u64,
-    sha256: String,
     modified: Option<SystemTime>,
 }
 
@@ -165,7 +164,6 @@ impl InternetFileStore {
             file,
             file_name: handle.file_name.clone(),
             size: handle.size,
-            sha256: handle.sha256.clone(),
             modified: after.modified().ok(),
         });
         Ok(handle)
