@@ -185,7 +185,6 @@ function App() {
   >([]);
   const [activities, setActivities] = useState<ActivityItem[]>([]);
   const [security, setSecurity] = useState<SecuritySnapshot | null>(null);
-  const [trustedFingerprintInput, setTrustedFingerprintInput] = useState("");
   const [bindAddress, setBindAddress] = useState("0.0.0.0");
   const [remoteHost, setRemoteHost] = useState("");
   const [recentEndpoints, setRecentEndpoints] = useState<RecentPeerEndpoint[]>(
@@ -535,35 +534,24 @@ function App() {
     });
   };
 
-  const handleTrustFingerprint = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const fingerprint = trustedFingerprintInput.trim();
-    if (!fingerprint) {
-      setNotice({
-        kind: "error",
-        message: "Enter the other device's SHA-256 certificate fingerprint.",
-      });
-      return;
-    }
-    void runAction("security-trust", async () => {
-      const snapshot = await window.p2p.security.trustPeer(fingerprint);
+  const handleRevokePeer = (peerId: string) => {
+    void runAction("security-revoke-" + peerId, async () => {
+      const snapshot = await window.p2p.security.revokePeer(peerId);
       setSecurity(snapshot);
-      setTrustedFingerprintInput("");
       setNotice({
-        kind: "success",
-        message: "Peer fingerprint added to the local trust list.",
+        kind: "info",
+        message: "Peer revoked. Its active connection was closed and future connections using the same public key are blocked.",
       });
     });
   };
 
-  const handleUntrustFingerprint = (fingerprint: string) => {
-    void runAction("security-untrust-" + fingerprint, async () => {
-      const snapshot = await window.p2p.security.untrustPeer(fingerprint);
+  const handleRestorePeer = (peerId: string) => {
+    void runAction("security-restore-" + peerId, async () => {
+      const snapshot = await window.p2p.security.restorePeer(peerId);
       setSecurity(snapshot);
       setNotice({
-        kind: "info",
-        message:
-          "Peer fingerprint removed. Future TLS connections from that identity will be rejected.",
+        kind: "success",
+        message: "Peer revocation removed. It will be pinned again after its next successful connection.",
       });
     });
   };
@@ -1833,7 +1821,7 @@ function App() {
                       />
                     </label>
                     <small className="hint">
-                      Every installation uses the same fixed TCP port {DEFAULT_P2P_LISTENING_PORT}. The default 0.0.0.0 bind listens on all local IPv4 interfaces; only devices with trusted TLS fingerprints can connect.
+                      Every installation uses the same fixed TCP port {DEFAULT_P2P_LISTENING_PORT}. The default 0.0.0.0 bind listens on all local IPv4 interfaces; TLS peer sessions are authenticated against pinned public keys.
                     </small>
                     <div className="row-actions">
                       <button
@@ -2706,8 +2694,8 @@ function App() {
                 <div>
                   <b>Your connections are protected</b>
                   <p>
-                    LAN peer sessions use TLS 1.3 mutual authentication. Only
-                    fingerprints you explicitly trust can connect.
+                    LAN peer sessions use TLS 1.3 mutual authentication and
+                    persistent public-key identity pins.
                   </p>
                 </div>
                 <span>TLS 1.3</span>
@@ -2717,7 +2705,7 @@ function App() {
                   <div>
                     <h2>This device identity</h2>
                     <p>
-                      Stable identity for this installation. Its Device ID is derived from this certificate.
+                      Stable Peer ID derived from this installation's public key.
                     </p>
                   </div>
                   <span className="count-chip">
@@ -2725,13 +2713,13 @@ function App() {
                   </span>
                 </div>
                 <div className="fingerprint-box">
-                  <small>SHA-256 certificate fingerprint</small>
-                  <code>
-                    {security?.localFingerprint ?? "Loading local identity…"}
-                  </code>
+                  <small>Local Peer ID</small>
+                  <code>{security?.localPeerId ?? "Loading local identity…"}</code>
                 </div>
                 <p className="hint">
-                  LAN peers are pinned automatically on first successful protocol handshake (TOFU). This protects later connections from key substitution, but cannot prevent a man-in-the-middle attack on the very first connection. Verify the fingerprint through a separate trusted channel or use an organization CA for stronger assurance.
+                  MESH pins each peer's public key on first successful connection (TOFU).
+                  This detects identity changes on later connections, but cannot prevent
+                  impersonation during the very first connection.
                 </p>
               </section>
               <section className="surface">
@@ -2739,49 +2727,26 @@ function App() {
                   <div>
                     <h2>Trusted devices</h2>
                     <p>
-                      Automatically remembered first-use identities and fingerprints you explicitly pinned.
+                      Public keys pinned to their stable Peer IDs. Revoke a device to
+                      close its active session and block future connections.
                     </p>
                   </div>
                   <span className="count-chip">
-                    {security?.trustedFingerprints.length ?? 0} trusted
+                    {security?.trustedPeerIds.length ?? 0} trusted
                   </span>
                 </div>
-                <form className="trust-form" onSubmit={handleTrustFingerprint}>
-                  <label>
-                    Device fingerprint
-                    <input
-                      value={trustedFingerprintInput}
-                      onChange={(event) =>
-                        setTrustedFingerprintInput(event.target.value)
-                      }
-                      placeholder="AA:BB:CC:… (64 hexadecimal characters)"
-                      disabled={backend.status !== "READY"}
-                      autoComplete="off"
-                      spellCheck={false}
-                    />
-                  </label>
-                  <button
-                    className="button primary"
-                    type="submit"
-                    disabled={
-                      backend.status !== "READY" || !!busy["security-trust"]
-                    }
-                  >
-                    {busy["security-trust"] ? "Adding…" : "Trust device"}
-                  </button>
-                </form>
-                {security?.trustedFingerprints.length ? (
+                {security?.trustedPeerIds.length ? (
                   <div className="trusted-list">
-                    {security.trustedFingerprints.map((fingerprint) => (
-                      <div className="trusted-row" key={fingerprint}>
+                    {security.trustedPeerIds.map((peerId) => (
+                      <div className="trusted-row" key={peerId}>
                         <Icon name="monitor" />
-                        <code>{fingerprint}</code>
+                        <code>{peerId}</code>
                         <button
                           className="button secondary small"
-                          onClick={() => handleUntrustFingerprint(fingerprint)}
-                          disabled={!!busy["security-untrust-" + fingerprint]}
+                          onClick={() => handleRevokePeer(peerId)}
+                          disabled={!!busy["security-revoke-" + peerId]}
                         >
-                          Revoke
+                          {busy["security-revoke-" + peerId] ? "Revoking…" : "Revoke"}
                         </button>
                       </div>
                     ))}
@@ -2789,7 +2754,40 @@ function App() {
                 ) : (
                   <div className="empty-line">
                     <Icon name="shield" />
-                    No trusted devices have been added.
+                    No trusted devices have connected yet.
+                  </div>
+                )}
+              </section>
+              <section className="surface">
+                <div className="surface-heading">
+                  <div>
+                    <h2>Revoked devices</h2>
+                    <p>These Peer IDs remain blocked until explicitly restored.</p>
+                  </div>
+                  <span className="count-chip">
+                    {security?.revokedPeerIds.length ?? 0} revoked
+                  </span>
+                </div>
+                {security?.revokedPeerIds.length ? (
+                  <div className="trusted-list">
+                    {security.revokedPeerIds.map((peerId) => (
+                      <div className="trusted-row" key={peerId}>
+                        <Icon name="alert" />
+                        <code>{peerId}</code>
+                        <button
+                          className="button secondary small"
+                          onClick={() => handleRestorePeer(peerId)}
+                          disabled={!!busy["security-restore-" + peerId]}
+                        >
+                          {busy["security-restore-" + peerId] ? "Restoring…" : "Restore"}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="empty-line">
+                    <Icon name="shield" />
+                    No revoked devices.
                   </div>
                 )}
               </section>
