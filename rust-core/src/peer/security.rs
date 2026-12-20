@@ -29,10 +29,6 @@ const IDENTITY_CERT_FILE: &str = "identity-rsa3072.cer";
 const TRUSTED_PUBLIC_KEYS_FILE: &str = "trusted-peer-public-keys.txt";
 const BLOCKED_PEER_IDS_FILE: &str = "blocked-peer-ids.txt";
 
-// One-time compatibility guard for peers revoked by builds that stored certificate
-// fingerprints. New trust decisions and revocations use public-key-derived Peer IDs.
-const LEGACY_BLOCKED_CERTIFICATES_FILE: &str = "blocked-peer-fingerprints.txt";
-
 /// Owns a persistent local TLS identity and public-key pins for trusted peers.
 ///
 /// Peer IDs are derived from the DER-encoded SubjectPublicKeyInfo, not from the
@@ -45,7 +41,6 @@ pub struct PeerSecurityContext {
     local_peer_id: Uuid,
     trusted_public_keys: Arc<RwLock<BTreeMap<Uuid, Vec<u8>>>>,
     blocked_peer_ids: Arc<RwLock<BTreeSet<Uuid>>>,
-    legacy_blocked_certificates: BTreeSet<String>,
     persistence_lock: Mutex<()>,
     crypto_provider: Arc<rustls::crypto::CryptoProvider>,
 }
@@ -195,27 +190,18 @@ impl PeerSecurityContext {
             restrict_file_permissions(&blocked_path);
         }
 
-        // Preserve old certificate-based revocations across the storage migration.
-        // These entries are only checked as a compatibility deny-list; new peers
-        // are never stored or identified by certificate fingerprint.
-        let legacy_blocked_path = directory.join(LEGACY_BLOCKED_CERTIFICATES_FILE);
-        let mut legacy_blocked_certificates = BTreeSet::new();
+        // Certificate fingerprints are not peer identities. Remove the obsolete
+        // fingerprint deny-list; revocation is now persisted only by stable Peer ID.
+        let legacy_blocked_path = directory.join("blocked-peer-fingerprints.txt");
         if legacy_blocked_path.exists() {
             ensure_not_symlink(&legacy_blocked_path)?;
-            let content = fs::read_to_string(&legacy_blocked_path).map_err(|error| {
+            fs::remove_file(&legacy_blocked_path).map_err(|error| {
                 PeerError::with_cause(
                     "TLS_INITIALIZATION_FAILED",
-                    "Could not read the legacy revoked-certificate store.",
+                    "Could not remove the obsolete certificate-fingerprint deny-list.",
                     error,
                 )
             })?;
-            for line in content.lines() {
-                let value = line.trim();
-                if !value.is_empty() {
-                    legacy_blocked_certificates.insert(normalize_legacy_fingerprint(value)?);
-                }
-            }
-            restrict_file_permissions(&legacy_blocked_path);
         }
 
         // Building both configurations validates the saved PKCS#8 key and
@@ -228,7 +214,6 @@ impl PeerSecurityContext {
             local_peer_id,
             trusted_public_keys: Arc::new(RwLock::new(trusted_public_keys)),
             blocked_peer_ids: Arc::new(RwLock::new(blocked_peer_ids)),
-            legacy_blocked_certificates,
             persistence_lock: Mutex::new(()),
             crypto_provider,
         };
@@ -264,15 +249,6 @@ impl PeerSecurityContext {
             return Err(PeerError::new(
                 "PEER_IDENTITY_MISMATCH",
                 "The presented public key does not match the peer ID.",
-            ));
-        }
-
-        // Keep revoked fingerprints from older versions effective during migration.
-        let legacy_fingerprint = legacy_revocation_fingerprint(certificate_der)?;
-        if self.legacy_blocked_certificates.contains(&legacy_fingerprint) {
-            return Err(PeerError::new(
-                "PEER_IDENTITY_REVOKED",
-                "This certificate was revoked by an earlier version of MESH.",
             ));
         }
 
@@ -528,41 +504,6 @@ fn stable_peer_id(public_key_der: &[u8]) -> Uuid {
     bytes[6] = (bytes[6] & 0x0f) | 0x50;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     Uuid::from_bytes(bytes)
-}
-
-/// Used only to honor certificate revocations written by older MESH versions.
-fn legacy_revocation_fingerprint(der: &[u8]) -> Result<String, PeerError> {
-    let (remaining, _) = X509Certificate::from_der(der).map_err(|error| {
-        PeerError::with_cause(
-            "TLS_INITIALIZATION_FAILED",
-            "The peer certificate is not valid X.509 DER.",
-            error,
-        )
-    })?;
-    if !remaining.is_empty() {
-        return Err(PeerError::new(
-            "TLS_INITIALIZATION_FAILED",
-            "The peer certificate contains trailing data.",
-        ));
-    }
-    Ok(hex::encode_upper(Sha256::digest(der)))
-}
-
-fn normalize_legacy_fingerprint(value: &str) -> Result<String, PeerError> {
-    let normalized: String = value
-        .chars()
-        .filter(|character| *character != ':' && *character != '-' && !character.is_ascii_whitespace())
-        .flat_map(char::to_uppercase)
-        .collect();
-    if normalized.len() != 64
-        || !normalized.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Err(PeerError::new(
-            "TLS_INITIALIZATION_FAILED",
-            "The legacy revoked-certificate store contains an invalid fingerprint.",
-        ));
-    }
-    Ok(normalized)
 }
 
 fn validate_peer_certificate(
@@ -859,6 +800,37 @@ mod tests {
         reopened.restore_peer_identity(remote_peer_id).unwrap();
         assert!(reopened.revoked_peer_ids().is_empty());
         assert!(reopened.trust_peer_certificate(remote_peer_id, &remote.certificate_der).unwrap());
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn removes_obsolete_certificate_fingerprint_deny_list_and_uses_peer_id_revocation() {
+        let directory = std::env::temp_dir().join(format!("p2p-security-test-{}", Uuid::new_v4()));
+        let remote = PeerSecurityContext::new(directory.join("remote")).unwrap();
+        let legacy_path = directory.join("blocked-peer-fingerprints.txt");
+        std::fs::create_dir_all(&directory).unwrap();
+        let old_fingerprint = hex::encode_upper(Sha256::digest(&remote.certificate_der));
+        std::fs::write(&legacy_path, format!("{old_fingerprint}\\n")).unwrap();
+
+        let context = PeerSecurityContext::new(&directory).unwrap();
+        assert!(!legacy_path.exists());
+        assert!(context
+            .trust_peer_certificate(remote.local_peer_id(), &remote.certificate_der)
+            .unwrap());
+
+        context.revoke_peer_identity(remote.local_peer_id()).unwrap();
+        assert_eq!(
+            context
+                .trust_peer_certificate(remote.local_peer_id(), &remote.certificate_der)
+                .unwrap_err()
+                .code(),
+            "PEER_IDENTITY_REVOKED"
+        );
+        context.restore_peer_identity(remote.local_peer_id()).unwrap();
+        assert!(context
+            .trust_peer_certificate(remote.local_peer_id(), &remote.certificate_der)
+            .unwrap());
 
         std::fs::remove_dir_all(directory).unwrap();
     }
