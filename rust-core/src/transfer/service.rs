@@ -318,12 +318,24 @@ impl TransferService {
             if *cancellation.borrow() {
                 return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
             }
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "[p2p-core][download] requesting file metadata: peer_id={} file={}",
+                peer_id, file_name
+            );
             let info = self.peer.request_file_info_for_transfer(*peer_id, file_name, Some(task_id)).await;
             if *cancellation.borrow() {
                 return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
             }
             match info {
                 Ok(info) => {
+                    #[cfg(debug_assertions)]
+                    eprintln!(
+                        "[p2p-core][download] received file metadata: peer_id={} file={} size={}",
+                        peer_id,
+                        file_name,
+                        info.get("size").and_then(Value::as_u64).unwrap_or_default()
+                    );
                     let size = info.get("size").and_then(Value::as_u64);
                     let sha256 = info.get("sha256").and_then(Value::as_str);
                     match (size, sha256) {
@@ -342,7 +354,14 @@ impl TransferService {
             Err(error) if error.code() == "TRANSFER_CANCELLED" => {
                 return Err(TransferError::new("TRANSFER_CANCELLED", "The download was cancelled or paused."));
             }
-            Err(error) => last_error = Some(peer_error(error)),
+            Err(error) => {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "[p2p-core][download] metadata request failed: peer_id={} file={} code={} message={}",
+                    peer_id, file_name, error.code(), error.message()
+                );
+                last_error = Some(peer_error(error));
+            },
             }
         }
 
