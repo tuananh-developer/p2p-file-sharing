@@ -2648,7 +2648,7 @@ function App() {
                   <div>
                     <h2>This device identity</h2>
                     <p>
-                      Share this fingerprint over a separate trusted channel.
+                      Stable identity for this installation. Its Device ID is derived from this certificate.
                     </p>
                   </div>
                   <span className="count-chip">
@@ -2662,8 +2662,7 @@ function App() {
                   </code>
                 </div>
                 <p className="hint">
-                  Never trust a fingerprint received only through the same
-                  connection you are trying to authenticate.
+                  LAN peers are pinned automatically on first successful protocol handshake (TOFU). This protects later connections from key substitution, but cannot prevent a man-in-the-middle attack on the very first connection. Verify the fingerprint through a separate trusted channel or use an organization CA for stronger assurance.
                 </p>
               </section>
               <section className="surface">
@@ -2671,8 +2670,7 @@ function App() {
                   <div>
                     <h2>Trusted devices</h2>
                     <p>
-                      Fingerprints that are allowed to authenticate to this
-                      device.
+                      Automatically remembered first-use identities and fingerprints you explicitly pinned.
                     </p>
                   </div>
                   <span className="count-chip">
