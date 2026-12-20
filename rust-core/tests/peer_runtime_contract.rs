@@ -426,3 +426,30 @@ async fn wait_for_peer_status(
     .await
     .expect("remote peer did not reach the expected connection state");
 }
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoking_a_peer_closes_its_session_and_blocks_reconnection() {
+    let temp = TestDirectory::new();
+    let first_security = Arc::new(PeerSecurityContext::new(temp.child("revoke-first")).unwrap());
+    let second_security = Arc::new(PeerSecurityContext::new(temp.child("revoke-second")).unwrap());
+    let first = PeerService::with_security(first_security.local_peer_id(), Arc::clone(&first_security));
+    let second = PeerService::with_security(second_security.local_peer_id(), Arc::clone(&second_security));
+
+    let first_started = first.start_peer(Some("127.0.0.1"), 0).await.unwrap();
+    second.start_peer(Some("127.0.0.1"), 0).await.unwrap();
+    second.connect_peer("127.0.0.1", first_started.port).await.unwrap();
+
+    wait_for_peer_status(&first, second.peer_id(), ConnectionStatus::Connected).await;
+    wait_for_peer_status(&second, first.peer_id(), ConnectionStatus::Connected).await;
+
+    let snapshot = first.revoke_trusted_peer(second.peer_id()).await.unwrap();
+    assert!(snapshot.revoked_peer_ids.contains(&second.peer_id()));
+    assert!(!snapshot.trusted_peer_ids.contains(&second.peer_id()));
+
+    wait_for_peer_status(&second, first.peer_id(), ConnectionStatus::Disconnected).await;
+    assert!(second.connect_peer("127.0.0.1", first_started.port).await.is_err());
+
+    first.close().await.unwrap();
+    second.close().await.unwrap();
+}
