@@ -474,13 +474,26 @@ mod tests {
         assert_eq!(response["deviceName"], "Local device");
         assert_eq!(response["port"], 37_611);
 
+        let remote_state = Arc::new(Mutex::new(DiscoveryState {
+            identity: Some(DiscoveryIdentity {
+                peer_id: remote_id,
+                device_name: "Remote device".to_owned(),
+                port: 37_611,
+            }),
+            ..DiscoveryState::default()
+        }));
         handle_message(
-            &receiver,
-            &state,
+            &sender,
+            &remote_state,
             &publish,
             &buffer[..length],
-            sender.local_addr().unwrap(),
+            receiver.local_addr().unwrap(),
         ).await;
+        assert_eq!(
+            remote_state.lock().await.peers.keys().copied().collect::<Vec<_>>(),
+            vec![local_id],
+            "the unicast response should make the sender discover the responder",
+        );
         assert!(tokio::time::timeout(
             Duration::from_millis(100),
             sender.recv_from(&mut buffer),
