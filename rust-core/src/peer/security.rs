@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use x509_parser::prelude::*;
 use ::time::{Duration as TimeDuration, OffsetDateTime};
+use uuid::Uuid;
 
 use super::PeerError;
 
@@ -26,6 +27,7 @@ pub const TLS_PROTOCOL: &str = "TLSv1.3";
 const IDENTITY_KEY_FILE: &str = "identity-rsa3072.pk8";
 const IDENTITY_CERT_FILE: &str = "identity-rsa3072.cer";
 const TRUSTED_PEERS_FILE: &str = "trusted-peer-fingerprints.txt";
+const TRUSTED_IDENTITIES_FILE: &str = "trusted-peer-identities.txt";
 
 /// Owns a persistent local RSA-3072 X.509 identity and explicit peer pins.
 ///
@@ -36,7 +38,9 @@ pub struct PeerSecurityContext {
     private_key_der: Vec<u8>,
     certificate_der: Vec<u8>,
     local_fingerprint: String,
+    local_peer_id: Uuid,
     trusted_fingerprints: Arc<RwLock<BTreeSet<String>>>,
+    trusted_identities: Arc<RwLock<BTreeMap<Uuid, String>>>,
     persistence_lock: Mutex<()>,
     crypto_provider: Arc<rustls::crypto::CryptoProvider>,
 }
@@ -104,6 +108,7 @@ impl PeerSecurityContext {
         };
 
         let local_fingerprint = certificate_fingerprint(&certificate_der)?;
+        let local_peer_id = stable_peer_id(&certificate_der);
         let trusted_path = directory.join(TRUSTED_PEERS_FILE);
         let mut trusted_fingerprints = BTreeSet::new();
         if trusted_path.exists() {
@@ -124,6 +129,38 @@ impl PeerSecurityContext {
             restrict_file_permissions(&trusted_path);
         }
 
+        let identities_path = directory.join(TRUSTED_IDENTITIES_FILE);
+        let mut trusted_identities = BTreeMap::new();
+        if identities_path.exists() {
+            ensure_not_symlink(&identities_path)?;
+            let content = fs::read_to_string(&identities_path).map_err(|error| {
+                PeerError::with_cause(
+                    "TLS_INITIALIZATION_FAILED",
+                    "Could not read the trusted peer identity store.",
+                    error,
+                )
+            })?;
+            for line in content.lines() {
+                let mut fields = line.split_whitespace();
+                let peer_id = fields.next().and_then(|value| Uuid::parse_str(value).ok())
+                    .ok_or_else(|| PeerError::new("TLS_INITIALIZATION_FAILED", "The trusted peer identity store contains an invalid peer ID."))?;
+                let fingerprint = fields.next()
+                    .ok_or_else(|| PeerError::new("TLS_INITIALIZATION_FAILED", "The trusted peer identity store contains an invalid fingerprint."))?;
+                if fields.next().is_some() {
+                    return Err(PeerError::new("TLS_INITIALIZATION_FAILED", "The trusted peer identity store contains malformed data."));
+                }
+                let fingerprint = Self::normalize_fingerprint(fingerprint)?;
+                if trusted_identities.insert(peer_id, fingerprint).is_some() {
+                    return Err(PeerError::new("TLS_INITIALIZATION_FAILED", "The trusted peer identity store contains a duplicate peer ID."));
+                }
+            }
+            let mut seen_fingerprints = BTreeSet::new();
+            if trusted_identities.values().any(|fingerprint| !seen_fingerprints.insert(fingerprint.clone())) {
+                return Err(PeerError::new("TLS_INITIALIZATION_FAILED", "The trusted peer identity store maps one certificate to multiple peer IDs."));
+            }
+            restrict_file_permissions(&identities_path);
+        }
+
         // Building both configurations validates the saved PKCS#8 key and
         // confirms that it matches the saved certificate.
         let crypto_provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -133,7 +170,9 @@ impl PeerSecurityContext {
             private_key_der,
             certificate_der,
             local_fingerprint,
+            local_peer_id,
             trusted_fingerprints,
+            trusted_identities: Arc::new(RwLock::new(trusted_identities)),
             persistence_lock: Mutex::new(()),
             crypto_provider,
         };
@@ -146,11 +185,56 @@ impl PeerSecurityContext {
         &self.local_fingerprint
     }
 
+    /// Stable device identity derived from the persisted installation certificate.
+    pub fn local_peer_id(&self) -> Uuid {
+        self.local_peer_id
+    }
+
+    /// Calculates the SHA-256 fingerprint of a certificate received during TLS.
+    pub fn fingerprint_for_peer_certificate(&self, der: &[u8]) -> Result<String, PeerError> {
+        certificate_fingerprint(der)
+    }
+
+    /// Trusts a peer certificate on first use and permanently binds it to its
+    /// stable peer ID. A different certificate for the same peer ID is rejected.
+    /// This is TOFU: it detects identity changes after first contact, but does
+    /// not authenticate the publisher or protect the very first contact from MITM.
+    pub fn trust_peer_identity(&self, peer_id: Uuid, fingerprint: &str) -> Result<bool, PeerError> {
+        if peer_id == self.local_peer_id {
+            return Err(PeerError::new("INVALID_PEER_IDENTITY", "A device cannot trust its own peer identity."));
+        }
+        let normalized = Self::normalize_fingerprint(fingerprint)?;
+        let _guard = lock_unpoisoned(&self.persistence_lock);
+        let mut updated = read_unpoisoned(&self.trusted_identities).clone();
+
+        if let Some(existing) = updated.get(&peer_id) {
+            if existing == &normalized {
+                return Ok(false);
+            }
+            return Err(PeerError::new(
+                "PEER_IDENTITY_CHANGED",
+                format!("Peer {peer_id} presented a different certificate than the one trusted previously. Re-pair the device through a trusted channel before accepting the new identity."),
+            ));
+        }
+        if updated.iter().any(|(existing_id, existing_fingerprint)| {
+            *existing_id != peer_id && existing_fingerprint == &normalized
+        }) {
+            return Err(PeerError::new(
+                "PEER_CERTIFICATE_REUSED",
+                "This certificate is already bound to a different peer identity.",
+            ));
+        }
+
+        updated.insert(peer_id, normalized);
+        self.persist_peer_identities(&updated)?;
+        *write_unpoisoned(&self.trusted_identities) = updated;
+        Ok(true)
+    }
+
     pub fn trusted_fingerprints(&self) -> Vec<String> {
-        read_unpoisoned(&self.trusted_fingerprints)
-            .iter()
-            .cloned()
-            .collect()
+        let mut fingerprints = read_unpoisoned(&self.trusted_fingerprints).clone();
+        fingerprints.extend(read_unpoisoned(&self.trusted_identities).values().cloned());
+        fingerprints.into_iter().collect()
     }
 
     pub fn trust_fingerprint(&self, fingerprint: &str) -> Result<(), PeerError> {
@@ -178,8 +262,12 @@ impl PeerSecurityContext {
         let _guard = lock_unpoisoned(&self.persistence_lock);
         let mut updated = self.trusted_fingerprints();
         updated.retain(|value| value != &normalized);
+        let mut identities = read_unpoisoned(&self.trusted_identities).clone();
+        identities.retain(|_, value| value != &normalized);
         self.persist_fingerprints(&updated)?;
+        self.persist_peer_identities(&identities)?;
         *write_unpoisoned(&self.trusted_fingerprints) = updated.into_iter().collect();
+        *write_unpoisoned(&self.trusted_identities) = identities;
         Ok(())
     }
 
@@ -237,6 +325,20 @@ impl PeerSecurityContext {
         })
     }
 
+    fn persist_peer_identities(&self, identities: &BTreeMap<Uuid, String>) -> Result<(), PeerError> {
+        let content = identities.iter()
+            .map(|(peer_id, fingerprint)| format!("{peer_id} {fingerprint}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let content = if content.is_empty() { content } else { format!("{content}\n") };
+        write_identity_file(&self.directory.join(TRUSTED_IDENTITIES_FILE), content.as_bytes())
+            .map_err(|error| PeerError::with_cause(
+                "TLS_INITIALIZATION_FAILED",
+                "Could not persist trusted peer identities.",
+                error,
+            ))
+    }
+
     fn certificate(&self) -> CertificateDer<'static> {
         CertificateDer::from(self.certificate_der.clone())
     }
@@ -246,8 +348,7 @@ impl PeerSecurityContext {
     }
 
     fn build_client_config(&self) -> Result<rustls::ClientConfig, PeerError> {
-        let verifier = Arc::new(PinnedServerVerifier {
-            trusted: Arc::clone(&self.trusted_fingerprints),
+        let verifier = Arc::new(TofuServerVerifier {
             provider: Arc::clone(&self.crypto_provider),
         });
         let config = rustls::ClientConfig::builder_with_provider(Arc::clone(&self.crypto_provider))
@@ -261,8 +362,7 @@ impl PeerSecurityContext {
     }
 
     fn build_server_config(&self) -> Result<rustls::ServerConfig, PeerError> {
-        let verifier = Arc::new(PinnedClientVerifier {
-            trusted: Arc::clone(&self.trusted_fingerprints),
+        let verifier = Arc::new(TofuClientVerifier {
             provider: Arc::clone(&self.crypto_provider),
         });
         let config = rustls::ServerConfig::builder_with_provider(Arc::clone(&self.crypto_provider))
@@ -304,6 +404,16 @@ fn generate_identity() -> Result<(Vec<u8>, Vec<u8>), PeerError> {
     Ok((key.serialize_der(), certificate.der().to_vec()))
 }
 
+fn stable_peer_id(der: &[u8]) -> Uuid {
+    let digest = Sha256::digest(der);
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    // RFC 4122 UUID variant with a deterministic version-5-style identifier.
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
 fn certificate_fingerprint(der: &[u8]) -> Result<String, PeerError> {
     let (remaining, _) = X509Certificate::from_der(der).map_err(|error| {
         PeerError::with_cause(
@@ -330,9 +440,8 @@ fn certificate_fingerprint(der: &[u8]) -> Result<String, PeerError> {
     Ok(formatted)
 }
 
-fn verify_pinned_certificate(
+fn validate_peer_certificate(
     der: &[u8],
-    trusted: &RwLock<BTreeSet<String>>,
     now: UnixTime,
 ) -> Result<(), rustls::Error> {
     let (remaining, certificate) = X509Certificate::from_der(der)
@@ -351,28 +460,20 @@ fn verify_pinned_certificate(
         return Err(rustls::Error::InvalidCertificate(CertificateError::Expired));
     }
 
-    let fingerprint = certificate_fingerprint(der)
-        .map_err(|_| rustls::Error::General("Could not calculate peer certificate fingerprint.".into()))?;
-    if !read_unpoisoned(trusted).contains(&fingerprint) {
-        return Err(rustls::Error::General(format!(
-            "Peer certificate is not trusted. Verify and add SHA-256 fingerprint {fingerprint} on both devices before connecting."
-        )));
-    }
     Ok(())
 }
 
-struct PinnedServerVerifier {
-    trusted: Arc<RwLock<BTreeSet<String>>>,
+struct TofuServerVerifier {
     provider: Arc<rustls::crypto::CryptoProvider>,
 }
 
-impl fmt::Debug for PinnedServerVerifier {
+impl fmt::Debug for TofuServerVerifier {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("PinnedServerVerifier").finish_non_exhaustive()
+        formatter.debug_struct("TofuServerVerifier").finish_non_exhaustive()
     }
 }
 
-impl ServerCertVerifier for PinnedServerVerifier {
+impl ServerCertVerifier for TofuServerVerifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
@@ -386,7 +487,7 @@ impl ServerCertVerifier for PinnedServerVerifier {
                 "Expected exactly one pinned peer certificate.".into(),
             ));
         }
-        verify_pinned_certificate(end_entity.as_ref(), &self.trusted, now)?;
+        validate_peer_certificate(end_entity.as_ref(), now)?;
         Ok(ServerCertVerified::assertion())
     }
 
@@ -423,18 +524,17 @@ impl ServerCertVerifier for PinnedServerVerifier {
     }
 }
 
-struct PinnedClientVerifier {
-    trusted: Arc<RwLock<BTreeSet<String>>>,
+struct TofuClientVerifier {
     provider: Arc<rustls::crypto::CryptoProvider>,
 }
 
-impl fmt::Debug for PinnedClientVerifier {
+impl fmt::Debug for TofuClientVerifier {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("PinnedClientVerifier").finish_non_exhaustive()
+        formatter.debug_struct("TofuClientVerifier").finish_non_exhaustive()
     }
 }
 
-impl ClientCertVerifier for PinnedClientVerifier {
+impl ClientCertVerifier for TofuClientVerifier {
     fn offer_client_auth(&self) -> bool {
         true
     }
@@ -458,7 +558,7 @@ impl ClientCertVerifier for PinnedClientVerifier {
                 "Expected exactly one pinned peer certificate.".into(),
             ));
         }
-        verify_pinned_certificate(end_entity.as_ref(), &self.trusted, now)?;
+        validate_peer_certificate(end_entity.as_ref(), now)?;
         Ok(ClientCertVerified::assertion())
     }
 
