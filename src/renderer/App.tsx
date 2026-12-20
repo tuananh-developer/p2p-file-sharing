@@ -169,6 +169,7 @@ function App() {
   );
   const [localFiles, setLocalFiles] = useState<SharedFileSnapshot[]>([]);
   const [keyword, setKeyword] = useState("");
+  const [fileCategory, setFileCategory] = useState<FileCategory>("ALL");
   const [searchResults, setSearchResults] = useState<RemoteFileSearchResult[]>(
     [],
   );
@@ -191,6 +192,7 @@ function App() {
     loadRecentPeerEndpoints,
   );
   const [busy, setBusy] = useState<Record<string, boolean>>({});
+  const autoScanInFlight = useRef(false);
   const [notice, setNotice] = useState<{
     kind: "success" | "error" | "info";
     message: string;
@@ -433,6 +435,52 @@ function App() {
     [peers],
   );
 
+  const visibleSearchResults = useMemo(() => {
+    const query = keyword.trim().toLocaleLowerCase();
+    return searchResults.filter((file) => {
+      const matchesName = !query || file.fileName.toLocaleLowerCase().includes(query);
+      const matchesType = fileCategory === "ALL" || getFileCategory(file.fileName) === fileCategory;
+      return matchesName && matchesType;
+    });
+  }, [searchResults, keyword, fileCategory]);
+
+  // Keep a live remote catalog while the local peer is running. The backend
+  // discovers peers, authenticates them, and refreshes their shared-file lists.
+  useEffect(() => {
+    if (peer?.status !== "RUNNING") {
+      setSearchResults([]);
+      setSearchErrors([]);
+      return;
+    }
+
+    let active = true;
+    const scan = async () => {
+      if (!active || autoScanInFlight.current || busy["file-search"]) return;
+      autoScanInFlight.current = true;
+      try {
+        const [catalog, activePeers] = await Promise.all([
+          window.p2p.files.search(""),
+          window.p2p.peer.list(),
+        ]);
+        if (!active) return;
+        setSearchResults(catalog.results);
+        setSearchErrors(catalog.errors);
+        setPeers(activePeers);
+      } catch (error) {
+        if (active) addActivity("Automatic shared-file scan failed: " + errorMessage(error), "WARNING");
+      } finally {
+        autoScanInFlight.current = false;
+      }
+    };
+
+    void scan();
+    const timer = window.setInterval(() => void scan(), 10_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [peer?.status, busy["file-search"], addActivity]);
+
   const runAction = useCallback(
     async (key: string, action: () => Promise<void>) => {
       setBusy((current) => ({ ...current, [key]: true }));
@@ -655,7 +703,7 @@ function App() {
   const handleSearch = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     void runAction("file-search", async () => {
-      const result = await window.p2p.files.search(keyword);
+      const result = await window.p2p.files.search("");
       const activePeers = await window.p2p.peer.list();
       setPeers(activePeers);
       setSearchResults(result.results);
@@ -667,7 +715,7 @@ function App() {
         kind: result.errors.length > 0 ? "info" : "success",
         message:
           result.results.length +
-          " file result(s) from " +
+          " shared file(s) indexed from " +
           authenticatedPeerCount +
           " authenticated peer(s)." +
           (result.errors.length > 0
@@ -1621,7 +1669,7 @@ function App() {
                     <p>Search all devices discovered on your LAN. Leave the field empty to list every shared file.</p>
                   </div>
                   <span className="count-chip">
-                    {searchResults.length} results
+                    {visibleSearchResults.length} results
                   </span>
                 </div>
                 <form className="search-in-page" onSubmit={handleSearch}>
@@ -1644,6 +1692,25 @@ function App() {
                     {busy["file-search"] ? "Searching…" : "Search devices"}
                   </button>
                 </form>
+                <div className="search-filter-row">
+                  <label htmlFor="file-category-filter">File type</label>
+                  <select
+                    id="file-category-filter"
+                    className="search-type-filter"
+                    value={fileCategory}
+                    onChange={(event) => setFileCategory(event.target.value as FileCategory)}
+                  >
+                    <option value="ALL">All file types</option>
+                    <option value="IMAGES">Images</option>
+                    <option value="VIDEOS">Videos</option>
+                    <option value="AUDIO">Audio</option>
+                    <option value="DOCUMENTS">Documents</option>
+                    <option value="ARCHIVES">Archives</option>
+                    <option value="CODE">Code</option>
+                    <option value="OTHERS">Others</option>
+                  </select>
+                  <small>Catalog updates automatically while Peer is running.</small>
+                </div>
                 {searchErrors.length > 0 && (
                   <div className="inline-warning">
                     {searchErrors.length} peer(s) could not be refreshed.
@@ -1662,11 +1729,13 @@ function App() {
                     </button>
                   </div>
                 )}
-                {searchResults.length === 0 ? (
+                {visibleSearchResults.length === 0 ? (
                   <Empty
                     icon="search"
-                    title="No files to show yet"
-                    detail="Run Search devices to list files shared by every discovered peer."
+                    title={searchResults.length > 0 ? "No matching files" : "Scanning shared files"}
+                    detail={searchResults.length > 0
+                      ? "Try another name or file type."
+                      : "MESH automatically scans shared folders on authenticated devices. Results will appear here."}
                   />
                 ) : (
                   <div className="remote-table">
@@ -1676,7 +1745,7 @@ function App() {
                       <span>Size</span>
                       <span>Actions</span>
                     </div>
-                    {searchResults.map((file) => (
+                    {visibleSearchResults.map((file) => (
                       <div
                         className="table-row"
                         key={file.peerId + ":" + file.fileName}
@@ -3079,6 +3148,19 @@ function Icon({ name }: { name: string }) {
       </svg>
     </span>
   );
+}
+
+type FileCategory = "ALL" | "IMAGES" | "VIDEOS" | "AUDIO" | "DOCUMENTS" | "ARCHIVES" | "CODE" | "OTHERS";
+
+function getFileCategory(fileName: string): Exclude<FileCategory, "ALL"> {
+  const extension = fileName.toLowerCase().split(".").pop() ?? "";
+  if (/^(png|jpe?g|gif|webp|svg|heic|bmp|tiff?)$/.test(extension)) return "IMAGES";
+  if (/^(mp4|m4v|mov|mkv|avi|webm|wmv|flv)$/.test(extension)) return "VIDEOS";
+  if (/^(mp3|wav|flac|aac|ogg|m4a|wma|opus)$/.test(extension)) return "AUDIO";
+  if (/^(pdf|doc|docx|odt|rtf|txt|md|xls|xlsx|csv|ppt|pptx|odp)$/.test(extension)) return "DOCUMENTS";
+  if (/^(zip|7z|rar|tar|gz|bz2|xz|zst)$/.test(extension)) return "ARCHIVES";
+  if (/^(js|jsx|ts|tsx|java|kt|kts|py|rs|go|c|h|cpp|hpp|cs|php|rb|swift|json|yaml|yml|toml|xml|html|css|scss|sql|sh|bat|ps1)$/.test(extension)) return "CODE";
+  return "OTHERS";
 }
 
 function FileTypeIcon({
