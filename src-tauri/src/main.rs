@@ -295,13 +295,23 @@ fn security_get_status(state: State<'_, AppState>) -> SecuritySnapshot {
 }
 
 #[tauri::command]
-fn security_trust_peer(state: State<'_, AppState>, fingerprint: String) -> Result<SecuritySnapshot, String> {
-    state.peer.trust_peer_fingerprint(&fingerprint).map_err(|error| error.to_string())
+async fn security_revoke_peer(
+    state: State<'_, AppState>,
+    peer_id: String,
+) -> Result<SecuritySnapshot, String> {
+    let peer_id = Uuid::parse_str(&peer_id)
+        .map_err(|error| format!("Invalid peer ID: {error}"))?;
+    state.peer.revoke_trusted_peer(peer_id).await.map_err(|error| error.to_string())
 }
 
 #[tauri::command]
-fn security_untrust_peer(state: State<'_, AppState>, fingerprint: String) -> Result<SecuritySnapshot, String> {
-    state.peer.remove_trusted_peer_fingerprint(&fingerprint).map_err(|error| error.to_string())
+fn security_restore_peer(
+    state: State<'_, AppState>,
+    peer_id: String,
+) -> Result<SecuritySnapshot, String> {
+    let peer_id = Uuid::parse_str(&peer_id)
+        .map_err(|error| format!("Invalid peer ID: {error}"))?;
+    state.peer.restore_revoked_peer(peer_id).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -621,8 +631,8 @@ fn main() {
             peer_get_device_name,
             peer_set_device_name,
             security_get_status,
-            security_trust_peer,
-            security_untrust_peer,
+            security_revoke_peer,
+            security_restore_peer,
             share_set_directory,
             share_get_directory,
             share_list_local_files,
