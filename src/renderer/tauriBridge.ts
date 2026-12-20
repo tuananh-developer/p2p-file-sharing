@@ -60,8 +60,8 @@ export function createTauriBridge(): P2PBridgeApi {
     },
     security: {
       getStatus: () => invoke("security_get_status"),
-      trustPeer: (fingerprint) => invoke("security_trust_peer", { fingerprint }),
-      untrustPeer: (fingerprint) => invoke("security_untrust_peer", { fingerprint }),
+      revokePeer: (peerId) => invoke("security_revoke_peer", { peerId }),
+      restorePeer: (peerId) => invoke("security_restore_peer", { peerId }),
     },
     transfer: {
       download: async (peerId, fileName): Promise<DownloadAccepted | null> => {
