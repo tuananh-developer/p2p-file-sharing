@@ -205,6 +205,15 @@ impl PeerConnection {
                 "The peer connection closed before the response arrived.",
             )),
             Err(_) => {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "[p2p-core][peer] request timeout: operation={} remote_peer_id={} remote_device={} request_id={} timeout_ms={}",
+                    operation,
+                    self.remote.peer_id,
+                    self.remote.device_name,
+                    request_id,
+                    timeout_duration.as_millis()
+                );
                 self.pending.lock().await.remove(&request_id);
                 Err(PeerError::new(
                     "REQUEST_TIMEOUT",
@@ -849,6 +858,11 @@ impl PeerConnection {
             .flatten()
             .unwrap_or("<invalid filename>");
         if operation == REQUEST_FILE_INFO {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "[p2p-core][peer] received file metadata request: remote_peer_id={} remote_device={} file={}",
+                self.remote.peer_id, self.remote.device_name, metadata_name
+            );
             service.log_activity(
                 &format!("Received file metadata request for '{}' from {}.", metadata_name, self.remote.device_name),
                 "INFO",
@@ -856,6 +870,26 @@ impl PeerConnection {
         }
 
         let result = service.handle_remote_request(operation, payload).await;
+        #[cfg(debug_assertions)]
+        if operation == REQUEST_FILE_INFO {
+            match &result {
+                Ok(data) => eprintln!(
+                    "[p2p-core][peer] prepared file metadata: remote_peer_id={} remote_device={} file={} size={}",
+                    self.remote.peer_id,
+                    self.remote.device_name,
+                    metadata_name,
+                    data.get("size").and_then(Value::as_u64).unwrap_or_default()
+                ),
+                Err(error) => eprintln!(
+                    "[p2p-core][peer] file metadata request failed: remote_peer_id={} remote_device={} file={} code={} message={}",
+                    self.remote.peer_id,
+                    self.remote.device_name,
+                    metadata_name,
+                    error.code(),
+                    error.message()
+                ),
+            }
+        }
         if operation == REQUEST_FILE_INFO {
             match &result {
                 Ok(data) => service.log_activity(
