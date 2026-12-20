@@ -871,6 +871,78 @@ mod tests {
         std::fs::remove_dir_all(local_security_dir).unwrap();
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn udp_announcement_triggers_authenticated_auto_connection() {
+        let root = std::env::temp_dir()
+            .join(format!("p2p-auto-connect-test-{}", Uuid::new_v4()));
+        let peer_a_dir = root.join("peer-a");
+        let peer_b_dir = root.join("peer-b");
+        let peer_a = PeerService::new_with_persisted_identity(&peer_a_dir).unwrap();
+        let peer_b = PeerService::new_with_persisted_identity(&peer_b_dir).unwrap();
+
+        let local = peer_a.start_peer(Some("127.0.0.1"), 0).await.unwrap();
+        let remote = peer_b.start_peer(Some("127.0.0.1"), 0).await.unwrap();
+
+        let state = Arc::new(Mutex::new(DiscoveryState {
+            identity: Some(DiscoveryIdentity {
+                peer_id: peer_a.peer_id(),
+                device_name: "Local device".to_owned(),
+                port: local.port as u16,
+            }),
+            ..DiscoveryState::default()
+        }));
+        let events = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let captured = Arc::clone(&events);
+        let publish: Arc<dyn Fn(String, Value) + Send + Sync> = Arc::new(move |name, data| {
+            if let Ok(mut events) = captured.try_lock() {
+                events.push((name, data));
+            }
+        });
+        let receiver = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let sender = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let announcement = announcement_packet(
+            &DiscoveryIdentity {
+                peer_id: peer_b.peer_id(),
+                device_name: "Remote device".to_owned(),
+                port: remote.port as u16,
+            },
+            "announce",
+        );
+
+        handle_message(
+            &receiver,
+            &peer_a,
+            &state,
+            &publish,
+            announcement.as_bytes(),
+            sender.local_addr().unwrap(),
+        ).await;
+
+        let connected = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(peer) = peer_a.list_peers().await.into_iter().find(|peer| {
+                    peer.peer_id == peer_b.peer_id() && peer.status == ConnectionStatus::Connected
+                }) {
+                    break peer;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("a UDP announcement should initiate a TLS-authenticated connection");
+
+        assert_eq!(connected.host, "127.0.0.1");
+        assert_eq!(connected.port, remote.port);
+        assert!(peer_b.list_peers().await.iter().any(|peer| {
+            peer.peer_id == peer_a.peer_id() && peer.status == ConnectionStatus::Connected
+        }));
+        assert_eq!(state.lock().await.peers.get(&peer_b.peer_id()).unwrap().snapshot.peer_id, peer_b.peer_id().to_string());
+
+        peer_a.stop_peer().await.unwrap();
+        peer_b.stop_peer().await.unwrap();
+        drop(peer_a);
+        drop(peer_b);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn scans_only_bounded_local_subnets_and_skips_the_local_address() {
         let hosts = subnet_scan_hosts(
