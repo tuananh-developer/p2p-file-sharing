@@ -80,12 +80,8 @@ async fn two_peers_establish_mutual_tls_and_exchange_shared_file_metadata() {
         .connect_peer("127.0.0.1", first_started.port)
         .await
         .expect("perform TCP, TLS 1.3 and first-use identity handshake");
-    assert!(first.get_security_snapshot().trusted_fingerprints.contains(
-        &second.get_security_snapshot().local_fingerprint
-    ));
-    assert!(second.get_security_snapshot().trusted_fingerprints.contains(
-        &first.get_security_snapshot().local_fingerprint
-    ));
+    assert!(first.get_security_snapshot().trusted_peer_ids.contains(&second.peer_id()));
+    assert!(second.get_security_snapshot().trusted_peer_ids.contains(&first.peer_id()));
     assert_eq!(remote.peer_id, first.peer_id());
     assert_eq!(remote.status, ConnectionStatus::Connected);
 
