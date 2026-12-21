@@ -7,6 +7,8 @@ const PREFIX = "p2pfs1.";
 const CHUNK_BYTES = 48 * 1024;
 const WINDOW_BYTES = CHUNK_BYTES * 4;
 const MAX_FILE_BYTES = 50 * 1024 * 1024 * 1024;
+const CONNECTION_LOSS_GRACE_MS = 12_000;
+const TRANSFER_STALL_TIMEOUT_MS = 45_000;
 
 export type IceTransportPolicyMode = "all" | "relay";
 export type IceSelectedRoute = "DIRECT" | "RELAY" | "UNKNOWN";
@@ -653,6 +655,8 @@ export class InternetPeerSession {
   private pendingLocalCandidates: Array<RTCIceCandidateInit | null> = [];
   private localCandidateSendQueue: Promise<void> = Promise.resolve();
   private signalSendQueue: Promise<void> = Promise.resolve();
+  private connectionLossTimer: number | null = null;
+  private transferStallTimer: number | null = null;
 
   constructor(peerId: string, files: FileAdapter, callbacks: Callbacks) {
     if (!/^[0-9a-f-]{36}$/i.test(peerId))
@@ -704,6 +708,57 @@ export class InternetPeerSession {
     this.callbacks.onState(this.snapshot());
   }
 
+  private clearConnectionLossTimer(): void {
+    if (this.connectionLossTimer === null) return;
+    window.clearTimeout(this.connectionLossTimer);
+    this.connectionLossTimer = null;
+  }
+
+  private scheduleConnectionLoss(message: string): void {
+    if (this.closed || this.connectionLossTimer !== null) return;
+    this.connectionLossTimer = window.setTimeout(() => {
+      this.connectionLossTimer = null;
+      if (this.closed) return;
+
+      const connection = this.pc;
+      const recovered =
+        connection?.connectionState === "connected" ||
+        connection?.iceConnectionState === "connected" ||
+        connection?.iceConnectionState === "completed";
+      if (recovered) return;
+
+      this.callbacks.onError(message);
+      void this.close(false);
+    }, CONNECTION_LOSS_GRACE_MS);
+  }
+
+  private clearTransferStallTimer(): void {
+    if (this.transferStallTimer === null) return;
+    window.clearTimeout(this.transferStallTimer);
+    this.transferStallTimer = null;
+  }
+
+  private refreshTransferStallTimer(): void {
+    this.clearTransferStallTimer();
+    if (this.closed || (!this.outgoing && !this.incoming)) return;
+
+    this.transferStallTimer = window.setTimeout(() => {
+      this.transferStallTimer = null;
+      if (this.closed || (!this.outgoing && !this.incoming)) return;
+      this.callbacks.onError(
+        "Internet file transfer stopped making progress. The incomplete transfer was saved when possible; reconnect and send the same file to resume.",
+      );
+      void this.close(false);
+    }, TRANSFER_STALL_TIMEOUT_MS);
+  }
+
+  private handleConnectionLoss(message: string): void {
+    if (this.closed) return;
+    this.clearConnectionLossTimer();
+    this.callbacks.onError(message);
+    void this.close(false);
+  }
+
   private fail(error: unknown): void {
     const message = errorText(error);
     this.callbacks.onError(message);
@@ -712,6 +767,7 @@ export class InternetPeerSession {
       status: "FAILED",
       detail: message,
     });
+    void this.close(false);
   }
 
   async createInvite(
@@ -990,17 +1046,23 @@ export class InternetPeerSession {
     };
 
     connection.onconnectionstatechange = () => {
-      console.info("[ICE connection state]", connection.connectionState);
-      if (connection.connectionState === "failed") {
-        this.fail(
-          new Error(
-            "ICE connection failed. Inspect candidate-pair diagnostics for the failed path.",
-          ),
+      const state = connection.connectionState;
+      console.info("[ICE connection state]", state);
+      if (state === "failed") {
+        this.handleConnectionLoss(
+          "Internet connection failed. The current transfer was interrupted; reconnect and send the same file to resume.",
         );
-      } else {
-        this.publish();
-        void this.refreshSelectedIceRoute(connection);
+        return;
       }
+      if (state === "disconnected") {
+        this.scheduleConnectionLoss(
+          "Internet connection was lost for too long. The current transfer was interrupted; reconnect and send the same file to resume.",
+        );
+      } else if (state === "connected") {
+        this.clearConnectionLossTimer();
+      }
+      this.publish();
+      void this.refreshSelectedIceRoute(connection);
     };
 
     connection.oniceconnectionstatechange = () => {
@@ -1010,11 +1072,15 @@ export class InternetPeerSession {
       void this.refreshSelectedIceRoute(connection);
 
       if (state === "failed") {
-        this.fail(
-          new Error(
-            "ICE connectivity checks failed. Inspect requestsSent/responsesReceived and candidate addresses in the ICE diagnostics.",
-          ),
+        this.handleConnectionLoss(
+          "ICE connectivity checks failed. The current transfer was interrupted; reconnect and send the same file to resume.",
         );
+      } else if (state === "disconnected") {
+        this.scheduleConnectionLoss(
+          "ICE connectivity was lost for too long. The current transfer was interrupted; reconnect and send the same file to resume.",
+        );
+      } else if (state === "connected" || state === "completed") {
+        this.clearConnectionLossTimer();
       }
     };
 
@@ -1038,9 +1104,18 @@ export class InternetPeerSession {
       if (this.pc) void this.refreshSelectedIceRoute(this.pc);
       void this.updateSafetyCode().catch((error) => this.fail(error));
     };
-    channel.onclose = () => this.publish();
+    channel.onclose = () => {
+      this.publish();
+      if (!this.closed) {
+        this.handleConnectionLoss(
+          "WebRTC DataChannel closed. The current transfer was interrupted; reconnect and send the same file to resume.",
+        );
+      }
+    };
     channel.onerror = () =>
-      this.fail(new Error("WebRTC DataChannel reported an error."));
+      this.handleConnectionLoss(
+        "WebRTC DataChannel reported an error. The current transfer was interrupted; reconnect and send the same file to resume.",
+      );
     channel.onmessage = (event) => {
       this.messageQueue = this.messageQueue
         .then(() => this.handleData(event.data))
@@ -1414,6 +1489,7 @@ export class InternetPeerSession {
       transferId: offer.transferId,
       nextOffset: target.offset,
     });
+    this.refreshTransferStallTimer();
   }
 
   rejectIncomingFile(): void {
@@ -1439,6 +1515,7 @@ export class InternetPeerSession {
       const transfer = this.outgoing;
       transfer.cancelled = true;
       this.outgoing = null;
+      this.clearTransferStallTimer();
       await this.files
         .closeSharedFile(transfer.handleId)
         .catch(() => undefined);
@@ -1457,6 +1534,7 @@ export class InternetPeerSession {
     if (this.incoming) {
       const transfer = this.incoming;
       this.incoming = null;
+      this.clearTransferStallTimer();
       await this.files.abortReceive(transfer.handleId).catch(() => undefined);
       this.sendControl({ type: "file-cancel", transferId: transfer.id });
       this.callbacks.onProgress({
@@ -1519,6 +1597,7 @@ export class InternetPeerSession {
     });
     transfer.offset = writeResult.nextOffset;
     this.pendingChunk = null;
+    this.refreshTransferStallTimer();
     if (writeResult.committedOffset > transfer.acknowledgedOffset) {
       transfer.acknowledgedOffset = writeResult.committedOffset;
       this.sendControl({
@@ -1657,6 +1736,7 @@ export class InternetPeerSession {
         transfer.offset = Math.max(transfer.offset, nextOffset);
         transfer.acked = Math.max(transfer.acked, nextOffset);
         await this.pump();
+        this.refreshTransferStallTimer();
         break;
       }
       case "file-reject":
@@ -1665,6 +1745,7 @@ export class InternetPeerSession {
           if (!transfer || transfer.id !== message.transferId) break;
           transfer.cancelled = true;
           this.outgoing = null;
+          this.clearTransferStallTimer();
           await this.files
             .closeSharedFile(transfer.handleId)
             .catch(() => undefined);
@@ -1715,6 +1796,7 @@ export class InternetPeerSession {
           throw new Error("Remote peer sent an invalid file acknowledgement.");
         }
         transfer.acked = nextOffset;
+        this.refreshTransferStallTimer();
         this.callbacks.onProgress({
           transferId: transfer.id,
           fileName: transfer.name,
@@ -1769,6 +1851,7 @@ export class InternetPeerSession {
         }
         await this.files.closeSharedFile(transfer.handleId);
         this.outgoing = null;
+        this.clearTransferStallTimer();
         this.callbacks.onProgress({
           transferId: transfer.id,
           fileName: transfer.name,
@@ -1784,6 +1867,7 @@ export class InternetPeerSession {
         const outgoing = this.outgoing;
         if (outgoing && outgoing.id === message.transferId) {
           outgoing.cancelled = true;
+          this.clearTransferStallTimer();
           await this.files
             .closeSharedFile(outgoing.handleId)
             .catch(() => undefined);
@@ -1800,6 +1884,7 @@ export class InternetPeerSession {
         }
         const incoming = this.incoming;
         if (incoming && incoming.id === message.transferId) {
+          this.clearTransferStallTimer();
           await this.files
             .abortReceive(incoming.handleId)
             .catch(() => undefined);
@@ -1885,26 +1970,32 @@ export class InternetPeerSession {
   async close(notifyRemote = true): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.clearConnectionLossTimer();
+    this.clearTransferStallTimer();
     this.pollAbort?.abort();
     this.pollAbort = null;
     await this.messageQueue.catch(() => undefined);
 
-    if (notifyRemote && this.roomId && this.remotePeerId) {
-      await this.request("/v1/rooms/" + this.roomId + "/messages", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          toPeerId: this.remotePeerId,
-          type: "hangup",
-          payload: {},
-        }),
-      }).catch(() => undefined);
-    }
-    if (this.roomId) {
-      await this.request("/v1/rooms/" + this.roomId + "/leave", {
-        method: "POST",
-      }).catch(() => undefined);
-    }
+    // Signaling cleanup is best-effort. It must not delay local teardown or
+    // checkpointing when the network is exactly what caused this close.
+    void (async () => {
+      if (notifyRemote && this.roomId && this.remotePeerId) {
+        await this.request("/v1/rooms/" + this.roomId + "/messages", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            toPeerId: this.remotePeerId,
+            type: "hangup",
+            payload: {},
+          }),
+        }).catch(() => undefined);
+      }
+      if (this.roomId) {
+        await this.request("/v1/rooms/" + this.roomId + "/leave", {
+          method: "POST",
+        }).catch(() => undefined);
+      }
+    })();
     let interrupted: InternetTransferProgress | null = null;
     if (this.outgoing) {
       const transfer = this.outgoing;
