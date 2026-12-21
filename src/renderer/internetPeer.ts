@@ -1315,7 +1315,8 @@ export class InternetPeerSession {
         .catch((error) => this.fail(error));
     };
     channel.onclose = () => {
-      if (this.channel === channel) this.channel = null;
+      if (this.channel !== channel) return;
+      this.channel = null;
       if (this.closed) return;
       this.channelRecoveryNeeded = true;
       this.beginReconnect("WebRTC DataChannel closed unexpectedly.", true);
@@ -1325,11 +1326,12 @@ export class InternetPeerSession {
       this.publish();
     };
     channel.onerror = () => {
-      if (!this.closed) {
+      if (!this.closed && this.channel === channel) {
         this.beginReconnect("WebRTC DataChannel reported an error.", true);
       }
     };
     channel.onmessage = (event) => {
+      if (this.channel !== channel) return;
       this.messageQueue = this.messageQueue
         .then(() => this.handleData(event.data))
         .catch((error: unknown) => this.fail(error));
@@ -1494,6 +1496,18 @@ export class InternetPeerSession {
       init.usernameFragment = candidate.usernameFragment;
     }
 
+    const remoteUfrag = /^a=ice-ufrag:([^\\r\\n]+)$/im.exec(
+      connection.remoteDescription?.sdp ?? "",
+    )?.[1]?.trim();
+    if (
+      init.usernameFragment &&
+      remoteUfrag &&
+      init.usernameFragment !== remoteUfrag
+    ) {
+      console.info("[ICE remote candidate] Ignoring a stale ICE generation.");
+      return;
+    }
+
     await connection.addIceCandidate(init);
     console.info("[ICE remote candidate] Added", {
       ...parseIceCandidate(candidateString),
@@ -1532,11 +1546,19 @@ export class InternetPeerSession {
             messages?: SignalMessage[];
             error?: { message?: string };
           } | null;
-          if (!response.ok)
-            throw new Error(
+          if (!response.ok) {
+            const message =
               body?.error?.message ??
-                "Signaling poll failed (" + response.status + ").",
-            );
+              "Signaling poll failed (" + response.status + ").";
+            if ([401, 403, 404, 410].includes(response.status)) {
+              this.callbacks.onError(
+                "The Internet invite session is no longer available: " + message,
+              );
+              await this.close(false);
+              break;
+            }
+            throw new Error(message);
+          }
           if (!body || !Array.isArray(body.messages))
             throw new Error("Signaling poll response was invalid.");
           for (const message of body.messages) {
@@ -1607,7 +1629,12 @@ export class InternetPeerSession {
       await this.flushPendingLocalCandidates();
       await this.updateSafetyCode();
     } else if (message.type === "answer") {
-      if (generation !== this.iceGeneration) return;
+      if (
+        generation !== this.iceGeneration ||
+        this.pc?.signalingState !== "have-local-offer"
+      ) {
+        return;
+      }
       if (!this.pc || typeof message.payload.sdp !== "string")
         throw new Error("Received an invalid WebRTC answer.");
       await this.pc.setRemoteDescription({
@@ -2331,6 +2358,20 @@ export class InternetPeerSession {
       throw error;
     } finally {
       transfer.pumping = false;
+      if (
+        this.outgoing === transfer &&
+        !transfer.cancelled &&
+        this.secure() &&
+        ((transfer.offset < transfer.size &&
+          transfer.offset - transfer.acked < WINDOW_BYTES) ||
+          (transfer.offset === transfer.size &&
+            transfer.acked === transfer.size &&
+            !transfer.endSent))
+      ) {
+        window.setTimeout(() => {
+          void this.pump().catch((error: unknown) => this.fail(error));
+        }, 0);
+      }
     }
   }
 
