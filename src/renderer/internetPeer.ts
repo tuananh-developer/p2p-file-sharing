@@ -647,6 +647,7 @@ export class InternetPeerSession {
   private reconnectInFlight = false;
   private iceGeneration = 0;
   private channelRecoveryNeeded = false;
+  private transferSyncPending = false;
   private readonly completedTransferIds = new Set<string>();
   private offerStarted = false;
   private cursor = 0;
@@ -792,11 +793,17 @@ export class InternetPeerSession {
     }
 
     if (connection.connectionState === "connected") {
-      if (!this.channel || this.channel.readyState === "closed") {
+      if (
+        !this.channel ||
+        this.channel.readyState === "closed" ||
+        this.channel.readyState === "closing"
+      ) {
         this.channelRecoveryNeeded = true;
         this.ensureDataChannel();
+        return;
       }
-      if (this.channel?.readyState === "open") {
+      if (this.channel.readyState === "connecting") return;
+      if (this.channel.readyState === "open") {
         this.onTransportConnected(connection);
         return;
       }
@@ -843,7 +850,11 @@ export class InternetPeerSession {
   private onTransportConnected(connection: RTCPeerConnection): void {
     if (this.closed || this.pc !== connection) return;
 
-    if (!this.channel || this.channel.readyState === "closed") {
+    if (
+      !this.channel ||
+      this.channel.readyState === "closed" ||
+      this.channel.readyState === "closing"
+    ) {
       this.channelRecoveryNeeded = true;
       this.ensureDataChannel();
       return;
@@ -882,6 +893,8 @@ export class InternetPeerSession {
 
   private syncTransferAfterChannelRecovery(): void {
     if (
+      !this.transferSyncPending ||
+      !this.isInitiator ||
       !this.secure() ||
       !this.channel ||
       this.channel.readyState !== "open"
@@ -905,6 +918,7 @@ export class InternetPeerSession {
           nextOffset: this.incoming.offset,
         });
       }
+      this.transferSyncPending = false;
     } catch (error) {
       this.beginReconnect(
         "The recovered DataChannel was not ready for transfer-state synchronization: " +
@@ -936,13 +950,6 @@ export class InternetPeerSession {
       );
       void this.close(false);
     }, TRANSFER_STALL_TIMEOUT_MS);
-  }
-
-  private handleConnectionLoss(message: string): void {
-    if (this.closed) return;
-    this.clearConnectionLossTimer();
-    this.callbacks.onError(message);
-    void this.close(false);
   }
 
   private fail(error: unknown): void {
@@ -1294,6 +1301,7 @@ export class InternetPeerSession {
       this.reconnectAttempts = 0;
       if (recovered) {
         this.channelRecoveryNeeded = false;
+        this.transferSyncPending = true;
         // A closed ordered channel may have ended between a chunk header and
         // its binary payload. The resume handshake below supplies the exact offset.
         this.pendingChunk = null;
@@ -1621,7 +1629,7 @@ export class InternetPeerSession {
   private async updateSafetyCode(): Promise<void> {
     const local = this.pc?.localDescription?.sdp;
     const remote = this.pc?.remoteDescription?.sdp;
-    if (!local || !remote || this.authCode) return;
+    if (!local || !remote) return;
     const nextCode = await safetyCode(
       parseFingerprint(local),
       parseFingerprint(remote),
@@ -1654,6 +1662,7 @@ export class InternetPeerSession {
     });
     this.localConfirmed = true;
     this.publish();
+    if (this.remoteConfirmed) this.syncTransferAfterChannelRecovery();
   }
 
   private secure(): boolean {
@@ -1902,6 +1911,7 @@ export class InternetPeerSession {
       }
       this.remoteConfirmed = true;
       this.publish();
+      if (this.localConfirmed) this.syncTransferAfterChannelRecovery();
       return;
     }
     if (!this.secure())
