@@ -645,6 +645,7 @@ export class InternetPeerSession {
   private reconnecting = false;
   private reconnectAttempts = 0;
   private reconnectInFlight = false;
+  private forceIceRestart = false;
   private iceGeneration = 0;
   private channelRecoveryNeeded = false;
   private transferSyncPending = false;
@@ -744,9 +745,18 @@ export class InternetPeerSession {
     }, delayMs);
   }
 
-  private beginReconnect(message: string, immediate = false): void {
+  private beginReconnect(
+    message: string,
+    immediate = false,
+    forceIceRestart = false,
+  ): void {
     if (this.closed) return;
     console.warn("[WebRTC reconnect]", message);
+
+    this.forceIceRestart = this.forceIceRestart || forceIceRestart;
+    if (this.outgoing || this.incoming) {
+      this.transferSyncPending = true;
+    }
 
     if (!this.reconnecting) {
       this.reconnecting = true;
@@ -792,7 +802,10 @@ export class InternetPeerSession {
       return;
     }
 
-    if (connection.connectionState === "connected") {
+    if (
+      connection.connectionState === "connected" &&
+      !this.forceIceRestart
+    ) {
       if (
         !this.channel ||
         this.channel.readyState === "closed" ||
@@ -823,8 +836,10 @@ export class InternetPeerSession {
           generation: this.iceGeneration,
         });
         await this.flushPendingLocalCandidates();
+        this.forceIceRestart = false;
       } else if (connection.signalingState === "stable") {
         await this.makeOffer(true);
+        this.forceIceRestart = false;
       } else {
         console.info(
           "[WebRTC reconnect] Waiting for the current negotiation to settle:",
@@ -867,6 +882,7 @@ export class InternetPeerSession {
     this.reconnectAttempts = 0;
     if (wasReconnecting) {
       this.publish();
+      this.syncTransferAfterChannelRecovery();
       if (this.outgoing) {
         void this.pump().catch((error: unknown) => this.fail(error));
       }
@@ -950,10 +966,12 @@ export class InternetPeerSession {
         this.refreshTransferStallTimer();
         return;
       }
-      this.callbacks.onError(
-        "Internet file transfer stopped making progress. The incomplete transfer was saved when possible; reconnect and send the same file to resume.",
+      this.beginReconnect(
+        "Internet file transfer made no progress. Restarting ICE and synchronizing the saved transfer offset.",
+        true,
+        true,
       );
-      void this.close(false);
+      this.refreshTransferStallTimer();
     }, TRANSFER_STALL_TIMEOUT_MS);
   }
 
@@ -2395,6 +2413,7 @@ export class InternetPeerSession {
     if (this.closed) return;
     this.closed = true;
     this.reconnecting = false;
+    this.forceIceRestart = false;
     this.clearConnectionLossTimer();
     this.clearTransferStallTimer();
     this.pollAbort?.abort();
