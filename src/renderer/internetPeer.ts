@@ -656,11 +656,13 @@ export class InternetPeerSession {
   private channelRecoveryNeeded = false;
   private transferSyncPending = false;
   private transferSyncInFlight = false;
+  private outgoingPumpPending = false;
   private failureMessage: string | null = null;
   private readonly completedTransferIds = new Set<string>();
   private offerStarted = false;
   private cursor = 0;
   private messageQueue: Promise<void> = Promise.resolve();
+  private safetyRefreshPromise: Promise<void> | null = null;
   private authCode: string | null = null;
   private localConfirmed = false;
   private remoteConfirmed = false;
@@ -892,6 +894,7 @@ export class InternetPeerSession {
       this.publish();
       this.scheduleTransferSync();
     }
+    this.resumeDeferredOutgoingPump();
     void this.refreshSelectedIceRoute(connection);
   }
 
@@ -1381,11 +1384,26 @@ export class InternetPeerSession {
       }
       this.publish();
       if (this.pc) void this.refreshSelectedIceRoute(this.pc);
-      void this.updateSafetyCode()
-        .then(() => {
+      // Re-check the DTLS fingerprint before processing messages from the
+      // reopened channel. The serialized message queue awaits this promise, so
+      // an old confirmation cannot race a changed peer certificate.
+      const safetyRefresh = this.updateSafetyCode();
+      this.safetyRefreshPromise = safetyRefresh;
+      void safetyRefresh.then(
+        () => {
+          if (this.safetyRefreshPromise === safetyRefresh) {
+            this.safetyRefreshPromise = null;
+          }
           if (recovered) this.scheduleTransferSync();
-        })
-        .catch((error) => this.fail(error));
+          this.resumeDeferredOutgoingPump();
+        },
+        (error: unknown) => {
+          if (this.safetyRefreshPromise === safetyRefresh) {
+            this.safetyRefreshPromise = null;
+          }
+          this.fail(error);
+        },
+      );
     };
     channel.onclose = () => {
       if (this.channel !== channel) return;
@@ -1406,9 +1424,12 @@ export class InternetPeerSession {
     channel.onmessage = (event) => {
       if (this.channel !== channel) return;
       this.messageQueue = this.messageQueue
-        .then(() => {
+        .then(async () => {
           // The event may have been queued before the old channel was replaced.
           // Drop it now, or stale headers/bytes can corrupt the resumed stream.
+          if (this.closed || this.channel !== channel) return;
+          const safetyRefresh = this.safetyRefreshPromise;
+          if (safetyRefresh) await safetyRefresh;
           if (this.closed || this.channel !== channel) return;
           return this.handleData(event.data);
         })
@@ -1779,13 +1800,30 @@ export class InternetPeerSession {
     if (this.remoteConfirmed) this.scheduleTransferSync();
   }
 
-  private secure(): boolean {
+  private peerVerified(): boolean {
     return (
-      !this.reconnecting &&
+      Boolean(this.authCode) &&
       this.localConfirmed &&
       this.remoteConfirmed &&
       this.channel?.readyState === "open"
     );
+  }
+
+  private secure(): boolean {
+    return !this.reconnecting && this.peerVerified();
+  }
+
+  private resumeDeferredOutgoingPump(): void {
+    if (
+      !this.outgoingPumpPending ||
+      this.isInitiator ||
+      !this.outgoing ||
+      !this.secure()
+    ) {
+      return;
+    }
+    this.outgoingPumpPending = false;
+    void this.pump().catch((error: unknown) => this.fail(error));
   }
 
   private sendControl(value: Record<string, unknown>): void {
@@ -1978,6 +2016,11 @@ export class InternetPeerSession {
 
     if (!(data instanceof ArrayBuffer))
       throw new Error("Unsupported DataChannel message type.");
+    if (!this.peerVerified()) {
+      throw new Error(
+        "Remote peer sent file data before both devices verified the current DTLS safety code.",
+      );
+    }
 
     const transfer = this.incoming;
     if (!transfer)
@@ -2074,9 +2117,12 @@ export class InternetPeerSession {
       if (this.localConfirmed) this.scheduleTransferSync();
       return;
     }
-    if (!this.secure())
+    // A transient ICE "disconnected" event can overlap an otherwise-open,
+    // still DTLS-verified DataChannel. Do not fail a valid transfer merely
+    // because the reconnect flag briefly changed; trust is checked separately.
+    if (!this.peerVerified())
       throw new Error(
-        "Remote peer attempted file transfer before safety-code verification.",
+        "Remote peer attempted file transfer before both devices verified the current DTLS safety code.",
       );
 
     switch (message.type) {
@@ -2428,18 +2474,20 @@ export class InternetPeerSession {
 
   private async pump(): Promise<void> {
     const transfer = this.outgoing;
-    const channel = this.channel;
-    if (
-      !transfer ||
-      !channel ||
-      channel.readyState !== "open" ||
-      transfer.pumping
-    )
+    if (!transfer) return;
+    if (!this.secure()) {
+      this.outgoingPumpPending = true;
       return;
+    }
+    const channel = this.channel;
+    if (!channel || channel.readyState !== "open" || transfer.pumping)
+      return;
+    this.outgoingPumpPending = false;
     transfer.pumping = true;
     try {
       while (
         !transfer.cancelled &&
+        this.secure() &&
         transfer.offset < transfer.size &&
         transfer.offset - transfer.acked < WINDOW_BYTES
       ) {
@@ -2461,6 +2509,7 @@ export class InternetPeerSession {
           this.outgoing !== transfer ||
           this.channel !== channel ||
           channel.readyState !== "open" ||
+          !this.secure() ||
           transfer.offset !== chunkOffset
         ) {
           // A reconnect handshake may have moved the send offset while this
@@ -2507,6 +2556,13 @@ export class InternetPeerSession {
       throw error;
     } finally {
       transfer.pumping = false;
+      if (
+        this.outgoing === transfer &&
+        !transfer.cancelled &&
+        !this.secure()
+      ) {
+        this.outgoingPumpPending = true;
+      }
       if (
         this.outgoing === transfer &&
         !transfer.cancelled &&
