@@ -1457,6 +1457,9 @@ export class InternetPeerSession {
           if (this.safetyRefreshPromise === safetyRefresh) {
             this.safetyRefreshPromise = null;
           }
+          if (this.peerVerified()) {
+            void this.flushDeferredControlMessages().catch((error: unknown) => this.fail(error));
+          }
           if (recovered) this.scheduleTransferSync();
           this.resumeDeferredOutgoingPump();
         },
@@ -1895,7 +1898,15 @@ export class InternetPeerSession {
       this.transferSyncPending = true;
       console.warn(
         "[WebRTC transfer] Deferring transfer traffic until the current safety code is verified:",
-        message,
+        {
+          message,
+          isInitiator: this.isInitiator,
+          hasSafetyCode: Boolean(this.authCode),
+          localConfirmed: this.localConfirmed,
+          remoteConfirmed: this.remoteConfirmed,
+          safetyRefreshPending: Boolean(this.safetyRefreshPromise),
+          channelState: this.channel?.readyState ?? "missing",
+        },
       );
     }
   }
@@ -2323,6 +2334,7 @@ export class InternetPeerSession {
           this.transferSyncPending = true;
           this.scheduleTransferSync();
         }
+        this.transferSyncPending = false;
         break;
       }
       case "file-offer": {
@@ -2594,15 +2606,23 @@ export class InternetPeerSession {
           this.sendControl({ type: "file-complete", transferId: message.transferId });
           break;
         }
-        if (
-          !transfer ||
-          transfer.id !== message.transferId ||
-          this.pendingChunk ||
-          transfer.offset !== transfer.size
-        ) {
-          throw new Error(
-            "Remote peer ended transfer before all bytes arrived.",
+        if (!transfer || transfer.id !== message.transferId) {
+          // A file-end from an earlier completed/cancelled transfer can cross a
+          // recovery boundary. It must not terminate the current peer session.
+          console.info("[WebRTC transfer] Ignoring file-end for an inactive transfer.");
+          break;
+        }
+        if (this.pendingChunk || transfer.offset !== transfer.size) {
+          console.warn(
+            "[WebRTC transfer] Received file-end before the receiver reached EOF; requesting resume.",
+            {
+              receivedOffset: transfer.offset,
+              expectedSize: transfer.size,
+              pendingChunk: Boolean(this.pendingChunk),
+            },
           );
+          this.sendReceiverResume(transfer);
+          break;
         }
         const completed = await this.files.completeReceive({
           handleId: transfer.handleId,
