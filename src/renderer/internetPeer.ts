@@ -147,6 +147,7 @@ interface Incoming {
   hash: string;
   offset: number;
   acknowledgedOffset: number;
+  resumeRequestPending: boolean;
 }
 
 function normalizeUrl(value: string): string {
@@ -279,6 +280,59 @@ async function stableTransferId(
     "-" +
     compact.slice(20)
   );
+}
+
+export type ChunkDeliveryDisposition = "NEXT" | "DUPLICATE" | "RESYNC" | "INVALID";
+
+/**
+ * Classify a frame against the receiver's current contiguous byte offset.
+ * A reliable DataChannel can still expose an already-in-flight message around
+ * an ICE/DataChannel recovery boundary, so duplicate ranges must be idempotent.
+ */
+export function classifyChunkDelivery(
+  expectedOffset: number,
+  receivedOffset: number,
+  chunkLength: number,
+): ChunkDeliveryDisposition {
+  if (
+    !Number.isSafeInteger(expectedOffset) ||
+    expectedOffset < 0 ||
+    !Number.isSafeInteger(receivedOffset) ||
+    receivedOffset < 0 ||
+    !Number.isSafeInteger(chunkLength) ||
+    chunkLength < 1
+  ) {
+    return "INVALID";
+  }
+  const end = receivedOffset + chunkLength;
+  if (!Number.isSafeInteger(end)) return "INVALID";
+  if (receivedOffset === expectedOffset) return "NEXT";
+  if (end <= expectedOffset) return "DUPLICATE";
+  return "RESYNC";
+}
+
+/**
+ * Cumulative ACKs are monotonic within a transfer window. An older ACK or an
+ * ACK beyond the current send window may have crossed a resume boundary.
+ */
+export function classifyCumulativeAck(
+  acknowledgedOffset: number,
+  sentOffset: number,
+  nextOffset: number,
+): "ADVANCE" | "STALE" | "FUTURE" | "INVALID" {
+  if (
+    !Number.isSafeInteger(acknowledgedOffset) ||
+    acknowledgedOffset < 0 ||
+    !Number.isSafeInteger(sentOffset) ||
+    sentOffset < 0 ||
+    !Number.isSafeInteger(nextOffset) ||
+    nextOffset < 0
+  ) {
+    return "INVALID";
+  }
+  if (nextOffset <= acknowledgedOffset) return "STALE";
+  if (nextOffset > sentOffset) return "FUTURE";
+  return "ADVANCE";
 }
 
 function parseFingerprint(sdp: string): string {
@@ -660,6 +714,9 @@ export class InternetPeerSession {
   // A sender must not emit another chunk after reconnect until the receiver
   // has supplied the authoritative resume offset for the recovered channel.
   private outgoingResumePending = false;
+  // Transfer messages that race a DTLS identity refresh are deferred instead
+  // of being treated as a fatal peer/protocol violation.
+  private deferredControlMessages: Record<string, unknown>[] = [];
   private failureMessage: string | null = null;
   private readonly completedTransferIds = new Set<string>();
   private offerStarted = false;
@@ -771,6 +828,7 @@ export class InternetPeerSession {
       this.transferSyncPending = true;
     }
     if (this.outgoing) this.outgoingResumePending = true;
+    if (this.incoming) this.incoming.resumeRequestPending = false;
 
     if (!this.reconnecting) {
       this.reconnecting = true;
@@ -975,11 +1033,11 @@ export class InternetPeerSession {
           sha256: this.outgoing.hash,
         });
       } else if (this.incoming) {
-        this.sendControl({
-          type: "file-resume",
-          transferId: this.incoming.id,
-          nextOffset: this.incoming.offset,
-        });
+        this.sendReceiverResume(this.incoming);
+      } else if (this.incomingOffer) {
+        // The initiator can be the receiver while the sender's offer is still
+        // waiting for acceptance. Ask the sender to re-send that offer.
+        this.sendControl({ type: "transfer-sync-needed" });
       }
       this.transferSyncPending = false;
     } catch (error) {
@@ -1818,7 +1876,9 @@ export class InternetPeerSession {
     });
     this.localConfirmed = true;
     this.publish();
-    if (this.remoteConfirmed) this.scheduleTransferSync();
+    if (this.remoteConfirmed) {
+      void this.flushDeferredControlMessages().catch((error: unknown) => this.fail(error));
+    }
   }
 
   private peerVerified(): boolean {
@@ -1828,6 +1888,59 @@ export class InternetPeerSession {
       this.localConfirmed &&
       this.remoteConfirmed
     );
+  }
+
+  private deferTransferUntilVerified(message: string): void {
+    if (this.outgoing || this.incoming || this.incomingOffer) {
+      this.transferSyncPending = true;
+      console.warn(
+        "[WebRTC transfer] Deferring transfer traffic until the current safety code is verified:",
+        message,
+      );
+    }
+  }
+
+  private async flushDeferredControlMessages(): Promise<void> {
+    if (!this.peerVerified()) return;
+    const pending = this.deferredControlMessages.splice(0);
+    for (const message of pending) {
+      await this.handleControl(message);
+    }
+    this.resumeTransferSyncAfterVerification();
+  }
+
+  private resumeTransferSyncAfterVerification(): void {
+    if (
+      !this.transferSyncPending ||
+      !this.peerVerified() ||
+      this.channel?.readyState !== "open"
+    ) {
+      return;
+    }
+    if (this.isInitiator) {
+      this.scheduleTransferSync();
+      return;
+    }
+    this.sendControl({ type: "transfer-sync-needed" });
+    this.transferSyncPending = false;
+  }
+
+  private sendReceiverResume(transfer: Incoming): void {
+    if (transfer.resumeRequestPending) return;
+    transfer.resumeRequestPending = true;
+    try {
+      this.sendControl({
+        type: "file-resume",
+        transferId: transfer.id,
+        nextOffset: transfer.offset,
+      });
+    } catch (error) {
+      transfer.resumeRequestPending = false;
+      this.beginReconnect(
+        "Could not send the receiver's resume offset: " + errorText(error),
+        true,
+      );
+    }
   }
 
   private secure(): boolean {
@@ -1932,6 +2045,7 @@ export class InternetPeerSession {
       hash: offer.sha256,
       offset: target.offset,
       acknowledgedOffset: target.offset,
+      resumeRequestPending: false,
     };
     this.incomingOffer = null;
     this.callbacks.onIncomingFile(null);
@@ -2043,9 +2157,10 @@ export class InternetPeerSession {
     if (!(data instanceof ArrayBuffer))
       throw new Error("Unsupported DataChannel message type.");
     if (!this.peerVerified()) {
-      throw new Error(
-        "Remote peer sent file data before both devices verified the current DTLS safety code.",
-      );
+      // Do not write unverified data, but do not kill the session if a frame
+      // crosses the verification refresh during reconnect. Re-sync afterwards.
+      this.deferTransferUntilVerified("Binary file frame arrived before verification completed.");
+      return;
     }
 
     const transfer = this.incoming;
@@ -2092,16 +2207,41 @@ export class InternetPeerSession {
       }
     }
 
+    const disposition = classifyChunkDelivery(
+      transfer.offset,
+      offset,
+      chunk.byteLength,
+    );
     if (
-      !Number.isSafeInteger(offset) ||
-      offset !== transfer.offset ||
-      chunk.byteLength < 1 ||
+      disposition === "INVALID" ||
       chunk.byteLength > CHUNK_BYTES ||
       offset + chunk.byteLength > transfer.size
     ) {
       throw new Error(
-        `File chunk is out of order (expected offset ${transfer.offset}, received ${offset}, length ${chunk.byteLength}).`,
+        `Remote peer sent an invalid chunk range (expected offset ${transfer.offset}, received ${offset}, length ${chunk.byteLength}).`,
       );
+    }
+    if (disposition === "DUPLICATE") {
+      // The entire range is already present in the receiver's contiguous file.
+      // Re-acknowledge its current watermark instead of failing the session.
+      this.sendControl({
+        type: "file-ack",
+        transferId: transfer.id,
+        nextOffset: transfer.offset,
+      });
+      return;
+    }
+    if (disposition === "RESYNC") {
+      console.warn(
+        "[WebRTC transfer] Received a gap/overlap; requesting the receiver's authoritative offset.",
+        {
+          expectedOffset: transfer.offset,
+          receivedOffset: offset,
+          chunkLength: chunk.byteLength,
+        },
+      );
+      this.sendReceiverResume(transfer);
+      return;
     }
 
     const writeResult = await this.files.writeReceivedChunk({
@@ -2110,6 +2250,7 @@ export class InternetPeerSession {
       chunk,
     });
     transfer.offset = writeResult.nextOffset;
+    transfer.resumeRequestPending = false;
     this.pendingChunk = null;
     this.refreshTransferStallTimer();
     if (writeResult.committedOffset > transfer.acknowledgedOffset) {
@@ -2140,18 +2281,38 @@ export class InternetPeerSession {
       }
       this.remoteConfirmed = true;
       this.publish();
-      if (this.localConfirmed) this.scheduleTransferSync();
+      if (this.localConfirmed && this.peerVerified()) {
+        await this.flushDeferredControlMessages();
+      }
       return;
     }
-    // A transient ICE "disconnected" event can overlap an otherwise-open,
-    // still DTLS-verified DataChannel. Do not fail a valid transfer merely
-    // because the reconnect flag briefly changed; trust is checked separately.
-    if (!this.peerVerified())
-      throw new Error(
-        "Remote peer attempted file transfer before both devices verified the current DTLS safety code.",
+    // Verification remains mandatory, but a transfer-control message that
+    // races the fingerprint refresh is deferred rather than closing the peer
+    // session. Once both confirmations are current, the file state is synced.
+    if (!this.peerVerified()) {
+      if (message.type === "file-offer") {
+        const transferId = message.transferId;
+        const alreadyQueued = this.deferredControlMessages.some(
+          (item) => item.type === "file-offer" && item.transferId === transferId,
+        );
+        if (!alreadyQueued && this.deferredControlMessages.length < 8) {
+          this.deferredControlMessages.push(message);
+        }
+      }
+      this.deferTransferUntilVerified(
+        "Control message " + String(message.type) + " arrived before verification completed.",
       );
+      return;
+    }
 
     switch (message.type) {
+      case "transfer-sync-needed": {
+        if (this.isInitiator) {
+          this.transferSyncPending = true;
+          this.scheduleTransferSync();
+        }
+        break;
+      }
       case "file-offer": {
         const transferId =
           typeof message.transferId === "string" ? message.transferId : "";
@@ -2192,11 +2353,7 @@ export class InternetPeerSession {
             this.incoming.size === size &&
             this.incoming.hash === sha256;
           if (sameTransfer) {
-            this.sendControl({
-              type: "file-resume",
-              transferId,
-              nextOffset: this.incoming.offset,
-            });
+            this.sendReceiverResume(this.incoming);
           } else {
             this.sendControl({ type: "file-reject", transferId });
           }
@@ -2288,8 +2445,9 @@ export class InternetPeerSession {
             "The recipient requested bytes that have not been sent in this session.",
           );
         }
-        transfer.offset = Math.max(transfer.offset, nextOffset);
-        transfer.acked = Math.max(transfer.acked, nextOffset);
+        transfer.offset = nextOffset;
+        transfer.acked = nextOffset;
+        transfer.endSent = false;
         this.outgoingResumePending = false;
         this.outgoingPumpPending = false;
         this.transferSyncPending = false;
@@ -2304,13 +2462,14 @@ export class InternetPeerSession {
         if (
           typeof nextOffset !== "number" ||
           !Number.isSafeInteger(nextOffset) ||
-          nextOffset < transfer.acked ||
-          nextOffset > transfer.offset ||
+          nextOffset < 0 ||
           nextOffset > transfer.size ||
           (nextOffset !== transfer.size && nextOffset % CHUNK_BYTES !== 0)
         ) {
           throw new Error("The recipient returned an invalid resume offset.");
         }
+        // The receiver's contiguous file offset is authoritative. It may be
+        // behind our last observed ACK if an in-flight frame was discarded.
         transfer.offset = nextOffset;
         transfer.acked = nextOffset;
         transfer.endSent = false;
@@ -2380,15 +2539,28 @@ export class InternetPeerSession {
       case "file-ack": {
         const transfer = this.outgoing;
         const nextOffset = message.nextOffset;
+        if (!transfer || transfer.id !== message.transferId) break;
         if (
-          !transfer ||
-          transfer.id !== message.transferId ||
           typeof nextOffset !== "number" ||
           !Number.isSafeInteger(nextOffset) ||
-          nextOffset < transfer.acked ||
-          nextOffset > transfer.offset
+          nextOffset < 0 ||
+          nextOffset > transfer.size
         ) {
-          throw new Error("Remote peer sent an invalid file acknowledgement.");
+          throw new Error("Remote peer sent a malformed file acknowledgement.");
+        }
+        const acknowledgement = classifyCumulativeAck(
+          transfer.acked,
+          transfer.offset,
+          nextOffset,
+        );
+        if (acknowledgement !== "ADVANCE") {
+          console.info("[WebRTC transfer] Ignoring stale/out-of-window ACK.", {
+            nextOffset,
+            acknowledgedOffset: transfer.acked,
+            sentOffset: transfer.offset,
+            classification: acknowledgement,
+          });
+          break;
         }
         transfer.acked = nextOffset;
         this.refreshTransferStallTimer();
@@ -2406,6 +2578,10 @@ export class InternetPeerSession {
       }
       case "file-end": {
         const transfer = this.incoming;
+        if (!transfer && this.completedTransferIds.has(String(message.transferId))) {
+          this.sendControl({ type: "file-complete", transferId: message.transferId });
+          break;
+        }
         if (
           !transfer ||
           transfer.id !== message.transferId ||
