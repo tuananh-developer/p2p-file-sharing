@@ -2478,6 +2478,7 @@ function App() {
                 {internetProgress && (
                   <TransferProgressCard
                     progress={internetProgress}
+                    rate={transferRates["internet:" + internetProgress.transferId + ":" + internetProgress.direction]}
                     onCancel={handleCancelInternetTransfer}
                   />
                 )}
