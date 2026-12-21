@@ -64,6 +64,8 @@ jobs:
         run: pnpm run build:renderer
       - name: Test Tauri bridge contract
         run: pnpm run test:tauri-bridge
+      - name: Test Internet peer recovery protocol
+        run: pnpm run test:internet-peer
       - name: Test Rust P2P core
         run: cargo test --manifest-path rust-core/Cargo.toml
       - name: Test Tauri Rust application
