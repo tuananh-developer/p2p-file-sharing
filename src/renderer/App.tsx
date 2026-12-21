@@ -90,12 +90,15 @@ function loadInternetTransferHistory(): InternetTransferRecord[] {
         Number.isSafeInteger(item.transferredBytes) &&
         Number.isSafeInteger(item.totalBytes) &&
         typeof item.status === "string" &&
-        ["OFFERED", "TRANSFERRING", "COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED"].includes(item.status) &&
+        ["OFFERED", "TRANSFERRING", "RECONNECTING", "COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED"].includes(item.status) &&
         typeof item.detail === "string"
       )
       .slice(0, MAX_INTERNET_TRANSFER_HISTORY)
       .map((item) => {
-        const interrupted = item.status === "OFFERED" || item.status === "TRANSFERRING";
+        const interrupted =
+          item.status === "OFFERED" ||
+          item.status === "TRANSFERRING" ||
+          item.status === "RECONNECTING";
         return {
           recordId: item.recordId as string,
           transferId: item.transferId as string,
@@ -2360,7 +2363,8 @@ function App() {
                               !!busy["internet-send-" + file.fileName] ||
                               (!!internetProgress &&
                                 (internetProgress.status === "OFFERED" ||
-                                  internetProgress.status === "TRANSFERRING"))
+                                  internetProgress.status === "TRANSFERRING" ||
+                                  internetProgress.status === "RECONNECTING"))
                             }
                           >
                             Send file
@@ -3491,7 +3495,7 @@ function TransferProgressCard({
             {formatBytes(progress.transferredBytes)} of{" "}
             {formatBytes(progress.totalBytes)} · {percent.toFixed(1)}%
           </span>
-          {["OFFERED", "TRANSFERRING"].includes(progress.status) && (
+          {["OFFERED", "TRANSFERRING", "RECONNECTING"].includes(progress.status) && (
             <button className="text-link danger" onClick={onCancel}>
               Cancel
             </button>
