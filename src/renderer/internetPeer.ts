@@ -883,7 +883,7 @@ export class InternetPeerSession {
     this.reconnectAttempts = 0;
     if (wasReconnecting) {
       this.publish();
-      this.syncTransferAfterChannelRecovery();
+      this.scheduleTransferSync();
       if (this.outgoing) {
         void this.pump().catch((error: unknown) => this.fail(error));
       }
@@ -913,18 +913,40 @@ export class InternetPeerSession {
     }
   }
 
-  private syncTransferAfterChannelRecovery(): void {
+  private scheduleTransferSync(): void {
+    // Run outside the current DataChannel message handler. The async sync waits
+    // for any in-flight durable writes before it advertises the receiver offset.
+    window.setTimeout(() => {
+      void this.syncTransferAfterChannelRecovery();
+    }, 0);
+  }
+
+  private async syncTransferAfterChannelRecovery(): Promise<void> {
+    if (!this.transferSyncPending) return;
+
+    const channel = this.channel;
     if (
-      !this.transferSyncPending ||
-      !this.isInitiator ||
       !this.secure() ||
-      !this.channel ||
-      this.channel.readyState !== "open"
+      !channel ||
+      channel.readyState !== "open"
     ) {
       return;
     }
 
     try {
+      await this.messageQueue.catch(() => undefined);
+      if (
+        this.closed ||
+        !this.transferSyncPending ||
+        this.channel !== channel ||
+        !this.secure() ||
+        channel.readyState !== "open"
+      ) {
+        return;
+      }
+
+      // Both peers participate: the sender re-offers the file, while the
+      // receiver reports its latest offset after all earlier writes have settled.
       if (this.outgoing) {
         this.sendControl({
           type: "file-offer",
@@ -933,7 +955,8 @@ export class InternetPeerSession {
           size: this.outgoing.size,
           sha256: this.outgoing.hash,
         });
-      } else if (this.incoming) {
+      }
+      if (this.incoming) {
         this.sendControl({
           type: "file-resume",
           transferId: this.incoming.id,
@@ -1334,7 +1357,7 @@ export class InternetPeerSession {
       if (this.pc) void this.refreshSelectedIceRoute(this.pc);
       void this.updateSafetyCode()
         .then(() => {
-          if (recovered) this.syncTransferAfterChannelRecovery();
+          if (recovered) this.scheduleTransferSync();
         })
         .catch((error) => this.fail(error));
     };
@@ -1357,8 +1380,22 @@ export class InternetPeerSession {
     channel.onmessage = (event) => {
       if (this.channel !== channel) return;
       this.messageQueue = this.messageQueue
-        .then(() => this.handleData(event.data))
-        .catch((error: unknown) => this.fail(error));
+        .then(() => {
+          // The event may have been queued before the old channel was replaced.
+          // Drop it now, or stale headers/bytes can corrupt the resumed stream.
+          if (this.closed || this.channel !== channel) return;
+          return this.handleData(event.data);
+        })
+        .catch((error: unknown) => {
+          if (this.closed || this.channel !== channel) {
+            console.warn(
+              "[WebRTC] Ignoring a stale message from a replaced DataChannel:",
+              error,
+            );
+            return;
+          }
+          this.fail(error);
+        });
     };
   }
 
@@ -1713,7 +1750,7 @@ export class InternetPeerSession {
     });
     this.localConfirmed = true;
     this.publish();
-    if (this.remoteConfirmed) this.syncTransferAfterChannelRecovery();
+    if (this.remoteConfirmed) this.scheduleTransferSync();
   }
 
   private secure(): boolean {
@@ -1962,7 +1999,7 @@ export class InternetPeerSession {
       }
       this.remoteConfirmed = true;
       this.publish();
-      if (this.localConfirmed) this.syncTransferAfterChannelRecovery();
+      if (this.localConfirmed) this.scheduleTransferSync();
       return;
     }
     if (!this.secure())
