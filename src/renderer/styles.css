@@ -341,6 +341,9 @@ input, textarea { accent-color: var(--md-primary); }
 .progress-track { height: 5px; margin: 8px 0 6px; overflow: hidden; border-radius: 999px; background: #e8edf0; }
 .progress-fill { height: 100%; border-radius: inherit; background: linear-gradient(90deg,#7ea84e,#b6df78); transition: width .2s ease; }
 .transfer-meta { display: flex; justify-content: space-between; gap: 9px; color: #88949c; font: 8px ui-monospace,monospace; }
+.transfer-rate { margin-top: 6px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 5px 12px; color: #64736b; font: 9px ui-monospace,monospace; }
+.transfer-rate b { color: #3f6844; font-weight: 750; }
+.transfer-rate.paused { color: #a17a3c; }
 
 .activity-list { display: flex; flex-direction: column; }
 .activity-row { min-height: 51px; display: flex; align-items: center; gap: 9px; border-bottom: 1px solid #edf0f2; }
