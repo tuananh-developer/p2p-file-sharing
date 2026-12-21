@@ -650,6 +650,8 @@ export class InternetPeerSession {
   private iceGeneration = 0;
   private channelRecoveryNeeded = false;
   private transferSyncPending = false;
+  private transferSyncInFlight = false;
+  private failureMessage: string | null = null;
   private readonly completedTransferIds = new Set<string>();
   private offerStarted = false;
   private cursor = 0;
@@ -884,9 +886,6 @@ export class InternetPeerSession {
     if (wasReconnecting) {
       this.publish();
       this.scheduleTransferSync();
-      if (this.outgoing) {
-        void this.pump().catch((error: unknown) => this.fail(error));
-      }
     }
     void this.refreshSelectedIceRoute(connection);
   }
@@ -922,7 +921,13 @@ export class InternetPeerSession {
   }
 
   private async syncTransferAfterChannelRecovery(): Promise<void> {
-    if (!this.transferSyncPending) return;
+    if (
+      !this.transferSyncPending ||
+      !this.isInitiator ||
+      this.transferSyncInFlight
+    ) {
+      return;
+    }
 
     const channel = this.channel;
     if (
@@ -933,7 +938,9 @@ export class InternetPeerSession {
       return;
     }
 
+    this.transferSyncInFlight = true;
     try {
+      // Wait until any old-channel file writes/ACK processing has settled.
       await this.messageQueue.catch(() => undefined);
       if (
         this.closed ||
@@ -945,8 +952,8 @@ export class InternetPeerSession {
         return;
       }
 
-      // Both peers participate: the sender re-offers the file, while the
-      // receiver reports its latest offset after all earlier writes have settled.
+      // The invite creator is the deterministic sync coordinator. It either
+      // re-offers its outgoing file or reports its incoming offset.
       if (this.outgoing) {
         this.sendControl({
           type: "file-offer",
@@ -955,8 +962,7 @@ export class InternetPeerSession {
           size: this.outgoing.size,
           sha256: this.outgoing.hash,
         });
-      }
-      if (this.incoming) {
+      } else if (this.incoming) {
         this.sendControl({
           type: "file-resume",
           transferId: this.incoming.id,
@@ -970,6 +976,8 @@ export class InternetPeerSession {
           errorText(error),
         true,
       );
+    } finally {
+      this.transferSyncInFlight = false;
     }
   }
 
@@ -1001,6 +1009,9 @@ export class InternetPeerSession {
 
   private fail(error: unknown): void {
     const message = errorText(error);
+    if (this.closed) return;
+    this.failureMessage = message;
+    console.error("[WebRTC session failure]", message, error);
     this.callbacks.onError(message);
     this.callbacks.onState({
       ...this.snapshot(),
@@ -2488,8 +2499,10 @@ export class InternetPeerSession {
         direction: "SENDING",
         transferredBytes: transfer.acked,
         totalBytes: transfer.size,
-        status: "INTERRUPTED",
-        detail: "Session closed before the outgoing transfer completed.",
+        status: this.failureMessage ? "FAILED" : "INTERRUPTED",
+        detail: this.failureMessage
+          ? "Transfer stopped because: " + this.failureMessage
+          : "Session closed before the outgoing transfer completed.",
       };
       await this.files
         .closeSharedFile(transfer.handleId)
@@ -2504,9 +2517,10 @@ export class InternetPeerSession {
         direction: "RECEIVING",
         transferredBytes: transfer.offset,
         totalBytes: transfer.size,
-        status: "INTERRUPTED",
-        detail:
-          "Session closed. The verified partial download was kept for a later resume.",
+        status: this.failureMessage ? "FAILED" : "INTERRUPTED",
+        detail: this.failureMessage
+          ? "Transfer stopped because: " + this.failureMessage
+          : "Session closed. The verified partial download was kept for a later resume.",
       };
       await this.files.suspendReceive(transfer.handleId).catch(() => undefined);
       this.incoming = null;
@@ -2519,8 +2533,10 @@ export class InternetPeerSession {
         direction: "RECEIVING",
         transferredBytes: offer.resumeOffset,
         totalBytes: offer.size,
-        status: "INTERRUPTED",
-        detail: "Session closed before the incoming file was accepted.",
+        status: this.failureMessage ? "FAILED" : "INTERRUPTED",
+        detail: this.failureMessage
+          ? "Transfer stopped because: " + this.failureMessage
+          : "Session closed before the incoming file was accepted.",
       };
       this.incomingOffer = null;
     }
