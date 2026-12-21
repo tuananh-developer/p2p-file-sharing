@@ -723,6 +723,7 @@ export class InternetPeerSession {
   private cursor = 0;
   private messageQueue: Promise<void> = Promise.resolve();
   private safetyRefreshPromise: Promise<void> | null = null;
+  private safetyRefreshQueue: Promise<void> = Promise.resolve();
   private authCode: string | null = null;
   private localConfirmed = false;
   private remoteConfirmed = false;
@@ -1450,15 +1451,11 @@ export class InternetPeerSession {
       // Re-check the DTLS fingerprint before processing messages from the
       // reopened channel. The serialized message queue awaits this promise, so
       // an old confirmation cannot race a changed peer certificate.
-      const safetyRefresh = this.updateSafetyCode();
-      this.safetyRefreshPromise = safetyRefresh;
+      const safetyRefresh = this.refreshSafetyCode();
       void safetyRefresh.then(
         () => {
           if (this.safetyRefreshPromise === safetyRefresh) {
             this.safetyRefreshPromise = null;
-          }
-          if (this.peerVerified()) {
-            void this.flushDeferredControlMessages().catch((error: unknown) => this.fail(error));
           }
           if (recovered) this.scheduleTransferSync();
           this.resumeDeferredOutgoingPump();
@@ -1817,7 +1814,7 @@ export class InternetPeerSession {
         generation: this.iceGeneration,
       });
       await this.flushPendingLocalCandidates();
-      await this.updateSafetyCode();
+      await this.refreshSafetyCode();
     } else if (message.type === "answer") {
       if (
         generation !== this.iceGeneration ||
@@ -1832,7 +1829,7 @@ export class InternetPeerSession {
         sdp: message.payload.sdp,
       });
       logSdpIceCandidates(this.pc, "remote answer applied");
-      await this.updateSafetyCode();
+      await this.refreshSafetyCode();
     } else if (message.type === "ice-candidate") {
       if (generation !== this.iceGeneration) return;
       await this.addRemoteIceCandidate(message.payload.candidate);
@@ -1841,6 +1838,36 @@ export class InternetPeerSession {
       this.callbacks.onError("The other peer left the Internet session.");
     }
     this.publish();
+  }
+
+  /**
+   * Serialize every DTLS fingerprint refresh and expose the whole operation
+   * through safetyRefreshPromise. Otherwise ICE signaling can refresh the
+   * fingerprint while peerVerified() still returns true for the old code.
+   */
+  private refreshSafetyCode(): Promise<void> {
+    const update = this.safetyRefreshQueue
+      .catch(() => undefined)
+      .then(() => this.updateSafetyCode());
+    const tracked = update.then(
+      () => {
+        if (this.safetyRefreshPromise === tracked) {
+          this.safetyRefreshPromise = null;
+        }
+        if (!this.safetyRefreshPromise && this.peerVerified()) {
+          void this.flushDeferredControlMessages().catch((error: unknown) => this.fail(error));
+        }
+      },
+      (error: unknown) => {
+        if (this.safetyRefreshPromise === tracked) {
+          this.safetyRefreshPromise = null;
+        }
+        throw error;
+      },
+    );
+    this.safetyRefreshQueue = tracked.catch(() => undefined);
+    this.safetyRefreshPromise = tracked;
+    return tracked;
   }
 
   private async updateSafetyCode(): Promise<void> {
