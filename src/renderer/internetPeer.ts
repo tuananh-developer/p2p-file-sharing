@@ -1496,7 +1496,7 @@ export class InternetPeerSession {
       init.usernameFragment = candidate.usernameFragment;
     }
 
-    const remoteUfrag = /^a=ice-ufrag:([^\\r\\n]+)$/im.exec(
+    const remoteUfrag = /^a=ice-ufrag:([^\r\n]+)$/im.exec(
       connection.remoteDescription?.sdp ?? "",
     )?.[1]?.trim();
     if (
