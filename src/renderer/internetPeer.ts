@@ -1434,11 +1434,27 @@ export class InternetPeerSession {
           return this.handleData(event.data);
         })
         .catch((error: unknown) => {
-          if (this.closed || this.channel !== channel) {
+          if (
+            this.closed ||
+            this.channel !== channel ||
+            channel.readyState === "closed" ||
+            channel.readyState === "closing"
+          ) {
             console.warn(
-              "[WebRTC] Ignoring a stale message from a replaced DataChannel:",
+              "[WebRTC] Deferring an in-flight message because its DataChannel was replaced or closed:",
               error,
             );
+            if (
+              !this.closed &&
+              this.channel === channel &&
+              (channel.readyState === "closed" ||
+                channel.readyState === "closing")
+            ) {
+              this.beginReconnect(
+                "DataChannel closed while handling an in-flight transfer message; the saved offset will be synchronized after recovery.",
+                true,
+              );
+            }
             return;
           }
           this.fail(error);
@@ -1805,13 +1821,16 @@ export class InternetPeerSession {
       Boolean(this.authCode) &&
       !this.safetyRefreshPromise &&
       this.localConfirmed &&
-      this.remoteConfirmed &&
-      this.channel?.readyState === "open"
+      this.remoteConfirmed
     );
   }
 
   private secure(): boolean {
-    return !this.reconnecting && this.peerVerified();
+    return (
+      !this.reconnecting &&
+      this.peerVerified() &&
+      this.channel?.readyState === "open"
+    );
   }
 
   private resumeDeferredOutgoingPump(): void {
