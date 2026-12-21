@@ -2307,7 +2307,19 @@ export class InternetPeerSession {
 
     switch (message.type) {
       case "transfer-sync-needed": {
-        if (this.isInitiator) {
+        // The receiver may be the invite creator while the sender is not.
+        // Let whichever peer owns the active side of the transfer answer.
+        if (this.outgoing) {
+          this.sendControl({
+            type: "file-offer",
+            transferId: this.outgoing.id,
+            fileName: this.outgoing.name,
+            size: this.outgoing.size,
+            sha256: this.outgoing.hash,
+          });
+        } else if (this.incoming) {
+          this.sendReceiverResume(this.incoming);
+        } else if (this.isInitiator) {
           this.transferSyncPending = true;
           this.scheduleTransferSync();
         }
