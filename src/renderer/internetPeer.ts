@@ -657,6 +657,9 @@ export class InternetPeerSession {
   private transferSyncPending = false;
   private transferSyncInFlight = false;
   private outgoingPumpPending = false;
+  // A sender must not emit another chunk after reconnect until the receiver
+  // has supplied the authoritative resume offset for the recovered channel.
+  private outgoingResumePending = false;
   private failureMessage: string | null = null;
   private readonly completedTransferIds = new Set<string>();
   private offerStarted = false;
@@ -767,6 +770,7 @@ export class InternetPeerSession {
     if (this.outgoing || this.incoming) {
       this.transferSyncPending = true;
     }
+    if (this.outgoing) this.outgoingResumePending = true;
 
     if (!this.reconnecting) {
       this.reconnecting = true;
@@ -1377,6 +1381,7 @@ export class InternetPeerSession {
       if (recovered) {
         this.channelRecoveryNeeded = false;
         this.transferSyncPending = true;
+        if (this.outgoing) this.outgoingResumePending = true;
         // Discard any incomplete legacy two-message chunk. New peers use
         // atomic binary frames, so a reconnect cannot split a chunk header
         // from its payload.
@@ -1838,6 +1843,7 @@ export class InternetPeerSession {
       !this.outgoingPumpPending ||
       this.isInitiator ||
       !this.outgoing ||
+      this.outgoingResumePending ||
       !this.secure()
     ) {
       return;
@@ -2284,6 +2290,9 @@ export class InternetPeerSession {
         }
         transfer.offset = Math.max(transfer.offset, nextOffset);
         transfer.acked = Math.max(transfer.acked, nextOffset);
+        this.outgoingResumePending = false;
+        this.outgoingPumpPending = false;
+        this.transferSyncPending = false;
         await this.pump();
         this.refreshTransferStallTimer();
         break;
@@ -2305,6 +2314,9 @@ export class InternetPeerSession {
         transfer.offset = nextOffset;
         transfer.acked = nextOffset;
         transfer.endSent = false;
+        this.outgoingResumePending = false;
+        this.outgoingPumpPending = false;
+        this.transferSyncPending = false;
         this.callbacks.onProgress({
           transferId: transfer.id,
           fileName: transfer.name,
@@ -2495,7 +2507,7 @@ export class InternetPeerSession {
   private async pump(): Promise<void> {
     const transfer = this.outgoing;
     if (!transfer) return;
-    if (!this.secure()) {
+    if (!this.secure() || this.outgoingResumePending) {
       this.outgoingPumpPending = true;
       return;
     }
@@ -2508,6 +2520,7 @@ export class InternetPeerSession {
       while (
         !transfer.cancelled &&
         this.secure() &&
+        !this.outgoingResumePending &&
         transfer.offset < transfer.size &&
         transfer.offset - transfer.acked < WINDOW_BYTES
       ) {
@@ -2530,6 +2543,7 @@ export class InternetPeerSession {
           this.channel !== channel ||
           channel.readyState !== "open" ||
           !this.secure() ||
+          this.outgoingResumePending ||
           transfer.offset !== chunkOffset
         ) {
           // A reconnect handshake may have moved the send offset while this
