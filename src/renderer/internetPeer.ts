@@ -19,6 +19,7 @@ export interface InternetSessionSnapshot {
     | "SIGNALING"
     | "CONNECTING"
     | "VERIFYING"
+    | "RECONNECTING"
     | "CONNECTED"
     | "CLOSED"
     | "FAILED";
@@ -640,6 +641,13 @@ export class InternetPeerSession {
   private channel: RTCDataChannel | null = null;
   private pollAbort: AbortController | null = null;
   private closed = false;
+  private isInitiator = false;
+  private reconnecting = false;
+  private reconnectAttempts = 0;
+  private reconnectInFlight = false;
+  private iceGeneration = 0;
+  private channelRecoveryNeeded = false;
+  private readonly completedTransferIds = new Set<string>();
   private offerStarted = false;
   private cursor = 0;
   private messageQueue: Promise<void> = Promise.resolve();
@@ -667,20 +675,23 @@ export class InternetPeerSession {
   }
 
   snapshot(): InternetSessionSnapshot {
-    const secure = this.localConfirmed && this.remoteConfirmed;
+    const verified = this.localConfirmed && this.remoteConfirmed;
     const connected = this.channel?.readyState === "open";
+    const secure = verified && !this.reconnecting && connected;
     return {
       status: this.closed
         ? "CLOSED"
-        : secure
-          ? "CONNECTED"
-          : this.authCode
-            ? "VERIFYING"
-            : connected
-              ? "CONNECTING"
-              : this.roomId
-                ? "SIGNALING"
-                : "IDLE",
+        : this.reconnecting
+          ? "RECONNECTING"
+          : secure
+            ? "CONNECTED"
+            : this.authCode
+              ? "VERIFYING"
+              : connected
+                ? "CONNECTING"
+                : this.roomId
+                  ? "SIGNALING"
+                  : "IDLE",
       invite: this.inviteCode,
       authenticationCode: this.authCode,
       localConfirmed: this.localConfirmed,
@@ -692,15 +703,17 @@ export class InternetPeerSession {
       remoteCandidateType: this.remoteCandidateType,
       detail: this.closed
         ? "Internet peer session closed."
-        : secure
-          ? "DTLS-encrypted DataChannel verified by matching safety codes."
-          : this.authCode
-            ? "Compare the safety code with the other person before confirming."
-            : connected
-              ? "Data channel open; waiting for peer identity verification."
-              : this.roomId
-                ? "Waiting for peer and ICE connectivity."
-                : "No Internet peer session.",
+        : this.reconnecting
+          ? "Network interrupted. Automatically restoring the secure peer connection."
+          : secure
+            ? "DTLS-encrypted DataChannel verified by matching safety codes."
+            : this.authCode
+              ? "Compare the safety code with the other person before confirming."
+              : connected
+                ? "Data channel open; waiting for peer identity verification."
+                : this.roomId
+                  ? "Waiting for peer and ICE connectivity."
+                  : "No Internet peer session.",
     };
   }
 
@@ -714,22 +727,191 @@ export class InternetPeerSession {
     this.connectionLossTimer = null;
   }
 
-  private scheduleConnectionLoss(message: string): void {
-    if (this.closed || this.connectionLossTimer !== null) return;
+  private scheduleIceRestart(delayMs: number): void {
+    if (
+      this.closed ||
+      !this.isInitiator ||
+      !this.reconnecting ||
+      this.connectionLossTimer !== null
+    ) {
+      return;
+    }
+
     this.connectionLossTimer = window.setTimeout(() => {
       this.connectionLossTimer = null;
-      if (this.closed) return;
+      void this.attemptIceRestart();
+    }, delayMs);
+  }
 
-      const connection = this.pc;
-      const recovered =
-        connection?.connectionState === "connected" ||
-        connection?.iceConnectionState === "connected" ||
-        connection?.iceConnectionState === "completed";
-      if (recovered) return;
+  private beginReconnect(message: string, immediate = false): void {
+    if (this.closed) return;
+    console.warn("[WebRTC reconnect]", message);
 
-      this.callbacks.onError(message);
-      void this.close(false);
-    }, CONNECTION_LOSS_GRACE_MS);
+    if (!this.reconnecting) {
+      this.reconnecting = true;
+      this.publish();
+      if (this.outgoing) {
+        this.callbacks.onProgress({
+          transferId: this.outgoing.id,
+          fileName: this.outgoing.name,
+          direction: "SENDING",
+          transferredBytes: this.outgoing.acked,
+          totalBytes: this.outgoing.size,
+          status: "TRANSFERRING",
+          detail: "Network interrupted. Waiting to reconnect automatically.",
+        });
+      }
+      if (this.incoming) {
+        this.callbacks.onProgress({
+          transferId: this.incoming.id,
+          fileName: this.incoming.name,
+          direction: "RECEIVING",
+          transferredBytes: this.incoming.offset,
+          totalBytes: this.incoming.size,
+          status: "TRANSFERRING",
+          detail: "Network interrupted. Keeping the partial file while reconnecting.",
+        });
+      }
+    }
+
+    if (this.isInitiator) {
+      this.scheduleIceRestart(immediate ? 0 : CONNECTION_LOSS_GRACE_MS);
+    }
+  }
+
+  private async attemptIceRestart(): Promise<void> {
+    const connection = this.pc;
+    if (
+      this.closed ||
+      !this.reconnecting ||
+      !this.isInitiator ||
+      !connection ||
+      this.reconnectInFlight
+    ) {
+      return;
+    }
+
+    if (connection.connectionState === "connected") {
+      if (!this.channel || this.channel.readyState === "closed") {
+        this.channelRecoveryNeeded = true;
+        this.ensureDataChannel();
+      }
+      if (this.channel?.readyState === "open") {
+        this.onTransportConnected(connection);
+        return;
+      }
+    }
+
+    this.reconnectInFlight = true;
+    try {
+      if (
+        connection.signalingState === "have-local-offer" &&
+        connection.localDescription?.type === "offer" &&
+        connection.localDescription.sdp
+      ) {
+        // The previous POST may have failed after the local offer was created.
+        // Re-send the same generation instead of creating a colliding offer.
+        await this.sendSignal("offer", {
+          sdp: connection.localDescription.sdp,
+          generation: this.iceGeneration,
+        });
+        await this.flushPendingLocalCandidates();
+      } else if (connection.signalingState === "stable") {
+        await this.makeOffer(true);
+      } else {
+        console.info(
+          "[WebRTC reconnect] Waiting for the current negotiation to settle:",
+          connection.signalingState,
+        );
+      }
+    } catch (error) {
+      console.warn("[WebRTC reconnect] ICE restart attempt failed:", error);
+    } finally {
+      this.reconnectInFlight = false;
+    }
+
+    if (this.reconnecting) {
+      const delay = Math.min(
+        15_000,
+        3_000 * Math.pow(2, Math.min(this.reconnectAttempts, 2)),
+      );
+      this.reconnectAttempts += 1;
+      this.scheduleIceRestart(delay);
+    }
+  }
+
+  private onTransportConnected(connection: RTCPeerConnection): void {
+    if (this.closed || this.pc !== connection) return;
+
+    if (!this.channel || this.channel.readyState === "closed") {
+      this.channelRecoveryNeeded = true;
+      this.ensureDataChannel();
+      return;
+    }
+    if (this.channel.readyState !== "open") return;
+
+    const wasReconnecting = this.reconnecting;
+    this.clearConnectionLossTimer();
+    this.reconnecting = false;
+    this.reconnectAttempts = 0;
+    if (wasReconnecting) this.publish();
+    void this.refreshSelectedIceRoute(connection);
+  }
+
+  private ensureDataChannel(): void {
+    if (
+      this.closed ||
+      !this.isInitiator ||
+      !this.pc ||
+      (this.channel !== null &&
+        this.channel.readyState !== "closed" &&
+        this.channel.readyState !== "closing")
+    ) {
+      return;
+    }
+
+    try {
+      this.attachChannel(
+        this.pc.createDataChannel("p2p-file-transfer", { ordered: true }),
+      );
+    } catch (error) {
+      console.warn("[WebRTC reconnect] Could not recreate DataChannel:", error);
+      this.scheduleIceRestart(3_000);
+    }
+  }
+
+  private syncTransferAfterChannelRecovery(): void {
+    if (
+      !this.secure() ||
+      !this.channel ||
+      this.channel.readyState !== "open"
+    ) {
+      return;
+    }
+
+    try {
+      if (this.outgoing) {
+        this.sendControl({
+          type: "file-offer",
+          transferId: this.outgoing.id,
+          fileName: this.outgoing.name,
+          size: this.outgoing.size,
+          sha256: this.outgoing.hash,
+        });
+      } else if (this.incoming) {
+        this.sendControl({
+          type: "file-resume",
+          transferId: this.incoming.id,
+          nextOffset: this.incoming.offset,
+        });
+      }
+    } catch (error) {
+      this.beginReconnect(
+        "The recovered DataChannel was not ready for transfer-state synchronization: " +
+          errorText(error),
+        true,
+      );
+    }
   }
 
   private clearTransferStallTimer(): void {
@@ -745,6 +927,10 @@ export class InternetPeerSession {
     this.transferStallTimer = window.setTimeout(() => {
       this.transferStallTimer = null;
       if (this.closed || (!this.outgoing && !this.incoming)) return;
+      if (this.reconnecting) {
+        this.refreshTransferStallTimer();
+        return;
+      }
       this.callbacks.onError(
         "Internet file transfer stopped making progress. The incomplete transfer was saved when possible; reconnect and send the same file to resume.",
       );
@@ -775,6 +961,7 @@ export class InternetPeerSession {
     iceTransportPolicy: IceTransportPolicyMode = "all",
   ): Promise<string> {
     this.assertFresh();
+    this.isInitiator = true;
     this.iceTransportPolicy = iceTransportPolicy;
     this.selectedRoute = "UNKNOWN";
     this.localCandidateType = null;
@@ -830,6 +1017,7 @@ export class InternetPeerSession {
       const invite = decodeInvite(code);
       if (invite.hostPeerId === this.peerId)
         throw new Error("You cannot join an invite created by this device.");
+      this.isInitiator = false;
       this.serverUrl = invite.signalingUrl;
       this.roomId = invite.roomId;
       this.roomSecret = invite.roomSecret;
@@ -1049,19 +1237,14 @@ export class InternetPeerSession {
       const state = connection.connectionState;
       console.info("[ICE connection state]", state);
       if (state === "failed") {
-        this.handleConnectionLoss(
-          "Internet connection failed. The current transfer was interrupted; reconnect and send the same file to resume.",
-        );
-        return;
-      }
-      if (state === "disconnected") {
-        this.scheduleConnectionLoss(
-          "Internet connection was lost for too long. The current transfer was interrupted; reconnect and send the same file to resume.",
-        );
+        this.beginReconnect("Peer connection entered the failed state.", true);
+      } else if (state === "disconnected") {
+        this.beginReconnect("Peer connection is temporarily disconnected.");
       } else if (state === "connected") {
-        this.clearConnectionLossTimer();
+        this.onTransportConnected(connection);
+      } else {
+        this.publish();
       }
-      this.publish();
       void this.refreshSelectedIceRoute(connection);
     };
 
@@ -1072,15 +1255,14 @@ export class InternetPeerSession {
       void this.refreshSelectedIceRoute(connection);
 
       if (state === "failed") {
-        this.handleConnectionLoss(
-          "ICE connectivity checks failed. The current transfer was interrupted; reconnect and send the same file to resume.",
-        );
+        this.beginReconnect("ICE connectivity checks failed.", true);
       } else if (state === "disconnected") {
-        this.scheduleConnectionLoss(
-          "ICE connectivity was lost for too long. The current transfer was interrupted; reconnect and send the same file to resume.",
-        );
-      } else if (state === "connected" || state === "completed") {
-        this.clearConnectionLossTimer();
+        this.beginReconnect("ICE connectivity is temporarily disconnected.");
+      } else if (
+        (state === "connected" || state === "completed") &&
+        connection.connectionState === "connected"
+      ) {
+        this.onTransportConnected(connection);
       }
     };
 
@@ -1093,29 +1275,52 @@ export class InternetPeerSession {
   }
 
   private attachChannel(channel: RTCDataChannel): void {
-    if (this.channel && this.channel !== channel) {
+    if (
+      this.channel &&
+      this.channel !== channel &&
+      this.channel.readyState !== "closed" &&
+      this.channel.readyState !== "closing"
+    ) {
       channel.close();
       return;
     }
+
     this.channel = channel;
     channel.binaryType = "arraybuffer";
     channel.onopen = () => {
+      const recovered = this.channelRecoveryNeeded || this.reconnecting;
+      this.clearConnectionLossTimer();
+      this.reconnecting = false;
+      this.reconnectAttempts = 0;
+      if (recovered) {
+        this.channelRecoveryNeeded = false;
+        // A closed ordered channel may have ended between a chunk header and
+        // its binary payload. The resume handshake below supplies the exact offset.
+        this.pendingChunk = null;
+      }
       this.publish();
       if (this.pc) void this.refreshSelectedIceRoute(this.pc);
-      void this.updateSafetyCode().catch((error) => this.fail(error));
+      void this.updateSafetyCode()
+        .then(() => {
+          if (recovered) this.syncTransferAfterChannelRecovery();
+        })
+        .catch((error) => this.fail(error));
     };
     channel.onclose = () => {
+      if (this.channel === channel) this.channel = null;
+      if (this.closed) return;
+      this.channelRecoveryNeeded = true;
+      this.beginReconnect("WebRTC DataChannel closed unexpectedly.", true);
+      if (this.isInitiator && this.pc?.connectionState === "connected") {
+        this.ensureDataChannel();
+      }
       this.publish();
+    };
+    channel.onerror = () => {
       if (!this.closed) {
-        this.handleConnectionLoss(
-          "WebRTC DataChannel closed. The current transfer was interrupted; reconnect and send the same file to resume.",
-        );
+        this.beginReconnect("WebRTC DataChannel reported an error.", true);
       }
     };
-    channel.onerror = () =>
-      this.handleConnectionLoss(
-        "WebRTC DataChannel reported an error. The current transfer was interrupted; reconnect and send the same file to resume.",
-      );
     channel.onmessage = (event) => {
       this.messageQueue = this.messageQueue
         .then(() => this.handleData(event.data))
@@ -1123,21 +1328,48 @@ export class InternetPeerSession {
     };
   }
 
-  private async makeOffer(): Promise<void> {
-    if (this.offerStarted || !this.pc) return;
+  private async makeOffer(iceRestart = false): Promise<void> {
+    if (!this.pc || (!iceRestart && this.offerStarted)) return;
+    if (
+      iceRestart &&
+      (!this.isInitiator || this.pc.signalingState !== "stable")
+    ) {
+      throw new Error("The peer connection is not ready for an ICE restart offer.");
+    }
+
     this.offerStarted = true;
+    if (iceRestart) {
+      this.iceGeneration += 1;
+      this.localDescriptionSignaled = false;
+      this.pendingLocalCandidates = [];
+      this.localCandidateSendQueue = Promise.resolve();
+    }
+
     try {
-      await this.pc.setLocalDescription(await this.pc.createOffer());
+      const offer = await this.pc.createOffer(
+        iceRestart ? { iceRestart: true } : undefined,
+      );
+      await this.pc.setLocalDescription(offer);
       const localSdp = this.pc.localDescription?.sdp;
       if (!localSdp) throw new Error("WebRTC did not produce an SDP offer.");
-      logSdpIceCandidates(this.pc, "offer ready to send");
-      const sdp = stripSdpCandidates(localSdp);
-      await this.sendSignal("offer", { sdp });
+      logSdpIceCandidates(
+        this.pc,
+        iceRestart ? "ICE restart offer ready to send" : "offer ready to send",
+      );
+      await this.sendSignal("offer", {
+        sdp: iceRestart ? localSdp : stripSdpCandidates(localSdp),
+        generation: this.iceGeneration,
+      });
       await this.flushPendingLocalCandidates();
       this.publish();
     } catch (error) {
-      this.offerStarted = false;
-      this.fail(error);
+      if (!iceRestart) {
+        this.offerStarted = false;
+        this.beginReconnect(
+          "Initial signaling was interrupted; retrying the peer negotiation.",
+          true,
+        );
+      }
       throw error;
     }
   }
@@ -1178,7 +1410,10 @@ export class InternetPeerSession {
     candidate: RTCIceCandidateInit | null,
   ): Promise<void> {
     const pending = this.localCandidateSendQueue.then(() =>
-      this.sendSignal("ice-candidate", { candidate }),
+      this.sendSignal("ice-candidate", {
+        candidate,
+        generation: this.iceGeneration,
+      }),
     );
     this.localCandidateSendQueue = pending.catch(() => undefined);
     return pending;
@@ -1189,9 +1424,16 @@ export class InternetPeerSession {
       this.pendingLocalCandidates.push(candidate);
       return;
     }
-    void this.enqueueLocalIceCandidate(candidate).catch((error: unknown) =>
-      this.fail(error),
-    );
+    void this.enqueueLocalIceCandidate(candidate).catch((error: unknown) => {
+      if (this.closed) return;
+      this.pendingLocalCandidates.push(candidate);
+      this.localDescriptionSignaled = false;
+      this.beginReconnect(
+        "Signaling could not deliver an ICE candidate; retrying automatically: " +
+          errorText(error),
+        true,
+      );
+    });
   }
 
   private async flushPendingLocalCandidates(): Promise<void> {
@@ -1310,6 +1552,12 @@ export class InternetPeerSession {
     if (!this.remotePeerId) this.remotePeerId = message.fromPeerId;
     if (message.fromPeerId !== this.remotePeerId) return;
 
+    const generation =
+      typeof message.payload.generation === "number" &&
+      Number.isSafeInteger(message.payload.generation) &&
+      message.payload.generation >= 0
+        ? message.payload.generation
+        : 0;
     const incomingSdp =
       typeof message.payload.sdp === "string" ? message.payload.sdp : undefined;
     const incomingCandidates = readSdpCandidates(incomingSdp);
@@ -1326,6 +1574,13 @@ export class InternetPeerSession {
     if (message.type === "peer-joined") {
       await this.makeOffer();
     } else if (message.type === "offer") {
+      if (generation < this.iceGeneration) return;
+      if (generation > this.iceGeneration) {
+        this.iceGeneration = generation;
+        this.localDescriptionSignaled = false;
+        this.pendingLocalCandidates = [];
+        this.localCandidateSendQueue = Promise.resolve();
+      }
       if (!this.pc || typeof message.payload.sdp !== "string")
         throw new Error("Received an invalid WebRTC offer.");
       await this.pc.setRemoteDescription({
@@ -1337,11 +1592,14 @@ export class InternetPeerSession {
       const localSdp = this.pc.localDescription?.sdp;
       if (!localSdp) throw new Error("WebRTC did not produce an SDP answer.");
       logSdpIceCandidates(this.pc, "answer ready to send");
-      const sdp = stripSdpCandidates(localSdp);
-      await this.sendSignal("answer", { sdp });
+      await this.sendSignal("answer", {
+        sdp: generation > 0 ? localSdp : stripSdpCandidates(localSdp),
+        generation: this.iceGeneration,
+      });
       await this.flushPendingLocalCandidates();
       await this.updateSafetyCode();
     } else if (message.type === "answer") {
+      if (generation !== this.iceGeneration) return;
       if (!this.pc || typeof message.payload.sdp !== "string")
         throw new Error("Received an invalid WebRTC answer.");
       await this.pc.setRemoteDescription({
@@ -1351,6 +1609,7 @@ export class InternetPeerSession {
       logSdpIceCandidates(this.pc, "remote answer applied");
       await this.updateSafetyCode();
     } else if (message.type === "ice-candidate") {
+      if (generation !== this.iceGeneration) return;
       await this.addRemoteIceCandidate(message.payload.candidate);
     } else if (message.type === "hangup" || message.type === "peer-left") {
       await this.close(false);
@@ -1363,10 +1622,22 @@ export class InternetPeerSession {
     const local = this.pc?.localDescription?.sdp;
     const remote = this.pc?.remoteDescription?.sdp;
     if (!local || !remote || this.authCode) return;
-    this.authCode = await safetyCode(
+    const nextCode = await safetyCode(
       parseFingerprint(local),
       parseFingerprint(remote),
     );
+    if (this.authCode && this.authCode !== nextCode) {
+      // ICE restart must retain the original DTLS certificate. If it changed,
+      // do not silently trust a new endpoint: require the users to verify again.
+      this.authCode = nextCode;
+      this.localConfirmed = false;
+      this.remoteConfirmed = false;
+      this.callbacks.onError(
+        "The DTLS identity changed during reconnection. Compare and confirm the new safety code before transferring.",
+      );
+    } else {
+      this.authCode = nextCode;
+    }
     this.publish();
   }
 
@@ -1386,7 +1657,12 @@ export class InternetPeerSession {
   }
 
   private secure(): boolean {
-    return this.localConfirmed && this.remoteConfirmed;
+    return (
+      !this.reconnecting &&
+      this.localConfirmed &&
+      this.remoteConfirmed &&
+      this.channel?.readyState === "open"
+    );
   }
 
   private sendControl(value: Record<string, unknown>): void {
@@ -1645,9 +1921,6 @@ export class InternetPeerSession {
             ? message.sha256.toLowerCase()
             : "";
         if (
-          this.incoming ||
-          this.incomingOffer ||
-          this.outgoing ||
           !/^[0-9a-f-]{36}$/i.test(transferId) ||
           !fileName ||
           fileName.length > 255 ||
@@ -1664,6 +1937,46 @@ export class InternetPeerSession {
           this.sendControl({ type: "file-reject", transferId });
           return;
         }
+
+        if (this.completedTransferIds.has(transferId)) {
+          this.sendControl({ type: "file-complete", transferId });
+          break;
+        }
+
+        if (this.incoming) {
+          const sameTransfer =
+            this.incoming.id === transferId &&
+            this.incoming.name === fileName &&
+            this.incoming.size === size &&
+            this.incoming.hash === sha256;
+          if (sameTransfer) {
+            this.sendControl({
+              type: "file-resume",
+              transferId,
+              nextOffset: this.incoming.offset,
+            });
+          } else {
+            this.sendControl({ type: "file-reject", transferId });
+          }
+          break;
+        }
+
+        if (this.incomingOffer) {
+          const sameOffer =
+            this.incomingOffer.transferId === transferId &&
+            this.incomingOffer.fileName === fileName &&
+            this.incomingOffer.size === size &&
+            this.incomingOffer.sha256 === sha256;
+          if (sameOffer) this.callbacks.onIncomingFile(this.incomingOffer);
+          else this.sendControl({ type: "file-reject", transferId });
+          break;
+        }
+
+        if (this.outgoing) {
+          this.sendControl({ type: "file-reject", transferId });
+          break;
+        }
+
         let resumeOffset = 0;
         try {
           resumeOffset = await this.files.getResumeOffset({
@@ -1735,6 +2048,36 @@ export class InternetPeerSession {
         }
         transfer.offset = Math.max(transfer.offset, nextOffset);
         transfer.acked = Math.max(transfer.acked, nextOffset);
+        await this.pump();
+        this.refreshTransferStallTimer();
+        break;
+      }
+      case "file-resume": {
+        const transfer = this.outgoing;
+        const nextOffset = message.nextOffset;
+        if (!transfer || transfer.id !== message.transferId) break;
+        if (
+          typeof nextOffset !== "number" ||
+          !Number.isSafeInteger(nextOffset) ||
+          nextOffset < transfer.acked ||
+          nextOffset > transfer.offset ||
+          nextOffset > transfer.size ||
+          (nextOffset !== transfer.size && nextOffset % CHUNK_BYTES !== 0)
+        ) {
+          throw new Error("The recipient returned an invalid resume offset.");
+        }
+        transfer.offset = nextOffset;
+        transfer.acked = nextOffset;
+        transfer.endSent = false;
+        this.callbacks.onProgress({
+          transferId: transfer.id,
+          fileName: transfer.name,
+          direction: "SENDING",
+          transferredBytes: nextOffset,
+          totalBytes: transfer.size,
+          status: "TRANSFERRING",
+          detail: "Connection restored. Resuming from the recipient's confirmed offset.",
+        });
         await this.pump();
         this.refreshTransferStallTimer();
         break;
@@ -1825,6 +2168,7 @@ export class InternetPeerSession {
           handleId: transfer.handleId,
           sha256: transfer.hash,
         });
+        this.completedTransferIds.add(transfer.id);
         this.incoming = null;
         this.sendControl({ type: "file-complete", transferId: transfer.id });
         this.callbacks.onProgress({
@@ -1962,6 +2306,19 @@ export class InternetPeerSession {
         transfer.endSent = true;
         this.sendControl({ type: "file-end", transferId: transfer.id });
       }
+    } catch (error) {
+      if (
+        this.reconnecting ||
+        this.channel !== channel ||
+        channel.readyState !== "open"
+      ) {
+        console.warn(
+          "[WebRTC transfer] Pausing the current pump until the channel is restored:",
+          error,
+        );
+        return;
+      }
+      throw error;
     } finally {
       transfer.pumping = false;
     }
@@ -1970,6 +2327,7 @@ export class InternetPeerSession {
   async close(notifyRemote = true): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.reconnecting = false;
     this.clearConnectionLossTimer();
     this.clearTransferStallTimer();
     this.pollAbort?.abort();
