@@ -865,7 +865,12 @@ export class InternetPeerSession {
     this.clearConnectionLossTimer();
     this.reconnecting = false;
     this.reconnectAttempts = 0;
-    if (wasReconnecting) this.publish();
+    if (wasReconnecting) {
+      this.publish();
+      if (this.outgoing) {
+        void this.pump().catch((error: unknown) => this.fail(error));
+      }
+    }
     void this.refreshSelectedIceRoute(connection);
   }
 
@@ -2306,12 +2311,13 @@ export class InternetPeerSession {
         transfer.offset < transfer.size &&
         transfer.offset - transfer.acked < WINDOW_BYTES
       ) {
-        const length = Math.min(CHUNK_BYTES, transfer.size - transfer.offset);
+        const chunkOffset = transfer.offset;
+        const length = Math.min(CHUNK_BYTES, transfer.size - chunkOffset);
         let chunk: Uint8Array;
         try {
           chunk = await this.files.readSharedFileChunk({
             handleId: transfer.handleId,
-            offset: transfer.offset,
+            offset: chunkOffset,
             length,
           });
         } catch (error) {
@@ -2319,20 +2325,30 @@ export class InternetPeerSession {
           throw error;
         }
         if (transfer.cancelled) return;
+        if (
+          this.outgoing !== transfer ||
+          this.channel !== channel ||
+          channel.readyState !== "open" ||
+          transfer.offset !== chunkOffset
+        ) {
+          // A reconnect handshake may have moved the send offset while this
+          // disk read was pending. Discard the stale buffer and read again.
+          return;
+        }
         if (chunk.byteLength !== length)
           throw new Error("Could not read a complete shared-file chunk.");
         channel.send(
           JSON.stringify({
             type: "file-chunk",
             transferId: transfer.id,
-            offset: transfer.offset,
+            offset: chunkOffset,
             length,
           }),
         );
         const payload = new ArrayBuffer(chunk.byteLength);
         new Uint8Array(payload).set(chunk);
         channel.send(payload);
-        transfer.offset += length;
+        transfer.offset = chunkOffset + length;
       }
       if (
         !transfer.cancelled &&
