@@ -52,6 +52,7 @@ export interface InternetTransferProgress {
   status:
     | "OFFERED"
     | "TRANSFERRING"
+    | "RECONNECTING"
     | "COMPLETED"
     | "FAILED"
     | "CANCELLED"
@@ -768,7 +769,7 @@ export class InternetPeerSession {
           direction: "SENDING",
           transferredBytes: this.outgoing.acked,
           totalBytes: this.outgoing.size,
-          status: "TRANSFERRING",
+          status: "RECONNECTING",
           detail: "Network interrupted. Waiting to reconnect automatically.",
         });
       }
@@ -779,7 +780,7 @@ export class InternetPeerSession {
           direction: "RECEIVING",
           transferredBytes: this.incoming.offset,
           totalBytes: this.incoming.size,
-          status: "TRANSFERRING",
+          status: "RECONNECTING",
           detail: "Network interrupted. Keeping the partial file while reconnecting.",
         });
       }
