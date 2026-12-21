@@ -430,6 +430,44 @@ function App() {
     };
   }, [addActivity, refreshAll]);
 
+  // Keep the local shared-file catalog fresh while the app is open.
+  // This updates the Internet send list without touching the active WebRTC session.
+  useEffect(() => {
+    if (backend.status !== "READY" || !directory?.configured) return;
+
+    let active = true;
+    let refreshInFlight = false;
+
+    const refreshSharedFiles = async () => {
+      if (!active || refreshInFlight) return;
+      refreshInFlight = true;
+      try {
+        const nextFiles = await window.p2p.share.listLocalFiles();
+        if (!active) return;
+        setLocalFiles((current) => {
+          const unchanged =
+            current.length === nextFiles.length &&
+            current.every((file, index) =>
+              file.fileName === nextFiles[index]?.fileName &&
+              file.size === nextFiles[index]?.size
+            );
+          return unchanged ? current : nextFiles;
+        });
+      } catch {
+        // Keep the last successful list during temporary filesystem errors.
+      } finally {
+        refreshInFlight = false;
+      }
+    };
+
+    void refreshSharedFiles();
+    const timer = window.setInterval(() => void refreshSharedFiles(), 3_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [backend.status, directory?.configured]);
+
   const connectedPeers = useMemo(
     () => peers.filter((item) => item.status === "CONNECTED"),
     [peers],
