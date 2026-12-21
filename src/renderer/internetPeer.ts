@@ -5,6 +5,11 @@ import type {
 
 const PREFIX = "p2pfs1.";
 const CHUNK_BYTES = 48 * 1024;
+// A chunk is one ordered DataChannel message. Keeping its identity, offset,
+// and bytes in the same frame prevents a disconnect between a JSON header and
+// its binary payload from poisoning the next resumed chunk.
+const CHUNK_FRAME_MAGIC = 0x3153464d; // "MFS1" in little-endian byte order.
+const CHUNK_FRAME_HEADER_BYTES = 4 + 8 + 36; // magic + float64 offset + UUID.
 const WINDOW_BYTES = CHUNK_BYTES * 4;
 const MAX_FILE_BYTES = 50 * 1024 * 1024 * 1024;
 const CONNECTION_LOSS_GRACE_MS = 12_000;
@@ -1369,8 +1374,9 @@ export class InternetPeerSession {
       if (recovered) {
         this.channelRecoveryNeeded = false;
         this.transferSyncPending = true;
-        // A closed ordered channel may have ended between a chunk header and
-        // its binary payload. The resume handshake below supplies the exact offset.
+        // Discard any incomplete legacy two-message chunk. New peers use
+        // atomic binary frames, so a reconnect cannot split a chunk header
+        // from its payload.
         this.pendingChunk = null;
       }
       this.publish();
@@ -1972,20 +1978,66 @@ export class InternetPeerSession {
 
     if (!(data instanceof ArrayBuffer))
       throw new Error("Unsupported DataChannel message type.");
+
     const transfer = this.incoming;
-    const header = this.pendingChunk;
-    if (!transfer || !header || header.id !== transfer.id)
-      throw new Error("File bytes arrived without a chunk header.");
-    const chunk = new Uint8Array(data);
-    if (
-      chunk.byteLength !== header.length ||
-      header.offset !== transfer.offset
-    ) {
-      throw new Error("File chunk is out of order or truncated.");
+    if (!transfer)
+      throw new Error("File bytes arrived without an active incoming transfer.");
+
+    let offset: number;
+    let chunk: Uint8Array;
+    const view = new DataView(data);
+    const isFramedChunk =
+      data.byteLength >= 4 &&
+      view.getUint32(0, true) === CHUNK_FRAME_MAGIC;
+
+    if (isFramedChunk) {
+      if (
+        data.byteLength <= CHUNK_FRAME_HEADER_BYTES ||
+        data.byteLength > CHUNK_FRAME_HEADER_BYTES + CHUNK_BYTES
+      ) {
+        throw new Error(
+          "Remote peer sent a malformed atomic file chunk frame.",
+        );
+      }
+
+      const transferId = String.fromCharCode(
+        ...new Uint8Array(data, 12, 36),
+      );
+      if (transferId !== transfer.id) {
+        throw new Error(
+          "Remote peer sent a file chunk for a different transfer.",
+        );
+      }
+
+      offset = view.getFloat64(4, true);
+      chunk = new Uint8Array(data, CHUNK_FRAME_HEADER_BYTES);
+    } else {
+      // Compatibility with peers running the previous two-message protocol.
+      const header = this.pendingChunk;
+      if (!header || header.id !== transfer.id)
+        throw new Error("File bytes arrived without a matching chunk header.");
+      offset = header.offset;
+      chunk = new Uint8Array(data);
+      if (chunk.byteLength !== header.length) {
+        throw new Error("File chunk payload was truncated.");
+      }
     }
+
+    if (
+      !Number.isSafeInteger(offset) ||
+      offset !== transfer.offset ||
+      chunk.byteLength < 1 ||
+      chunk.byteLength > CHUNK_BYTES ||
+      offset + chunk.byteLength > transfer.size
+    ) {
+      throw new Error(
+        `File chunk is out of order (expected offset ${transfer.offset}, received ${offset}, length ${chunk.byteLength}).`,
+      );
+    }
+
     const writeResult = await this.files.writeReceivedChunk({
       handleId: transfer.handleId,
-      offset: header.offset,
+      offset,
       chunk,
     });
     transfer.offset = writeResult.nextOffset;
@@ -2222,6 +2274,8 @@ export class InternetPeerSession {
         }
         break;
       case "file-chunk": {
+        // Legacy compatibility: newer peers send the complete frame as one
+        // binary message and do not emit this JSON header.
         const transfer = this.incoming;
         const offset = message.offset;
         const length = message.length;
@@ -2238,7 +2292,9 @@ export class InternetPeerSession {
           offset !== transfer.offset ||
           offset + length > transfer.size
         ) {
-          throw new Error("Remote peer sent an invalid file chunk header.");
+          throw new Error(
+            `Remote peer sent an invalid legacy chunk header (expected offset ${transfer?.offset ?? "none"}, received ${String(offset)}, length ${String(length)}).`,
+          );
         }
         this.pendingChunk = { id: transfer.id, offset, length };
         break;
@@ -2413,17 +2469,18 @@ export class InternetPeerSession {
         }
         if (chunk.byteLength !== length)
           throw new Error("Could not read a complete shared-file chunk.");
-        channel.send(
-          JSON.stringify({
-            type: "file-chunk",
-            transferId: transfer.id,
-            offset: chunkOffset,
-            length,
-          }),
+        const frame = new ArrayBuffer(
+          CHUNK_FRAME_HEADER_BYTES + chunk.byteLength,
         );
-        const payload = new ArrayBuffer(chunk.byteLength);
-        new Uint8Array(payload).set(chunk);
-        channel.send(payload);
+        const frameView = new DataView(frame);
+        frameView.setUint32(0, CHUNK_FRAME_MAGIC, true);
+        frameView.setFloat64(4, chunkOffset, true);
+        new Uint8Array(frame, 12, 36).set(
+          new TextEncoder().encode(transfer.id),
+        );
+        new Uint8Array(frame, CHUNK_FRAME_HEADER_BYTES).set(chunk);
+        // Header and payload are atomic with respect to DataChannel delivery.
+        channel.send(frame);
         transfer.offset = chunkOffset + length;
       }
       if (
