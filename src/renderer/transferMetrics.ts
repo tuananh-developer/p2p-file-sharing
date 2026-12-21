@@ -156,9 +156,12 @@ export function formatTransferEta(seconds: number | null): string {
 
 function formatBytes(value: number): string {
   const units = ["B", "KB", "MB", "GB", "TB"];
-  const index = Math.min(
-    Math.floor(Math.log(value) / Math.log(1024)),
-    units.length - 1,
+  const index = Math.max(
+    0,
+    Math.min(
+      Math.floor(Math.log(value) / Math.log(1024)),
+      units.length - 1,
+    ),
   );
   return (
     (value / Math.pow(1024, index)).toFixed(index === 0 ? 0 : 1) +
