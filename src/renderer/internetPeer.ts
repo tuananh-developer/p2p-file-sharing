@@ -1803,6 +1803,7 @@ export class InternetPeerSession {
   private peerVerified(): boolean {
     return (
       Boolean(this.authCode) &&
+      !this.safetyRefreshPromise &&
       this.localConfirmed &&
       this.remoteConfirmed &&
       this.channel?.readyState === "open"
