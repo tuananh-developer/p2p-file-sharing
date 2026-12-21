@@ -31,6 +31,12 @@ import {
   type IceTransportPolicyMode,
 } from "./internetPeer";
 import { CustomSelect } from "./CustomSelect";
+import {
+  TransferRateTracker,
+  formatTransferEta,
+  formatTransferSpeed,
+  type TransferRateEstimate,
+} from "./transferMetrics";
 
 type WorkspacePage =
   | "home"
@@ -223,6 +229,37 @@ function App() {
   const [internetTransfers, setInternetTransfers] = useState<InternetTransferRecord[]>(
     loadInternetTransferHistory,
   );
+  const [transferRates, setTransferRates] = useState<Record<string, TransferRateEstimate>>({});
+  const transferRateTracker = useRef(new TransferRateTracker());
+  const updateTransferRate = useCallback((
+    key: string,
+    transferredBytes: unknown,
+    totalBytes: unknown,
+    status: unknown,
+  ) => {
+    if (
+      typeof transferredBytes !== "number" ||
+      typeof totalBytes !== "number" ||
+      typeof status !== "string"
+    ) {
+      return;
+    }
+    const estimate = transferRateTracker.current.update(
+      key,
+      transferredBytes,
+      totalBytes,
+      status,
+    );
+    setTransferRates((current) => {
+      if (["COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED", "PAUSED"].includes(status)) {
+        if (!(key in current)) return current;
+        const next = { ...current };
+        delete next[key];
+        return next;
+      }
+      return { ...current, [key]: estimate };
+    });
+  }, []);
   const internetSession = useRef<InternetPeerSession | null>(null);
 
   const internetHistoryPersistRef = useRef<{
@@ -393,15 +430,39 @@ function App() {
           break;
         }
         case "transferProgress":
+          updateTransferRate(
+            "download:" + String(data.taskId ?? ""),
+            data.receivedBytes,
+            data.totalBytes,
+            "TRANSFERRING",
+          );
           setTransfers((current) => mergeTransferProgress(current, data));
           break;
         case "transferStatusChanged":
+          updateTransferRate(
+            "download:" + String(data.taskId ?? ""),
+            data.receivedBytes,
+            data.totalBytes,
+            data.status,
+          );
           setTransfers((current) => mergeTransferSnapshot(current, data));
           break;
         case "uploadTransferStatusChanged":
+          updateTransferRate(
+            "upload:" + String(data.transferId ?? "") + ":" + String(data.peerId ?? ""),
+            data.sentBytes,
+            data.totalBytes,
+            data.status,
+          );
           setUploadTransfers((current) => mergeUploadTransferSnapshot(current, data));
           break;
         case "uploadTransferProgress":
+          updateTransferRate(
+            "upload:" + String(data.transferId ?? "") + ":" + String(data.peerId ?? ""),
+            data.sentBytes,
+            data.totalBytes,
+            "TRANSFERRING",
+          );
           setUploadTransfers((current) => mergeUploadTransferProgress(current, data));
           break;
         case "activityLogged":
@@ -431,7 +492,7 @@ function App() {
       active = false;
       unsubscribe();
     };
-  }, [addActivity, refreshAll]);
+  }, [addActivity, refreshAll, updateTransferRate]);
 
   // Keep the local shared-file catalog fresh while the app is open.
   // This updates the Internet send list without touching the active WebRTC session.
@@ -959,6 +1020,12 @@ function App() {
         onProgress: (progress) => {
           setInternetProgress(progress);
           if (progress) {
+            updateTransferRate(
+              "internet:" + progress.transferId + ":" + progress.direction,
+              progress.transferredBytes,
+              progress.totalBytes,
+              progress.status,
+            );
             setInternetTransfers((current) =>
               mergeInternetTransferHistory(current, progress),
             );
@@ -2554,6 +2621,10 @@ function App() {
                                 style={{ width: displayPercent.toFixed(1) + "%" }}
                               />
                             </div>
+                            <TransferRateMeta
+                              estimate={transferRates["download:" + transfer.taskId]}
+                              status={resumable ? "PAUSED" : transfer.status}
+                            />
                             <div className="transfer-meta">
                               <span>
                                 {formatBytes(resumable?.receivedBytes ?? transfer.receivedBytes)} of{" "}
@@ -2655,6 +2726,7 @@ function App() {
                       <UploadTransferCard
                         key={upload.transferId + ":" + upload.peerId}
                         upload={upload}
+                        rate={transferRates["upload:" + upload.transferId + ":" + upload.peerId]}
                         onCancel={() => handleCancelUpload(upload)}
                         cancelDisabled={!!busy["upload-cancel-" + upload.transferId]}
                       />
@@ -2688,6 +2760,7 @@ function App() {
                       <TransferProgressCard
                         key={transfer.recordId}
                         progress={transfer}
+                        rate={transferRates["internet:" + transfer.transferId + ":" + transfer.direction]}
                         onCancel={handleCancelInternetTransfer}
                       />
                     ))}
@@ -3456,9 +3529,11 @@ function ActivityList({ activities }: { activities: ActivityItem[] }) {
 
 function TransferProgressCard({
   progress,
+  rate,
   onCancel,
 }: {
   progress: InternetTransferProgress;
+  rate?: TransferRateEstimate;
   onCancel: () => void;
 }) {
   const percent =
@@ -3490,6 +3565,7 @@ function TransferProgressCard({
             style={{ width: percent.toFixed(1) + "%" }}
           />
         </div>
+        <TransferRateMeta estimate={rate} status={progress.status} />
         <div className="transfer-meta">
           <span>
             {formatBytes(progress.transferredBytes)} of{" "}
@@ -3637,10 +3713,12 @@ function mergeUploadTransferProgress(
 
 function UploadTransferCard({
   upload,
+  rate,
   onCancel,
   cancelDisabled,
 }: {
   upload: UploadTransferSnapshot;
+  rate?: TransferRateEstimate;
   onCancel: () => void;
   cancelDisabled: boolean;
 }) {
@@ -3667,6 +3745,7 @@ function UploadTransferCard({
         <div className="progress-track">
           <div className="progress-fill" style={{ width: percent.toFixed(1) + "%" }} />
         </div>
+        <TransferRateMeta estimate={rate} status={upload.status} />
         <div className="transfer-meta">
           <span>
             {completed
@@ -3685,6 +3764,32 @@ function UploadTransferCard({
           )}
         </div>
       </div>
+    </div>
+  );
+}
+
+function TransferRateMeta({
+  estimate,
+  status,
+}: {
+  estimate?: TransferRateEstimate;
+  status: string;
+}) {
+  if (status === "RECONNECTING") {
+    return (
+      <div className="transfer-rate paused">
+        <span>Speed paused</span>
+        <span>ETA paused while reconnecting</span>
+      </div>
+    );
+  }
+  if (status !== "TRANSFERRING") return null;
+  return (
+    <div className="transfer-rate">
+      <span>
+        <b>{formatTransferSpeed(estimate?.bytesPerSecond ?? null)}</b>
+      </span>
+      <span>{formatTransferEta(estimate?.remainingSeconds ?? null)}</span>
     </div>
   );
 }
