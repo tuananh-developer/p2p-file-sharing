@@ -978,6 +978,15 @@ export class InternetPeerSession {
       );
     } finally {
       this.transferSyncInFlight = false;
+      if (
+        this.transferSyncPending &&
+        !this.closed &&
+        this.isInitiator &&
+        this.secure() &&
+        this.channel?.readyState === "open"
+      ) {
+        this.scheduleTransferSync();
+      }
     }
   }
 
