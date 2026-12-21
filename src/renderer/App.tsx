@@ -30,6 +30,7 @@ import {
   type InternetTransferProgress,
   type IceTransportPolicyMode,
 } from "./internetPeer";
+import { CustomSelect } from "./CustomSelect";
 
 type WorkspacePage =
   | "home"
@@ -1707,21 +1708,22 @@ function App() {
                 </form>
                 <div className="search-filter-row">
                   <label htmlFor="file-category-filter">File type</label>
-                  <select
+                  <CustomSelect
                     id="file-category-filter"
                     className="search-type-filter"
                     value={fileCategory}
-                    onChange={(event) => setFileCategory(event.target.value as FileCategory)}
-                  >
-                    <option value="ALL">All file types</option>
-                    <option value="IMAGES">Images</option>
-                    <option value="VIDEOS">Videos</option>
-                    <option value="AUDIO">Audio</option>
-                    <option value="DOCUMENTS">Documents</option>
-                    <option value="ARCHIVES">Archives</option>
-                    <option value="CODE">Code</option>
-                    <option value="OTHERS">Others</option>
-                  </select>
+                    onChange={(value) => setFileCategory(value as FileCategory)}
+                    options={[
+                      { value: "ALL", label: "All file types" },
+                      { value: "IMAGES", label: "Images" },
+                      { value: "VIDEOS", label: "Videos" },
+                      { value: "AUDIO", label: "Audio" },
+                      { value: "DOCUMENTS", label: "Documents" },
+                      { value: "ARCHIVES", label: "Archives" },
+                      { value: "CODE", label: "Code" },
+                      { value: "OTHERS", label: "Others" },
+                    ]}
+                  />
                   <small>Catalog updates automatically while Peer is running.</small>
                 </div>
                 {searchErrors.length > 0 && (
@@ -1945,26 +1947,22 @@ function App() {
                         disabled={backend.status !== "READY"}
                       />
                     </label>
-                    <label>
+                    <label htmlFor="recent-destinations">
                       Recent destinations
-                      <select
+                      <CustomSelect
+                        id="recent-destinations"
                         value=""
-                        onChange={(event) => {
-                          if (event.target.value === "") return;
-                          const selected = recentEndpoints[Number(event.target.value)];
-                          if (selected) {
-                            setRemoteHost(selected.host);
-                          }
+                        placeholder="Choose a previously connected device"
+                        onChange={(value) => {
+                          const selected = recentEndpoints[Number(value)];
+                          if (selected) setRemoteHost(selected.host);
                         }}
                         disabled={backend.status !== "READY" || recentEndpoints.length === 0}
-                      >
-                        <option value="">Choose a previously connected device</option>
-                        {recentEndpoints.map((endpoint, index) => (
-                          <option key={formatPeerEndpoint(endpoint.host, endpoint.port)} value={String(index)}>
-                            {formatPeerEndpoint(endpoint.host, endpoint.port)}
-                          </option>
-                        ))}
-                      </select>
+                        options={recentEndpoints.map((endpoint, index) => ({
+                          value: String(index),
+                          label: formatPeerEndpoint(endpoint.host, endpoint.port),
+                        }))}
+                      />
                     </label>
                     <label>
                       Peer port
@@ -2127,21 +2125,22 @@ function App() {
                 <div className="ice-mode-control">
                   <label className="field-full" htmlFor="ice-transport-policy">
                     ICE connection mode for new invites
-                    <select
+                    <CustomSelect
                       id="ice-transport-policy"
                       value={iceTransportPolicy}
-                      onChange={(event) =>
-                        setIceTransportPolicy(event.target.value as IceTransportPolicyMode)
+                      onChange={(value) =>
+                        setIceTransportPolicy(value as IceTransportPolicyMode)
                       }
                       disabled={
                         !!internetSession.current ||
                         !!busy["internet-create"] ||
                         !!busy["internet-join"]
                       }
-                    >
-                      <option value="all">Auto — allow direct and TURN paths</option>
-                      <option value="relay">Force TURN Relay — demo / testing</option>
-                    </select>
+                      options={[
+                        { value: "all", label: "Auto — allow direct and TURN paths" },
+                        { value: "relay", label: "Force TURN Relay — demo / testing" },
+                      ]}
+                    />
                   </label>
                   <p>
                     The selected mode is embedded in the invite code. The joining device automatically adopts
