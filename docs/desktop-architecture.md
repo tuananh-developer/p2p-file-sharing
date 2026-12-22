@@ -55,6 +55,8 @@ The renderer asks Rust to open a file inside the configured shared directory. Ru
 
 WebRTC itself remains renderer-side because the current transport uses Chromium's browser WebRTC APIs. This does not reintroduce Java or Electron.
 
+On transient ICE loss, the renderer attempts an ICE restart and recreates the ordered DataChannel if required. Before the sender resumes, both peers synchronize against the receiver's durable byte offset so retransmitted or stale chunks cannot shift the file stream. Transfer cards show live throughput and ETA based on acknowledged sender bytes or receiver-written bytes; the same path is used for Direct ICE and TURN relay.
+
 ## Security boundaries
 
 - Renderer code has no arbitrary filesystem or process access.
