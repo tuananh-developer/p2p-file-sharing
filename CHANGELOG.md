@@ -1,9 +1,12 @@
-## Unreleased — Rust + Tauri 2 migration
+## Unreleased — Rust + Tauri 3 CEF migration
 
-- Java P2P backend and Electron desktop runtime removed; Tauri 2 is the only desktop shell.
-- Ported the model, protocol, sharing, peer, TLS and LAN transfer core into the independent Rust `p2p-core` package.
-- Added Rust/Tauri native commands, LAN discovery, persistent transfer/upload history, resumable destination tracking and safe Internet file operations.
-- Retained React + TypeScript for the UI and browser WebRTC signaling/DataChannel; no JDK/JVM or Gradle build is required.
+- Replaced the Java/Electron desktop runtime and JSON Lines child-process bridge with a Tauri 3 + CEF desktop shell backed by Rust.
+- Ported domain models, protocol, sharing, peer networking, TLS identity/trust and LAN transfer orchestration into the independent Rust `p2p-core` package.
+- Added native Tauri commands, automatic IPv4 LAN peer discovery, persistent transfer/upload history, resumable LAN downloads and safe Internet receive operations.
+- Kept React + TypeScript for the UI and Chromium WebRTC signaling/DataChannel; JDK/JVM, Gradle and Electron are no longer runtime requirements.
+- Added automatic WebRTC ICE restart, DataChannel recovery and receiver-offset synchronization so interrupted Internet transfers can continue without re-sending already accepted bytes.
+- Added live transfer speed and ETA to LAN and Internet transfer views, including both Direct ICE and TURN relay sessions.
+
 
 # Changelog
 
