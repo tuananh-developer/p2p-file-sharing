@@ -17,6 +17,7 @@
 - Liệt kê, tìm kiếm file trong thư mục chia sẻ của peer.
 - Download một nguồn hoặc nhiều nguồn; chỉ ghép dữ liệu từ peer có cùng kích thước và SHA-256.
 - Range transfer, progress, upload cancellation, download cancellation, pause/resume.
+- Hiển thị tốc độ truyền và ETA theo tiến độ tải lên/tải xuống thực tế.
 - Lưu lịch sử truyền file và phục hồi các download đang dở sau khi khởi động lại.
 - Chặn traversal/symlink, không ghi đè file đích và xác minh SHA-256 trước khi publish.
 
@@ -26,6 +27,8 @@
 - Hỗ trợ ICE Auto và Force TURN Relay.
 - Hiển thị candidate route Direct ICE hoặc TURN relay.
 - WebRTC DataChannel truyền file theo chunk có ACK và backpressure.
+- Tự ICE-restart, tạo lại DataChannel và đồng bộ offset nhận để tiếp tục file khi kết nối bị gián đoạn tạm thời.
+- Hiển thị tốc độ và ETA trong phiên Internet; cùng cơ chế đo cho Direct ICE và TURN relay.
 - Xác minh safety code từ DTLS fingerprints trước khi bật truyền file.
 - Rust quản lý file handle, ghi nhận checkpoint nhận file, xác minh SHA-256 và publish an toàn.
 - WebRTC API và signaling client vẫn chạy trong React renderer/Chromium; không còn phụ thuộc Java hoặc Electron.
