@@ -1,0 +1,255 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+use super::TransferError;
+
+/// Owns a destination name and its adjacent partial file until finalization.
+pub struct DestinationReservation {
+    target_path: PathBuf,
+    part_path: PathBuf,
+    reservation_path: PathBuf,
+    expected_bytes: u64,
+    expected_sha256: String,
+    file: Option<File>,
+    finalized: bool,
+}
+
+impl DestinationReservation {
+    /// Reserve a new destination without overwriting an existing file.
+    pub fn create(
+        directory: &Path,
+        target_file_name: &str,
+        expected_bytes: u64,
+        expected_sha256: &str,
+    ) -> Result<Self, TransferError> {
+        Self::open(directory, target_file_name, expected_bytes, expected_sha256, false)
+    }
+
+    /// Reopen an existing partial file for a previously validated resume manifest.
+    pub fn resume(
+        directory: &Path,
+        target_file_name: &str,
+        expected_bytes: u64,
+        expected_sha256: &str,
+    ) -> Result<Self, TransferError> {
+        Self::open(directory, target_file_name, expected_bytes, expected_sha256, true)
+    }
+
+    fn open(
+        directory: &Path,
+        target_file_name: &str,
+        expected_bytes: u64,
+        expected_sha256: &str,
+        resume: bool,
+    ) -> Result<Self, TransferError> {
+        if !safe_name(target_file_name) || !valid_sha256(expected_sha256) {
+            return Err(TransferError::new("INVALID_ARGUMENT", "A safe target filename and SHA-256 are required."));
+        }
+        let metadata = fs::symlink_metadata(directory)
+            .map_err(|error| io_error("The destination directory is unavailable.", error))?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(TransferError::new("INVALID_DESTINATION", "The destination must be a real directory."));
+        }
+        let directory = fs::canonicalize(directory)
+            .map_err(|error| io_error("Could not resolve the destination directory.", error))?;
+        let target_path = directory.join(target_file_name);
+        let part_path = directory.join(format!("{target_file_name}.part"));
+        let reservation_path = directory.join(format!(".{target_file_name}.reserve"));
+
+        let reservation_file = OpenOptions::new().write(true).create_new(true).open(&reservation_path)
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    TransferError::new("DESTINATION_CONFLICT", "The destination is already reserved by another transfer.")
+                } else {
+                    io_error("Could not reserve the destination filename.", error)
+                }
+            })?;
+        drop(reservation_file);
+
+        let result = (|| {
+            if fs::symlink_metadata(&target_path).is_ok() {
+                return Err(TransferError::new("DESTINATION_CONFLICT", "The destination file already exists."));
+            }
+            let part_metadata = fs::symlink_metadata(&part_path);
+            let file = match (resume, part_metadata) {
+                (false, Err(error)) if error.kind() == io::ErrorKind::NotFound => {
+                    OpenOptions::new().read(true).write(true).create_new(true).open(&part_path)
+                        .map_err(|error| io_error("Could not create the partial download file.", error))?
+                }
+                (true, Ok(metadata)) if metadata.is_file() && !metadata.file_type().is_symlink()
+                    && metadata.len() <= expected_bytes => {
+                    OpenOptions::new().read(true).write(true).open(&part_path)
+                        .map_err(|error| io_error("Could not reopen the partial download file.", error))?
+                }
+                (false, Ok(_)) => return Err(TransferError::new("DESTINATION_CONFLICT", "A partial download already exists; resume it instead of overwriting it.")),
+                (true, Ok(_)) => return Err(TransferError::new("RESUME_METADATA_INVALID", "The partial download is not a valid regular file.")),
+                (_, Err(error)) => return Err(io_error("Could not access the partial download file.", error)),
+            };
+            Ok(file)
+        })();
+
+        match result {
+            Ok(file) => Ok(Self {
+                target_path, part_path, reservation_path, expected_bytes,
+                expected_sha256: expected_sha256.to_ascii_lowercase(), file: Some(file), finalized: false,
+            }),
+            Err(error) => {
+                let _ = fs::remove_file(&reservation_path);
+                Err(error)
+            }
+        }
+    }
+
+    pub fn part_path(&self) -> &Path { &self.part_path }
+    pub fn target_path(&self) -> &Path { &self.target_path }
+
+    /// Write one already-validated range at its absolute offset.
+    pub fn write_range(&mut self, offset: u64, bytes: &[u8]) -> Result<(), TransferError> {
+        let end = offset.checked_add(bytes.len() as u64)
+            .ok_or_else(|| TransferError::new("INVALID_RANGE", "The downloaded range exceeds the target file."))?;
+        if end > self.expected_bytes {
+            return Err(TransferError::new("INVALID_RANGE", "The downloaded range exceeds the target file."));
+        }
+        let file = self.file.as_mut()
+            .ok_or_else(|| TransferError::new("TRANSFER_INTERNAL", "The destination file is already closed."))?;
+        file.seek(SeekFrom::Start(offset))
+            .and_then(|_| file.write_all(bytes))
+            .map_err(|error| io_error("Could not write downloaded bytes.", error))
+    }
+
+    pub fn sync(&self) -> Result<(), TransferError> {
+        self.file.as_ref()
+            .ok_or_else(|| TransferError::new("TRANSFER_INTERNAL", "The destination file is already closed."))?
+            .sync_all()
+            .map_err(|error| io_error("Could not flush downloaded bytes to disk.", error))
+    }
+
+    /// Verify complete size and SHA-256, then publish atomically without replacement.
+    pub fn finalize(mut self) -> Result<PathBuf, TransferError> {
+        self.sync()?;
+        let file = self.file.as_mut()
+            .ok_or_else(|| TransferError::new("TRANSFER_INTERNAL", "The destination file is already closed."))?;
+        let metadata = file.metadata().map_err(|error| io_error("Could not inspect the partial download.", error))?;
+        if metadata.len() != self.expected_bytes {
+            return Err(TransferError::new("FILE_SIZE_MISMATCH", "The downloaded file size does not match the source."));
+        }
+        file.seek(SeekFrom::Start(0)).map_err(|error| io_error("Could not rewind the partial download.", error))?;
+        let mut digest = Sha256::new();
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            let count = file.read(&mut buffer).map_err(|error| io_error("Could not verify the downloaded file.", error))?;
+            if count == 0 { break; }
+            digest.update(&buffer[..count]);
+        }
+        if hex::encode(digest.finalize()) != self.expected_sha256 {
+            return Err(TransferError::new("FILE_HASH_MISMATCH", "The downloaded file failed SHA-256 verification."));
+        }
+        // Close the handle before unlinking the partial path (required on Windows).
+        drop(self.file.take());
+        // hard_link is an atomic create-if-absent operation on the same filesystem.
+        fs::hard_link(&self.part_path, &self.target_path).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                TransferError::new("DESTINATION_CONFLICT", "The destination appeared before finalization; it was not overwritten.")
+            } else {
+                io_error("Could not publish the verified download.", error)
+            }
+        })?;
+        // Publication is already committed. Cleanup failures must not report
+        // a failed download after the verified target became visible.
+        self.finalized = true;
+        let _ = fs::remove_file(&self.part_path);
+        let _ = fs::remove_file(&self.reservation_path);
+        Ok(self.target_path.clone())
+    }
+}
+
+impl Drop for DestinationReservation {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.reservation_path);
+        if !self.finalized {
+            // Keep the partial file: it is the input to resumable-download recovery.
+            if let Some(file) = self.file.as_mut() {
+                let _ = file.flush();
+            }
+        }
+    }
+}
+
+fn safe_name(name: &str) -> bool {
+    !name.trim().is_empty() && name != "." && name != ".." && !name.contains("..")
+        && !name.contains('/') && !name.contains('\\')
+        && !name.chars().any(char::is_control)
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn io_error(message: &str, error: io::Error) -> TransferError {
+    TransferError::with_cause("FILE_IO_ERROR", message, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir() -> PathBuf {
+        let id = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("p2p-transfer-destination-{id}"));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn writes_and_finalizes_only_after_full_hash_verification() {
+        let directory = temp_dir();
+        let bytes = b"destination writer contract";
+        let hash = hex::encode(Sha256::digest(bytes));
+        let mut target = DestinationReservation::create(&directory, "result.bin", bytes.len() as u64, &hash).unwrap();
+        target.write_range(10, &bytes[10..]).unwrap();
+        target.write_range(0, &bytes[..10]).unwrap();
+        let path = target.finalize().unwrap();
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        assert!(!directory.join("result.bin.part").exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn refuses_to_overwrite_existing_destination() {
+        let directory = temp_dir();
+        fs::write(directory.join("result.bin"), b"keep").unwrap();
+        let error = DestinationReservation::create(&directory, "result.bin", 4, &hex::encode(Sha256::digest(b"data"))).err().unwrap();
+        assert_eq!(error.code(), "DESTINATION_CONFLICT");
+        assert_eq!(fs::read(directory.join("result.bin")).unwrap(), b"keep");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn hash_mismatch_never_publishes_partial_file() {
+        let directory = temp_dir();
+        let mut target = DestinationReservation::create(&directory, "result.bin", 4, &hex::encode(Sha256::digest(b"good"))).unwrap();
+        target.write_range(0, b"evil").unwrap();
+        let error = target.finalize().err().unwrap();
+        assert_eq!(error.code(), "FILE_HASH_MISMATCH");
+        assert!(!directory.join("result.bin").exists());
+        assert!(directory.join("result.bin.part").exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn rejects_symlink_destination_directory() {
+        let directory = temp_dir();
+        let link = directory.with_extension("link");
+        #[cfg(unix)] std::os::unix::fs::symlink(&directory, &link).unwrap();
+        #[cfg(unix)] {
+            let error = DestinationReservation::create(&link, "result.bin", 0, &hex::encode(Sha256::digest([]))).err().unwrap();
+            assert_eq!(error.code(), "INVALID_DESTINATION");
+            fs::remove_file(link).unwrap();
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+}

@@ -22,7 +22,7 @@ import type {
   UploadTransferSnapshot,
   ResumableDownloadSnapshot,
   SecuritySnapshot,
-} from "../../electron/shared/contracts";
+} from "../shared/contracts";
 import {
   InternetPeerSession,
   type InternetIncomingFileOffer,
@@ -30,6 +30,13 @@ import {
   type InternetTransferProgress,
   type IceTransportPolicyMode,
 } from "./internetPeer";
+import { CustomSelect } from "./CustomSelect";
+import {
+  TransferRateTracker,
+  formatTransferEta,
+  formatTransferSpeed,
+  type TransferRateEstimate,
+} from "./transferMetrics";
 
 type WorkspacePage =
   | "home"
@@ -89,12 +96,15 @@ function loadInternetTransferHistory(): InternetTransferRecord[] {
         Number.isSafeInteger(item.transferredBytes) &&
         Number.isSafeInteger(item.totalBytes) &&
         typeof item.status === "string" &&
-        ["OFFERED", "TRANSFERRING", "COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED"].includes(item.status) &&
+        ["OFFERED", "TRANSFERRING", "RECONNECTING", "COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED"].includes(item.status) &&
         typeof item.detail === "string"
       )
       .slice(0, MAX_INTERNET_TRANSFER_HISTORY)
       .map((item) => {
-        const interrupted = item.status === "OFFERED" || item.status === "TRANSFERRING";
+        const interrupted =
+          item.status === "OFFERED" ||
+          item.status === "TRANSFERRING" ||
+          item.status === "RECONNECTING";
         return {
           recordId: item.recordId as string,
           transferId: item.transferId as string,
@@ -157,6 +167,7 @@ function mergeInternetTransferHistory(
 function App() {
   const [backend, setBackend] = useState<BackendStatusSnapshot>({
     status: "STARTING",
+    runtime: "TAURI_IN_PROCESS",
   });
   const [activePage, setActivePage] = useState<WorkspacePage>("home");
   const [fileLayout, setFileLayout] = useState<"list" | "grid">("list");
@@ -168,6 +179,7 @@ function App() {
   );
   const [localFiles, setLocalFiles] = useState<SharedFileSnapshot[]>([]);
   const [keyword, setKeyword] = useState("");
+  const [fileCategory, setFileCategory] = useState<FileCategory>("ALL");
   const [searchResults, setSearchResults] = useState<RemoteFileSearchResult[]>(
     [],
   );
@@ -183,13 +195,13 @@ function App() {
   >([]);
   const [activities, setActivities] = useState<ActivityItem[]>([]);
   const [security, setSecurity] = useState<SecuritySnapshot | null>(null);
-  const [trustedFingerprintInput, setTrustedFingerprintInput] = useState("");
   const [bindAddress, setBindAddress] = useState("0.0.0.0");
   const [remoteHost, setRemoteHost] = useState("");
   const [recentEndpoints, setRecentEndpoints] = useState<RecentPeerEndpoint[]>(
     loadRecentPeerEndpoints,
   );
   const [busy, setBusy] = useState<Record<string, boolean>>({});
+  const autoScanInFlight = useRef(false);
   const [notice, setNotice] = useState<{
     kind: "success" | "error" | "info";
     message: string;
@@ -217,6 +229,37 @@ function App() {
   const [internetTransfers, setInternetTransfers] = useState<InternetTransferRecord[]>(
     loadInternetTransferHistory,
   );
+  const [transferRates, setTransferRates] = useState<Record<string, TransferRateEstimate>>({});
+  const transferRateTracker = useRef(new TransferRateTracker());
+  const updateTransferRate = useCallback((
+    key: string,
+    transferredBytes: unknown,
+    totalBytes: unknown,
+    status: unknown,
+  ) => {
+    if (
+      typeof transferredBytes !== "number" ||
+      typeof totalBytes !== "number" ||
+      typeof status !== "string"
+    ) {
+      return;
+    }
+    const estimate = transferRateTracker.current.update(
+      key,
+      transferredBytes,
+      totalBytes,
+      status,
+    );
+    setTransferRates((current) => {
+      if (["COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED", "PAUSED"].includes(status)) {
+        if (!(key in current)) return current;
+        const next = { ...current };
+        delete next[key];
+        return next;
+      }
+      return { ...current, [key]: estimate };
+    });
+  }, []);
   const internetSession = useRef<InternetPeerSession | null>(null);
 
   const internetHistoryPersistRef = useRef<{
@@ -339,49 +382,6 @@ function App() {
     const handleEvent = (event: BackendEvent) => {
       const data = event.data;
       switch (event.event) {
-        case "backendProcessStatusChanged": {
-          const status = data.status;
-          if (
-            status === "READY" ||
-            status === "FAILED" ||
-            status === "STOPPED" ||
-            status === "STARTING"
-          ) {
-            setBackend({
-              status,
-              error: typeof data.error === "string" ? data.error : undefined,
-            });
-            if (status === "READY") {
-              void refreshAll().catch((error: unknown) =>
-                addActivity(errorMessage(error), "ERROR"),
-              );
-            } else {
-              setPeer(null);
-              setPeers([]);
-              setDiscoveredPeers([]);
-              setDirectory(null);
-              setLocalFiles([]);
-              setTransfers([]);
-            }
-          }
-          break;
-        }
-        case "backendProcessError":
-          setBackend({
-            status: "FAILED",
-            error:
-              typeof data.message === "string"
-                ? data.message
-                : "Java backend process failed.",
-          });
-          setPeer(null);
-          setPeers([]);
-          setDiscoveredPeers([]);
-          setDirectory(null);
-          setLocalFiles([]);
-          setTransfers([]);
-          addActivity("Java backend process failed.", "ERROR");
-          break;
         case "backendStatusChanged":
           if (data.status === "READY") {
             void refreshAll().catch((error: unknown) =>
@@ -430,15 +430,39 @@ function App() {
           break;
         }
         case "transferProgress":
+          updateTransferRate(
+            "download:" + String(data.taskId ?? ""),
+            data.receivedBytes,
+            data.totalBytes,
+            "TRANSFERRING",
+          );
           setTransfers((current) => mergeTransferProgress(current, data));
           break;
         case "transferStatusChanged":
+          updateTransferRate(
+            "download:" + String(data.taskId ?? ""),
+            data.receivedBytes,
+            data.totalBytes,
+            data.status,
+          );
           setTransfers((current) => mergeTransferSnapshot(current, data));
           break;
         case "uploadTransferStatusChanged":
+          updateTransferRate(
+            "upload:" + String(data.transferId ?? "") + ":" + String(data.peerId ?? ""),
+            data.sentBytes,
+            data.totalBytes,
+            data.status,
+          );
           setUploadTransfers((current) => mergeUploadTransferSnapshot(current, data));
           break;
         case "uploadTransferProgress":
+          updateTransferRate(
+            "upload:" + String(data.transferId ?? "") + ":" + String(data.peerId ?? ""),
+            data.sentBytes,
+            data.totalBytes,
+            "TRANSFERRING",
+          );
           setUploadTransfers((current) => mergeUploadTransferProgress(current, data));
           break;
         case "activityLogged":
@@ -451,21 +475,6 @@ function App() {
             typeof data.id === "string" ? data.id : undefined,
             typeof data.category === "string" ? data.category : "APPLICATION",
           );
-          break;
-        case "backendProcessExited":
-          if (data.expected !== true) {
-            setBackend({
-              status: "FAILED",
-              error: "Java backend exited unexpectedly.",
-            });
-            setPeer(null);
-            setPeers([]);
-            setDiscoveredPeers([]);
-            setDirectory(null);
-            setLocalFiles([]);
-            setTransfers([]);
-            addActivity("Java backend exited unexpectedly.", "ERROR");
-          }
           break;
         default:
           break;
@@ -483,12 +492,96 @@ function App() {
       active = false;
       unsubscribe();
     };
-  }, [addActivity, refreshAll]);
+  }, [addActivity, refreshAll, updateTransferRate]);
+
+  // Keep the local shared-file catalog fresh while the app is open.
+  // This updates the Internet send list without touching the active WebRTC session.
+  useEffect(() => {
+    if (backend.status !== "READY" || !directory?.configured) return;
+
+    let active = true;
+    let refreshInFlight = false;
+
+    const refreshSharedFiles = async () => {
+      if (!active || refreshInFlight) return;
+      refreshInFlight = true;
+      try {
+        const nextFiles = await window.p2p.share.listLocalFiles();
+        if (!active) return;
+        setLocalFiles((current) => {
+          const unchanged =
+            current.length === nextFiles.length &&
+            current.every((file, index) =>
+              file.fileName === nextFiles[index]?.fileName &&
+              file.size === nextFiles[index]?.size
+            );
+          return unchanged ? current : nextFiles;
+        });
+      } catch {
+        // Keep the last successful list during temporary filesystem errors.
+      } finally {
+        refreshInFlight = false;
+      }
+    };
+
+    void refreshSharedFiles();
+    const timer = window.setInterval(() => void refreshSharedFiles(), 3_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [backend.status, directory?.configured]);
 
   const connectedPeers = useMemo(
     () => peers.filter((item) => item.status === "CONNECTED"),
     [peers],
   );
+
+  const visibleSearchResults = useMemo(() => {
+    const query = keyword.trim().toLocaleLowerCase();
+    return searchResults.filter((file) => {
+      const matchesName = !query || file.fileName.toLocaleLowerCase().includes(query);
+      const matchesType = fileCategory === "ALL" || getFileCategory(file.fileName) === fileCategory;
+      return matchesName && matchesType;
+    });
+  }, [searchResults, keyword, fileCategory]);
+
+  // Keep a live remote catalog while the local peer is running. The backend
+  // discovers peers, authenticates them, and refreshes their shared-file lists.
+  useEffect(() => {
+    if (peer?.status !== "RUNNING") {
+      setSearchResults([]);
+      setSearchErrors([]);
+      return;
+    }
+
+    let active = true;
+    const scan = async () => {
+      if (!active || autoScanInFlight.current || busy["file-search"]) return;
+      autoScanInFlight.current = true;
+      try {
+        const [catalog, activePeers] = await Promise.all([
+          window.p2p.files.search(""),
+          window.p2p.peer.list(),
+        ]);
+        if (!active) return;
+        setSearchResults(catalog.results);
+        setSearchErrors(catalog.errors);
+        setPeers(activePeers);
+      } catch (error) {
+        if (active) addActivity("Automatic shared-file scan failed: " + errorMessage(error), "WARNING");
+      } finally {
+        autoScanInFlight.current = false;
+      }
+    };
+
+    void scan();
+    const timer = window.setInterval(() => void scan(), 10_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [peer?.status, busy["file-search"], addActivity]);
 
   const runAction = useCallback(
     async (key: string, action: () => Promise<void>) => {
@@ -544,35 +637,49 @@ function App() {
     });
   };
 
-  const handleTrustFingerprint = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const fingerprint = trustedFingerprintInput.trim();
-    if (!fingerprint) {
-      setNotice({
-        kind: "error",
-        message: "Enter the other device's SHA-256 certificate fingerprint.",
-      });
-      return;
-    }
-    void runAction("security-trust", async () => {
-      const snapshot = await window.p2p.security.trustPeer(fingerprint);
+  const handleBlockPeer = (peerId: string) => {
+    const device = peers.find((item) => item.peerId === peerId);
+    const label = device?.deviceName || peerId;
+    if (!window.confirm(
+      `Block ${label}? This disconnects the device and rejects this Peer ID until you restore it.`,
+    )) return;
+
+    void runAction("security-block-" + peerId, async () => {
+      const snapshot = await window.p2p.security.revokePeer(peerId);
       setSecurity(snapshot);
-      setTrustedFingerprintInput("");
+      setPeers(await window.p2p.peer.list());
       setNotice({
-        kind: "success",
-        message: "Peer fingerprint added to the local trust list.",
+        kind: "info",
+        message: "Device blocked. Its connection was closed and this Peer ID will be rejected until restored.",
       });
     });
   };
 
-  const handleUntrustFingerprint = (fingerprint: string) => {
-    void runAction("security-untrust-" + fingerprint, async () => {
-      const snapshot = await window.p2p.security.untrustPeer(fingerprint);
+  const handleForgetPeer = (peerId: string) => {
+    const device = peers.find((item) => item.peerId === peerId);
+    const label = device?.deviceName || peerId;
+    if (!window.confirm(
+      `Forget ${label}? This disconnects it and removes the saved public-key pin, but does not block it.`,
+    )) return;
+
+    void runAction("security-forget-" + peerId, async () => {
+      const snapshot = await window.p2p.security.forgetPeer(peerId);
+      setSecurity(snapshot);
+      setPeers(await window.p2p.peer.list());
+      setNotice({
+        kind: "success",
+        message: "Device forgotten. It is not blocked; its next connection will be treated as a first-use TOFU connection.",
+      });
+    });
+  };
+
+  const handleRestorePeer = (peerId: string) => {
+    void runAction("security-restore-" + peerId, async () => {
+      const snapshot = await window.p2p.security.restorePeer(peerId);
       setSecurity(snapshot);
       setNotice({
-        kind: "info",
-        message:
-          "Peer fingerprint removed. Future TLS connections from that identity will be rejected.",
+        kind: "success",
+        message: "Device unblocked. Its identity will be checked and pinned again on the next successful connection.",
       });
     });
   };
@@ -712,16 +819,24 @@ function App() {
   const handleSearch = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     void runAction("file-search", async () => {
-      const result = await window.p2p.files.search(keyword);
+      const result = await window.p2p.files.search("");
+      const activePeers = await window.p2p.peer.list();
+      setPeers(activePeers);
       setSearchResults(result.results);
       setSearchErrors(result.errors);
+      const authenticatedPeerCount = activePeers.filter(
+        (item) => item.status === "CONNECTED",
+      ).length;
       setNotice({
-        kind: "success",
+        kind: result.errors.length > 0 ? "info" : "success",
         message:
           result.results.length +
-          " file result(s) from " +
-          new Set(result.results.map((item) => item.peerId)).size +
-          " peer(s).",
+          " shared file(s) indexed from " +
+          authenticatedPeerCount +
+          " authenticated peer(s)." +
+          (result.errors.length > 0
+            ? " " + result.errors.length + " discovered peer(s) could not be queried."
+            : ""),
       });
     });
   };
@@ -854,22 +969,23 @@ function App() {
     });
   };
 
-  const handleRestartBackend = () => {
-    void runAction("backend-restart", async () => {
-      const status = await window.p2p.backend.restart();
+  const handleCheckBackend = () => {
+    void runAction("backend-check", async () => {
+      const status = await window.p2p.backend.getStatus();
       setBackend(status);
       if (status.status !== "READY") {
-        throw new Error(status.error ?? "Java backend did not become ready.");
+        throw new Error(status.error ?? "Rust Core is not ready.");
       }
       await refreshAll();
-      setNotice({ kind: "success", message: "Java backend is ready." });
+      setNotice({ kind: "success", message: "Rust Core is ready." });
     });
   };
 
   const createInternetSession = (): InternetPeerSession => {
     if (!peer?.peerId) {
+      const backendLabel = backend.runtime === "TAURI_IN_PROCESS" ? "Rust Core" : "Rust Core";
       throw new Error(
-        "The local peer identity is not available. Check that the Java backend is ready.",
+        "The local peer identity is not available. Check that the " + backendLabel + " is ready.",
       );
     }
     if (internetSession.current) {
@@ -904,6 +1020,12 @@ function App() {
         onProgress: (progress) => {
           setInternetProgress(progress);
           if (progress) {
+            updateTransferRate(
+              "internet:" + progress.transferId + ":" + progress.direction,
+              progress.transferredBytes,
+              progress.totalBytes,
+              progress.status,
+            );
             setInternetTransfers((current) =>
               mergeInternetTransferHistory(current, progress),
             );
@@ -1070,9 +1192,9 @@ function App() {
           <input
             value={keyword}
             onChange={(event) => setKeyword(event.target.value)}
-            placeholder="Search across connected devices…"
-            aria-label="Search files on connected devices"
-            disabled={backend.status !== "READY"}
+            placeholder="Search across discovered LAN devices…"
+            aria-label="Search files on discovered LAN devices"
+            disabled={backend.status !== "READY" || peer?.status !== "RUNNING"}
           />
           {keyword && (
             <button
@@ -1215,18 +1337,18 @@ function App() {
                 <strong>
                   {backend.status === "STARTING"
                     ? "Starting your desktop engine"
-                    : "Java Core is unavailable"}
+                    : "Rust Core is unavailable"}
                 </strong>
                 <p>
                   {backend.error ??
-                    "Waiting for the local Java service to become ready."}
+                    "Waiting for the native Rust service to become ready."}
                 </p>
               </div>
               {backend.status === "FAILED" && (
                 <button
                   className="button primary"
-                  onClick={handleRestartBackend}
-                  disabled={!!busy["backend-restart"]}
+                  onClick={handleCheckBackend}
+                  disabled={!!busy["backend-check"]}
                 >
                   Try again
                 </button>
@@ -1666,10 +1788,10 @@ function App() {
                 <div className="surface-heading">
                   <div>
                     <h2>Find files on your network</h2>
-                    <p>Search connected peers for a file by name.</p>
+                    <p>Search all devices discovered on your LAN. Leave the field empty to list every shared file.</p>
                   </div>
                   <span className="count-chip">
-                    {searchResults.length} results
+                    {visibleSearchResults.length} results
                   </span>
                 </div>
                 <form className="search-in-page" onSubmit={handleSearch}>
@@ -1677,7 +1799,7 @@ function App() {
                   <input
                     value={keyword}
                     onChange={(event) => setKeyword(event.target.value)}
-                    placeholder="Try a file name, for example report.pdf"
+                    placeholder="Enter a file name or leave empty to list all shared files"
                     disabled={backend.status !== "READY"}
                   />
                   <button
@@ -1685,23 +1807,43 @@ function App() {
                     type="submit"
                     disabled={
                       backend.status !== "READY" ||
-                      connectedPeers.length === 0 ||
+                      peer?.status !== "RUNNING" ||
                       !!busy["file-search"]
                     }
                   >
                     {busy["file-search"] ? "Searching…" : "Search devices"}
                   </button>
                 </form>
+                <div className="search-filter-row">
+                  <label htmlFor="file-category-filter">File type</label>
+                  <CustomSelect
+                    id="file-category-filter"
+                    className="search-type-filter"
+                    value={fileCategory}
+                    onChange={(value) => setFileCategory(value as FileCategory)}
+                    options={[
+                      { value: "ALL", label: "All file types" },
+                      { value: "IMAGES", label: "Images" },
+                      { value: "VIDEOS", label: "Videos" },
+                      { value: "AUDIO", label: "Audio" },
+                      { value: "DOCUMENTS", label: "Documents" },
+                      { value: "ARCHIVES", label: "Archives" },
+                      { value: "CODE", label: "Code" },
+                      { value: "OTHERS", label: "Others" },
+                    ]}
+                  />
+                  <small>Catalog updates automatically while Peer is running.</small>
+                </div>
                 {searchErrors.length > 0 && (
                   <div className="inline-warning">
                     {searchErrors.length} peer(s) could not be refreshed.
                     Available results are still shown.
                   </div>
                 )}
-                {connectedPeers.length === 0 && (
+                {connectedPeers.length === 0 && discoveredPeers.length === 0 && (
                   <div className="empty-line">
                     <Icon name="monitor" />
-                    Connect to a device before searching its files.
+                    No LAN devices discovered yet. Start Peer on the other devices and keep them on the same network.
                     <button
                       className="text-link"
                       onClick={() => setActivePage("devices")}
@@ -1710,11 +1852,13 @@ function App() {
                     </button>
                   </div>
                 )}
-                {searchResults.length === 0 ? (
+                {visibleSearchResults.length === 0 ? (
                   <Empty
                     icon="search"
-                    title="No files to show yet"
-                    detail="Search connected devices to see files available for download."
+                    title={searchResults.length > 0 ? "No matching files" : "Scanning shared files"}
+                    detail={searchResults.length > 0
+                      ? "Try another name or file type."
+                      : "MESH automatically scans shared folders on authenticated devices. Results will appear here."}
                   />
                 ) : (
                   <div className="remote-table">
@@ -1724,7 +1868,7 @@ function App() {
                       <span>Size</span>
                       <span>Actions</span>
                     </div>
-                    {searchResults.map((file) => (
+                    {visibleSearchResults.map((file) => (
                       <div
                         className="table-row"
                         key={file.peerId + ":" + file.fileName}
@@ -1812,7 +1956,7 @@ function App() {
                       />
                     </label>
                     <small className="hint">
-                      Every installation uses the same fixed TCP port {DEFAULT_P2P_LISTENING_PORT}. The default 0.0.0.0 bind listens on all local IPv4 interfaces; only devices with trusted TLS fingerprints can connect.
+                      Every installation uses the same fixed TCP port {DEFAULT_P2P_LISTENING_PORT}. The default 0.0.0.0 bind listens on all local IPv4 interfaces; TLS peer sessions are authenticated against pinned public keys.
                     </small>
                     <div className="row-actions">
                       <button
@@ -1911,26 +2055,22 @@ function App() {
                         disabled={backend.status !== "READY"}
                       />
                     </label>
-                    <label>
+                    <label htmlFor="recent-destinations">
                       Recent destinations
-                      <select
+                      <CustomSelect
+                        id="recent-destinations"
                         value=""
-                        onChange={(event) => {
-                          if (event.target.value === "") return;
-                          const selected = recentEndpoints[Number(event.target.value)];
-                          if (selected) {
-                            setRemoteHost(selected.host);
-                          }
+                        placeholder="Choose a previously connected device"
+                        onChange={(value) => {
+                          const selected = recentEndpoints[Number(value)];
+                          if (selected) setRemoteHost(selected.host);
                         }}
                         disabled={backend.status !== "READY" || recentEndpoints.length === 0}
-                      >
-                        <option value="">Choose a previously connected device</option>
-                        {recentEndpoints.map((endpoint, index) => (
-                          <option key={formatPeerEndpoint(endpoint.host, endpoint.port)} value={String(index)}>
-                            {formatPeerEndpoint(endpoint.host, endpoint.port)}
-                          </option>
-                        ))}
-                      </select>
+                        options={recentEndpoints.map((endpoint, index) => ({
+                          value: String(index),
+                          label: formatPeerEndpoint(endpoint.host, endpoint.port),
+                        }))}
+                      />
                     </label>
                     <label>
                       Peer port
@@ -2029,7 +2169,7 @@ function App() {
                 )}
                 <small className="hint">
                   Discovery only finds a device endpoint; it does not authenticate the peer.
-                  TLS certificate fingerprint verification is still required before a trusted connection.
+                  MESH verifies the certificate's public key against the peer's stable ID and pins it after the first successful handshake.
                   Manual IP connection remains available below.
                 </small>
               </section>
@@ -2037,7 +2177,7 @@ function App() {
                 <div className="surface-heading">
                   <div>
                     <h2>Connected devices</h2>
-                    <p>Peers currently known to this device.</p>
+                    <p>Authenticated peers with their device name, IP address, TCP port and Peer ID.</p>
                   </div>
                   <button
                     className="button secondary small"
@@ -2093,21 +2233,22 @@ function App() {
                 <div className="ice-mode-control">
                   <label className="field-full" htmlFor="ice-transport-policy">
                     ICE connection mode for new invites
-                    <select
+                    <CustomSelect
                       id="ice-transport-policy"
                       value={iceTransportPolicy}
-                      onChange={(event) =>
-                        setIceTransportPolicy(event.target.value as IceTransportPolicyMode)
+                      onChange={(value) =>
+                        setIceTransportPolicy(value as IceTransportPolicyMode)
                       }
                       disabled={
                         !!internetSession.current ||
                         !!busy["internet-create"] ||
                         !!busy["internet-join"]
                       }
-                    >
-                      <option value="all">Auto — allow direct and TURN paths</option>
-                      <option value="relay">Force TURN Relay — demo / testing</option>
-                    </select>
+                      options={[
+                        { value: "all", label: "Auto — allow direct and TURN paths" },
+                        { value: "relay", label: "Force TURN Relay — demo / testing" },
+                      ]}
+                    />
                   </label>
                   <p>
                     The selected mode is embedded in the invite code. The joining device automatically adopts
@@ -2289,7 +2430,8 @@ function App() {
                               !!busy["internet-send-" + file.fileName] ||
                               (!!internetProgress &&
                                 (internetProgress.status === "OFFERED" ||
-                                  internetProgress.status === "TRANSFERRING"))
+                                  internetProgress.status === "TRANSFERRING" ||
+                                  internetProgress.status === "RECONNECTING"))
                             }
                           >
                             Send file
@@ -2336,6 +2478,7 @@ function App() {
                 {internetProgress && (
                   <TransferProgressCard
                     progress={internetProgress}
+                    rate={transferRates["internet:" + internetProgress.transferId + ":" + internetProgress.direction]}
                     onCancel={handleCancelInternetTransfer}
                   />
                 )}
@@ -2479,6 +2622,10 @@ function App() {
                                 style={{ width: displayPercent.toFixed(1) + "%" }}
                               />
                             </div>
+                            <TransferRateMeta
+                              estimate={transferRates["download:" + transfer.taskId]}
+                              status={resumable ? "PAUSED" : transfer.status}
+                            />
                             <div className="transfer-meta">
                               <span>
                                 {formatBytes(resumable?.receivedBytes ?? transfer.receivedBytes)} of{" "}
@@ -2580,6 +2727,7 @@ function App() {
                       <UploadTransferCard
                         key={upload.transferId + ":" + upload.peerId}
                         upload={upload}
+                        rate={transferRates["upload:" + upload.transferId + ":" + upload.peerId]}
                         onCancel={() => handleCancelUpload(upload)}
                         cancelDisabled={!!busy["upload-cancel-" + upload.transferId]}
                       />
@@ -2613,6 +2761,7 @@ function App() {
                       <TransferProgressCard
                         key={transfer.recordId}
                         progress={transfer}
+                        rate={transferRates["internet:" + transfer.transferId + ":" + transfer.direction]}
                         onCancel={handleCancelInternetTransfer}
                       />
                     ))}
@@ -2685,8 +2834,8 @@ function App() {
                 <div>
                   <b>Your connections are protected</b>
                   <p>
-                    LAN peer sessions use TLS 1.3 mutual authentication. Only
-                    fingerprints you explicitly trust can connect.
+                    LAN peer sessions use TLS 1.3 mutual authentication and
+                    persistent public-key identity pins.
                   </p>
                 </div>
                 <span>TLS 1.3</span>
@@ -2696,7 +2845,7 @@ function App() {
                   <div>
                     <h2>This device identity</h2>
                     <p>
-                      Share this fingerprint over a separate trusted channel.
+                      Stable Peer ID derived from this installation's public key.
                     </p>
                   </div>
                   <span className="count-chip">
@@ -2704,14 +2853,13 @@ function App() {
                   </span>
                 </div>
                 <div className="fingerprint-box">
-                  <small>SHA-256 certificate fingerprint</small>
-                  <code>
-                    {security?.localFingerprint ?? "Loading local identity…"}
-                  </code>
+                  <small>Local Peer ID</small>
+                  <code>{security?.localPeerId ?? "Loading local identity…"}</code>
                 </div>
                 <p className="hint">
-                  Never trust a fingerprint received only through the same
-                  connection you are trying to authenticate.
+                  MESH pins each peer's public key on first successful connection (TOFU).
+                  This detects identity changes on later connections, but cannot prevent
+                  impersonation during the very first connection.
                 </p>
               </section>
               <section className="surface">
@@ -2719,50 +2867,89 @@ function App() {
                   <div>
                     <h2>Trusted devices</h2>
                     <p>
-                      Fingerprints that are allowed to authenticate to this
-                      device.
+                      Saved public-key pins. Disconnect keeps trust, Forget removes the pin,
+                      and Block rejects the Peer ID until you restore it.
                     </p>
                   </div>
                   <span className="count-chip">
-                    {security?.trustedFingerprints.length ?? 0} trusted
+                    {security?.trustedPeerIds.length ?? 0} trusted
                   </span>
                 </div>
-                <form className="trust-form" onSubmit={handleTrustFingerprint}>
-                  <label>
-                    Device fingerprint
-                    <input
-                      value={trustedFingerprintInput}
-                      onChange={(event) =>
-                        setTrustedFingerprintInput(event.target.value)
-                      }
-                      placeholder="AA:BB:CC:… (64 hexadecimal characters)"
-                      disabled={backend.status !== "READY"}
-                      autoComplete="off"
-                      spellCheck={false}
-                    />
-                  </label>
-                  <button
-                    className="button primary"
-                    type="submit"
-                    disabled={
-                      backend.status !== "READY" || !!busy["security-trust"]
-                    }
-                  >
-                    {busy["security-trust"] ? "Adding…" : "Trust device"}
-                  </button>
-                </form>
-                {security?.trustedFingerprints.length ? (
+                {security?.trustedPeerIds.length ? (
                   <div className="trusted-list">
-                    {security.trustedFingerprints.map((fingerprint) => (
-                      <div className="trusted-row" key={fingerprint}>
-                        <Icon name="monitor" />
-                        <code>{fingerprint}</code>
+                    {security.trustedPeerIds.map((peerId) => {
+                      const device = peers.find((item) => item.peerId === peerId);
+                      const isConnected = device?.status === "CONNECTED";
+                      return (
+                        <div className="trusted-row" key={peerId}>
+                          <Icon name="monitor" />
+                          <div className="trusted-device-meta">
+                            <b>{device?.deviceName || "Saved device"}</b>
+                            <small>
+                              {device
+                                ? `${device.host}:${device.port} · ${device.status}`
+                                : "Not currently connected"}
+                            </small>
+                            <code>{peerId}</code>
+                          </div>
+                          <div className="trusted-actions">
+                            {isConnected && (
+                              <button
+                                className="button secondary small"
+                                onClick={() => handleDisconnect(peerId)}
+                                disabled={!!busy["peer-disconnect-" + peerId]}
+                              >
+                                {busy["peer-disconnect-" + peerId] ? "Disconnecting…" : "Disconnect"}
+                              </button>
+                            )}
+                            <button
+                              className="button secondary small"
+                              onClick={() => handleForgetPeer(peerId)}
+                              disabled={!!busy["security-forget-" + peerId]}
+                            >
+                              {busy["security-forget-" + peerId] ? "Forgetting…" : "Forget"}
+                            </button>
+                            <button
+                              className="button secondary small"
+                              onClick={() => handleBlockPeer(peerId)}
+                              disabled={!!busy["security-block-" + peerId]}
+                            >
+                              {busy["security-block-" + peerId] ? "Blocking…" : "Block"}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="empty-line">
+                    <Icon name="shield" />
+                    No trusted devices have connected yet.
+                  </div>
+                )}
+              </section>
+              <section className="surface">
+                <div className="surface-heading">
+                  <div>
+                    <h2>Blocked devices</h2>
+                    <p>These Peer IDs are rejected until you explicitly restore them.</p>
+                  </div>
+                  <span className="count-chip">
+                    {security?.revokedPeerIds.length ?? 0} blocked
+                  </span>
+                </div>
+                {security?.revokedPeerIds.length ? (
+                  <div className="trusted-list">
+                    {security.revokedPeerIds.map((peerId) => (
+                      <div className="trusted-row" key={peerId}>
+                        <Icon name="alert" />
+                        <code>{peerId}</code>
                         <button
                           className="button secondary small"
-                          onClick={() => handleUntrustFingerprint(fingerprint)}
-                          disabled={!!busy["security-untrust-" + fingerprint]}
+                          onClick={() => handleRestorePeer(peerId)}
+                          disabled={!!busy["security-restore-" + peerId]}
                         >
-                          Revoke
+                          {busy["security-restore-" + peerId] ? "Restoring…" : "Restore"}
                         </button>
                       </div>
                     ))}
@@ -2770,7 +2957,7 @@ function App() {
                 ) : (
                   <div className="empty-line">
                     <Icon name="shield" />
-                    No trusted devices have been added.
+                    No blocked devices.
                   </div>
                 )}
               </section>
@@ -2824,9 +3011,9 @@ function App() {
               <section className="surface">
                 <div className="surface-heading">
                   <div>
-                    <h2>Local peer network</h2>
+                    <h2>This device network interfaces</h2>
                     <p>
-                      Configure how this device listens for direct connections.
+                      Local addresses this device listens on for direct connections. These are not remote devices.
                     </p>
                   </div>
                   <span
@@ -2917,7 +3104,7 @@ function App() {
                 <div className="surface-heading">
                   <div>
                     <h2>Desktop engine</h2>
-                    <p>Local Java process and bridge status.</p>
+                    <p>Native Tauri runtime and Rust Core status.</p>
                   </div>
                   <span
                     className={
@@ -2929,9 +3116,9 @@ function App() {
                   </span>
                 </div>
                 <div className="detail-line">
-                  <small>Java P2P Core</small>
+                  <small>Rust P2P Core</small>
                   <span>
-                    {backend.error ?? "JSON Lines bridge is available."}
+                    {backend.error ?? "Tauri command bridge is available."}
                   </span>
                 </div>
                 <div className="detail-line">
@@ -2941,10 +3128,10 @@ function App() {
                 {backend.status === "FAILED" && (
                   <button
                     className="button primary"
-                    onClick={handleRestartBackend}
-                    disabled={!!busy["backend-restart"]}
+                    onClick={handleCheckBackend}
+                    disabled={!!busy["backend-check"]}
                   >
-                    Restart backend
+                    {backend.runtime === "TAURI_IN_PROCESS" ? "Check Rust Core" : "Restart backend"}
                   </button>
                 )}
               </section>
@@ -2953,7 +3140,7 @@ function App() {
           <footer className="workspace-footer">
             <span>Mesh · Files move directly between your devices</span>
             <span>
-              Java 27 <i /> TCP/TLS <i /> WebRTC
+              Rust + Tauri 2 <i /> TCP/TLS <i /> WebRTC
             </span>
           </footer>
         </main>
@@ -3131,6 +3318,19 @@ function Icon({ name }: { name: string }) {
   );
 }
 
+type FileCategory = "ALL" | "IMAGES" | "VIDEOS" | "AUDIO" | "DOCUMENTS" | "ARCHIVES" | "CODE" | "OTHERS";
+
+function getFileCategory(fileName: string): Exclude<FileCategory, "ALL"> {
+  const extension = fileName.toLowerCase().split(".").pop() ?? "";
+  if (/^(png|jpe?g|gif|webp|svg|heic|bmp|tiff?)$/.test(extension)) return "IMAGES";
+  if (/^(mp4|m4v|mov|mkv|avi|webm|wmv|flv)$/.test(extension)) return "VIDEOS";
+  if (/^(mp3|wav|flac|aac|ogg|m4a|wma|opus)$/.test(extension)) return "AUDIO";
+  if (/^(pdf|doc|docx|odt|rtf|txt|md|xls|xlsx|csv|ppt|pptx|odp)$/.test(extension)) return "DOCUMENTS";
+  if (/^(zip|7z|rar|tar|gz|bz2|xz|zst)$/.test(extension)) return "ARCHIVES";
+  if (/^(js|jsx|ts|tsx|java|kt|kts|py|rs|go|c|h|cpp|hpp|cs|php|rb|swift|json|yaml|yml|toml|xml|html|css|scss|sql|sh|bat|ps1)$/.test(extension)) return "CODE";
+  return "OTHERS";
+}
+
 function FileTypeIcon({
   name,
   large = false,
@@ -3270,9 +3470,20 @@ function PeerList({
           <span className="peer-icon">
             <Icon name="monitor" />
           </span>
-          <div>
+          <div className="peer-main">
             <b>{item.deviceName || "Unknown device"}</b>
-            <small>{item.host}:{item.port} · {item.peerId.slice(0, 8)}</small>
+            <small>
+              IP address: {item.host} · TCP port: {item.port}
+            </small>
+            <small>
+              Peer ID: <code>{item.peerId}</code>
+            </small>
+            <small>
+              {item.direction === "INCOMING" ? "Incoming connection" : "Outgoing connection"}
+              {item.connectedAt
+                ? " · Connected " + new Date(item.connectedAt).toLocaleString()
+                : ""}
+            </small>
           </div>
           <span
             className={
@@ -3319,9 +3530,11 @@ function ActivityList({ activities }: { activities: ActivityItem[] }) {
 
 function TransferProgressCard({
   progress,
+  rate,
   onCancel,
 }: {
   progress: InternetTransferProgress;
+  rate?: TransferRateEstimate;
   onCancel: () => void;
 }) {
   const percent =
@@ -3353,12 +3566,13 @@ function TransferProgressCard({
             style={{ width: percent.toFixed(1) + "%" }}
           />
         </div>
+        <TransferRateMeta estimate={rate} status={progress.status} />
         <div className="transfer-meta">
           <span>
             {formatBytes(progress.transferredBytes)} of{" "}
             {formatBytes(progress.totalBytes)} · {percent.toFixed(1)}%
           </span>
-          {["OFFERED", "TRANSFERRING"].includes(progress.status) && (
+          {["OFFERED", "TRANSFERRING", "RECONNECTING"].includes(progress.status) && (
             <button className="text-link danger" onClick={onCancel}>
               Cancel
             </button>
@@ -3500,10 +3714,12 @@ function mergeUploadTransferProgress(
 
 function UploadTransferCard({
   upload,
+  rate,
   onCancel,
   cancelDisabled,
 }: {
   upload: UploadTransferSnapshot;
+  rate?: TransferRateEstimate;
   onCancel: () => void;
   cancelDisabled: boolean;
 }) {
@@ -3530,6 +3746,7 @@ function UploadTransferCard({
         <div className="progress-track">
           <div className="progress-fill" style={{ width: percent.toFixed(1) + "%" }} />
         </div>
+        <TransferRateMeta estimate={rate} status={upload.status} />
         <div className="transfer-meta">
           <span>
             {completed
@@ -3548,6 +3765,32 @@ function UploadTransferCard({
           )}
         </div>
       </div>
+    </div>
+  );
+}
+
+function TransferRateMeta({
+  estimate,
+  status,
+}: {
+  estimate?: TransferRateEstimate;
+  status: string;
+}) {
+  if (status === "RECONNECTING") {
+    return (
+      <div className="transfer-rate paused">
+        <span>Speed paused</span>
+        <span>ETA paused while reconnecting</span>
+      </div>
+    );
+  }
+  if (status !== "TRANSFERRING") return null;
+  return (
+    <div className="transfer-rate">
+      <span>
+        <b>{formatTransferSpeed(estimate?.bytesPerSecond ?? null)}</b>
+      </span>
+      <span>{formatTransferEta(estimate?.remainingSeconds ?? null)}</span>
     </div>
   );
 }

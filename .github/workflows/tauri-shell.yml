@@ -1,0 +1,76 @@
+name: Tauri Shell CI
+
+on:
+  pull_request:
+    paths:
+      - "src-tauri/**"
+      - "rust-core/**"
+      - "src/renderer/**"
+      - "src/shared/**"
+      - "package.json"
+      - ".gitignore"
+      - "pnpm-lock.yaml"
+      - "vite.config.ts"
+      - "tsconfig.renderer.json"
+      - ".github/workflows/tauri-shell.yml"
+  push:
+    branches:
+      - migration/tauri-foundation
+      - feat/tauri3-cef-runtime
+
+jobs:
+  tauri-shell:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.17.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - name: Cache CEF distribution
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/tauri-cef
+          key: tauri-cef-alpha8-linux-x64
+      - name: Configure CEF cache path
+        run: echo "CEF_PATH=$HOME/.cache/tauri-cef" >> "$GITHUB_ENV"
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^3.0.0-alpha" --locked
+      - name: Install Tauri Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-4-dev \
+            libxdo-dev \
+            libssl-dev \
+            libdbus-1-dev \
+            librsvg2-dev \
+            libnss3-dev \
+            libnspr4-dev \
+            libcups2-dev \
+            libgbm-dev \
+            libasound2-dev \
+            libxkbcommon-x11-dev \
+            patchelf
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck renderer
+        run: pnpm run typecheck
+      - name: Build renderer
+        run: pnpm run build:renderer
+      - name: Test Tauri bridge contract
+        run: pnpm run test:tauri-bridge
+      - name: Test Internet peer recovery protocol
+        run: pnpm run test:internet-peer
+      - name: Test transfer rate and ETA calculations
+        run: pnpm run test:transfer-metrics
+      - name: Test Rust P2P core
+        run: cargo test --manifest-path rust-core/Cargo.toml
+      - name: Test Tauri Rust application
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Build Linux Tauri package
+        run: cargo tauri build --bundles deb

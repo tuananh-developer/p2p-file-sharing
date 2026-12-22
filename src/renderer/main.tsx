@@ -2,6 +2,11 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import "./styles.css";
+import { createTauriBridge } from "./tauriBridge";
+
+if (!window.p2p && window.__TAURI__) {
+  window.p2p = createTauriBridge();
+}
 
 const rootElement = document.getElementById("root");
 if (!rootElement) {

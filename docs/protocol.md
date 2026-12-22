@@ -10,11 +10,11 @@
 | Protocol version | `1` |
 | Connect + handshake deadline | 5 seconds total |
 
-This contract implements peer lifecycle, shared-file catalog, single-source download and backward-compatible ranged multi-source download (FR-01–FR-19, FR-26–FR-27, FR-30). Persistent resume remains outside this version.
+This document defines the LAN peer wire contract for peer lifecycle, shared-file catalog, single-source download and backward-compatible ranged multi-source download (FR-01–FR-19, FR-26–FR-27, FR-30). The on-disk resume manifest and recovery scheduler are application-layer behavior implemented by the Rust transfer manager; they do not require a new protocol-v1 frame.
 
 ## 1. Identity and duplicate connection rule
 
-Each Java Core process creates a random UUID `peerId` at startup. The identity remains stable for that process lifetime; it is not persisted across restarts.
+Each Rust peer process creates a random UUID `peerId` at startup. The identity remains stable for that process lifetime; it is not persisted across restarts.
 
 A connected peer is identified by `peerId`, not by its source TCP port (which is an ephemeral port). `listeningPort` in the handshake is the remote peer's listening port. The remote host address is derived from the established socket's remote IP address.
 
@@ -182,37 +182,23 @@ Zero-byte files contain zero ranges and are still verified against the SHA-256 o
 
 TCP is a byte stream; one `read()` is not assumed to equal one complete message. The implementation reads bytes until LF, decodes the complete UTF-8 line, and parses exactly one JSON object. Frames larger than 64 KiB are rejected. A newline inside a JSON string must be escaped as `\\n` by the JSON serializer.
 
-## 8. Electron ↔ Java bridge
+## 8. Renderer ↔ Tauri command boundary
 
-The local process bridge is separate from peer-to-peer TCP. Electron writes one JSON request per stdin line and reads one JSON response/event per stdout line. Every request should contain `id` (or `requestId`) and `command`; responses echo the same `id`. Events are unsolicited lines with `type: event`.
+The desktop UI runs in the Tauri 3 CEF/Chromium renderer. The renderer calls a typed `window.p2p` API; `src/renderer/tauriBridge.ts` maps each method to an explicit Tauri command with `invoke`. Rust commands validate input and call `p2p-core` or the Tauri application services. State/progress updates are sent back through the `p2p:event` event.
 
-Supported commands:
+There is no Java child process, Electron IPC, JSON Lines process bridge or arbitrary command dispatcher.
 
-| Command | Payload | Result |
-|---|---|---|
-| `peer.start` | optional `bindAddress` (default `0.0.0.0`), optional `port` (defaults to fixed port `37611`; legacy `0` also resolves to `37611`) | `peer` snapshot, including the listening port and local IPv4 addresses |
-| `security.status` | `{}` | TLS protocol, local SHA-256 identity fingerprint, and trusted fingerprints |
-| `security.trust` | `fingerprint` | Adds a verified peer certificate fingerprint |
-| `security.untrust` | `fingerprint` | Revokes a trusted peer fingerprint for future TLS handshakes |
-| `peer.stop` | `{}` | `peer` snapshot |
-| `peer.connect` | `host`, `port` | connected peer snapshot |
-| `peer.disconnect` | `peerId` | disconnected peer snapshot |
-| `peer.status` | `{}` | local peer snapshot |
-| `peer.list` | `{}` | known peer snapshots |
-| `share.setDirectory` | `path` | selected shared directory |
-| `share.getDirectory` | `{}` | current session's shared directory |
-| `files.listLocal` | `{}` | local top-level file metadata |
-| `files.listRemote` | `peerId` | file metadata from one connected peer |
-| `files.search` | optional `keyword`, optional `peerIds` | aggregated results and per-peer errors |
-| `transfer.download` | `peerId`, `fileName`, `destinationDir` | immediate `taskId` and target name |
-| `transfer.downloadMulti` | `peerIds`, `fileName`, `destinationDir` | immediate `taskId`; matching sources and range progress are reported asynchronously |
-| `transfer.cancel` | `taskId` | updated transfer snapshot |
-| `transfer.list` | `{}` | known transfer snapshots |
-| `app.shutdown` | `{}` | shutdown acknowledgement |
+The bridge contract covers:
 
-The response envelope is either `{ "type":"response", "id":"...", "success":true, "data":{...} }` or `{ "type":"response", "id":"...", "success":false, "error":{"code":"...","message":"..."} }`.
+- Backend: report the in-process Rust runtime status.
+- Peer: start/stop, status, list, discovery, connect/disconnect and device name.
+- Sharing/files: select a shared directory, list local files, list remote files and search.
+- Security: read local TLS identity, trust a fingerprint and revoke trust.
+- Transfers: single-source and multi-source download, cancel, list, scan resumable downloads, resume and upload history/cancel.
+- Internet file operations: open/read/close a shared-file handle, begin/write/complete/abort/suspend a receive.
+- Events: subscribe to peer, discovery, transfer, upload and activity updates.
 
-Events currently emitted are `backendStatusChanged`, `peerStatusChanged`, `connectionStatusChanged`, `sharedDirectoryChanged`, `transferProgress`, `transferStatusChanged`, and `activityLogged`. `files.search` refreshes all connected peers when `peerIds` is omitted; it returns successful results and a separate error item for each peer that could not be refreshed.
+The bridge contract test enumerates every native command invoked by `tauriBridge.ts` and verifies that it has a Rust `#[tauri::command]` implementation registered in `tauri::generate_handler!`. This is a source-level wiring check; real two-device tests are still required to validate runtime behavior.
 
 ## 9. MVP error codes
 
@@ -231,6 +217,6 @@ The P2P application then establishes **TLS 1.3 with mutual certificate authentic
 
 TLS protects confidentiality and integrity in transit and the fingerprint pins authenticate the peer certificates. Revoking a fingerprint prevents subsequent TLS handshakes; it does not retroactively terminate an already established connection, so disconnect an active peer as well when revoking access.
 
-The desktop default listener binds to `0.0.0.0` (all local IPv4 interfaces) on fixed TCP port `37611`. Both devices running this desktop version use the same listening port; a peer snapshot reports the local addresses and port. A user can bind to a specific local IPv4 address while retaining the same port. Fixed ports do not provide automatic peer discovery: users still exchange the reachable IP address. Outgoing TCP source ports remain OS-assigned ephemeral ports, as in normal TCP client connections.
+The desktop default listener binds to `0.0.0.0` (all local IPv4 interfaces) on fixed TCP port `37611`. Both devices running this desktop version use the same listening port; a peer snapshot reports the local addresses and port. A user can bind to a specific local IPv4 address while retaining the same port. The desktop attempts automatic IPv4 UDP LAN discovery; when broadcast discovery is blocked by a firewall or router, users can still connect by entering a peer's reachable IP address. Outgoing TCP source ports remain OS-assigned ephemeral ports, as in normal TCP client connections.
 
 Do not trust a fingerprint received solely over the untrusted connection it is meant to authenticate. Share only directories intended for the devices you explicitly trust. TLS does not prevent denial-of-service; use a trusted LAN/VM network and do not expose the peer listener directly to the public Internet.

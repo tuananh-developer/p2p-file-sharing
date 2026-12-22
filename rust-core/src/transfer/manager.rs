@@ -1,0 +1,866 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::{broadcast, watch};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+use crate::model::{DownloadAccepted, ResumableDownloadSnapshot, TransferSnapshot, TransferStatus};
+
+use super::{DEFAULT_CHUNK_BYTES, ResumeManifestStore, TransferError, TransferService};
+
+const MAX_TASKS: usize = 64;
+const EVENT_BUFFER: usize = 256;
+const MAX_HISTORY: usize = 100;
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum TransferEvent {
+    StatusChanged(TransferSnapshot),
+    Progress { task_id: Uuid, received_bytes: i64, total_bytes: i64, completed_chunks: i64, total_chunks: i64, percent: f64 },
+    ActivityLogged { message: String, level: String },
+}
+
+struct ManagedTask {
+    snapshot: TransferSnapshot,
+    destination: PathBuf,
+    handle: Option<JoinHandle<()>>,
+    cancellation: watch::Sender<bool>,
+    events: broadcast::Sender<TransferEvent>,
+    created_at: Instant,
+}
+
+/// Asynchronous lifecycle manager for Rust downloads.
+///
+/// Cancellation aborts active range workers and removes partial state. Pausing
+/// aborts active workers but deliberately keeps the verified resume manifest
+/// and partial file so the same task ID can be resumed later.
+#[derive(Clone)]
+pub struct TransferManager {
+    service: TransferService,
+    tasks: Arc<Mutex<HashMap<Uuid, ManagedTask>>>,
+    closed: Arc<Mutex<bool>>,
+    events: broadcast::Sender<TransferEvent>,
+}
+
+impl TransferManager {
+    pub fn new(service: TransferService) -> Self {
+        let (events, _) = broadcast::channel(EVENT_BUFFER);
+        Self {
+            service,
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            closed: Arc::new(Mutex::new(false)),
+            events,
+        }
+    }
+
+    /// Subscribe to transfer status, progress, and activity events.
+    pub fn subscribe(&self) -> broadcast::Receiver<TransferEvent> {
+        self.events.subscribe()
+    }
+
+    pub fn download(
+        &self,
+        peer_id: Uuid,
+        file_name: &str,
+        destination: &Path,
+    ) -> Result<DownloadAccepted, TransferError> {
+        self.start_download(&[peer_id], file_name, destination)
+    }
+
+    pub fn download_from_peers(
+        &self,
+        peer_ids: &[Uuid],
+        file_name: &str,
+        destination: &Path,
+    ) -> Result<DownloadAccepted, TransferError> {
+        self.start_download(peer_ids, file_name, destination)
+    }
+
+    pub fn start_download(
+        &self,
+        peer_ids: &[Uuid],
+        file_name: &str,
+        destination: &Path,
+    ) -> Result<DownloadAccepted, TransferError> {
+        self.ensure_can_start(peer_ids)?;
+        if !safe_file_name(file_name) {
+            return Err(TransferError::new("INVALID_FILE_NAME", "A safe file name is required."));
+        }
+        let destination = resolve_destination(destination)?;
+        let task_id = Uuid::new_v4();
+        let snapshot = TransferSnapshot {
+            task_id,
+            peer_id: peer_ids[0],
+            file_name: file_name.to_owned(),
+            target_file_name: file_name.to_owned(),
+            status: TransferStatus::Queued,
+            received_bytes: 0,
+            total_bytes: 0,
+            detail: "Download queued.".to_owned(),
+            source_peer_ids: peer_ids.to_vec(),
+            total_chunks: 0,
+            completed_chunks: 0,
+        };
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.insert_task(snapshot.clone(), destination.to_path_buf(), cancel_tx.clone())?;
+
+        let tasks = Arc::clone(&self.tasks);
+        let service = self.service.clone();
+        let peers = peer_ids.to_vec();
+        let name = file_name.to_owned();
+        let directory = destination.clone();
+        let progress = progress_callback(Arc::clone(&tasks), task_id);
+        let source_tasks = Arc::clone(&tasks);
+        let source_update: Arc<dyn Fn(Vec<Uuid>) + Send + Sync> = Arc::new(move |source_ids| {
+            if let Ok(mut registry) = source_tasks.lock() {
+                if let Some(task) = registry.get_mut(&task_id) {
+                    task.snapshot.source_peer_ids = source_ids;
+                    let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
+                }
+            }
+        });
+        let handle = tokio::spawn(async move {
+            set_status(&tasks, task_id, TransferStatus::Connecting, "Checking source metadata.");
+            match service.download_from_peers_with_task_id_and_cancel(
+                task_id, &peers, &name, &directory, progress, source_update, cancel_rx,
+            ).await {
+                Ok(result) => {
+                    update_finished(&tasks, task_id, result.total_bytes, result.total_bytes,
+                        result.target_file_name, result.source_peer_ids.clone(), TransferStatus::Completed,
+                        "Download completed and SHA-256 verified.");
+                    for peer_id in &peers {
+                        let (status, detail) = if result.source_peer_ids.contains(peer_id) {
+                            ("COMPLETED", "Download completed and SHA-256 verified.")
+                        } else {
+                            ("CANCELLED", "This peer was not selected as a source.")
+                        };
+                        let _ = service.notify_remote_transfer_status(
+                            *peer_id, task_id, &name, status, detail,
+                        ).await;
+                    }
+                }
+                Err(error) => {
+                    set_stopped_or_failed(&tasks, task_id, &error);
+                    let status = task_status(&tasks, task_id);
+                    let selected = task_source_peers(&tasks, task_id);
+                    for peer_id in &peers {
+                        let (remote_status, detail) = if selected.contains(peer_id) {
+                            (status_name(status), error.to_string())
+                        } else {
+                            ("CANCELLED", "This peer was not selected as a source.".to_owned())
+                        };
+                        let _ = service.notify_remote_transfer_status(
+                            *peer_id, task_id, &name, remote_status, &detail,
+                        ).await;
+                    }
+                }
+            }
+        });
+        self.set_handle(task_id, handle)?;
+        self.prune_history()?;
+        Ok(DownloadAccepted {
+            task_id,
+            target_file_name: file_name.to_owned(),
+            status: TransferStatus::Queued,
+        })
+    }
+
+    /// Finds a validated resume manifest by task ID in the selected directory
+    /// and queues it using the same task identity.
+    pub fn resume(
+        &self,
+        task_id: Uuid,
+        peer_ids: &[Uuid],
+        directory: &Path,
+    ) -> Result<DownloadAccepted, TransferError> {
+        if peer_ids.is_empty() || peer_ids.len() > 16 {
+            return Err(TransferError::new("INVALID_ARGUMENT", "Between 1 and 16 candidate peers are required."));
+        }
+        let metadata = std::fs::symlink_metadata(directory)
+            .map_err(|error| TransferError::with_cause("INVALID_DESTINATION", "The resume directory is unavailable.", error))?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(TransferError::new("INVALID_DESTINATION", "The resume path must be a real directory."));
+        }
+        for entry in std::fs::read_dir(directory)
+            .map_err(|error| TransferError::with_cause("RESUME_SCAN_FAILED", "Could not scan for resumable downloads.", error))? {
+            let entry = entry.map_err(|error| TransferError::with_cause("RESUME_SCAN_FAILED", "Could not inspect a resume entry.", error))?;
+            if !entry.file_name().to_string_lossy().ends_with(".part.resume") { continue; }
+            if let Ok(manifest) = ResumeManifestStore::load_and_verify(&entry.path()) {
+                if manifest.task_id == task_id {
+                    return self.start_resume(peer_ids, &entry.path());
+                }
+            }
+        }
+        Err(TransferError::new("RESUME_NOT_FOUND", "No valid interrupted download with this task ID exists in the selected folder."))
+    }
+
+    pub fn start_resume(
+        &self,
+        peer_ids: &[Uuid],
+        manifest_path: &Path,
+    ) -> Result<DownloadAccepted, TransferError> {
+        self.ensure_can_start(peer_ids)?;
+        let manifest = ResumeManifestStore::load_and_verify(manifest_path)?;
+        let task_id = manifest.task_id;
+        {
+            let tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
+            if tasks.get(&task_id).is_some_and(|task| !task.snapshot.status.is_terminal()) {
+                return Err(TransferError::new("TASK_ALREADY_ACTIVE", "This download is already active."));
+            }
+        }
+        let destination = manifest_path.parent()
+            .ok_or_else(|| TransferError::new("INVALID_DESTINATION", "Resume directory is unavailable."))?
+            .to_path_buf();
+        let resumed_target_name = manifest.target_file_name.clone();
+        let snapshot = TransferSnapshot {
+            task_id,
+            peer_id: peer_ids[0],
+            file_name: manifest.file_name.clone(),
+            target_file_name: resumed_target_name.clone(),
+            status: TransferStatus::Queued,
+            received_bytes: 0,
+            total_bytes: manifest.total_bytes as i64,
+            detail: "Resume queued; validating source metadata.".to_owned(),
+            source_peer_ids: peer_ids.to_vec(),
+            total_chunks: manifest.total_chunks() as i64,
+            completed_chunks: 0,
+        };
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.insert_or_replace_task(snapshot, destination, cancel_tx.clone())?;
+        let tasks = Arc::clone(&self.tasks);
+        let service = self.service.clone();
+        let peers = peer_ids.to_vec();
+        let file_name = manifest.file_name.clone();
+        let path = manifest_path.to_path_buf();
+        let progress = progress_callback(Arc::clone(&tasks), task_id);
+        let source_tasks = Arc::clone(&tasks);
+        let source_update: Arc<dyn Fn(Vec<Uuid>) + Send + Sync> = Arc::new(move |source_ids| {
+            if let Ok(mut registry) = source_tasks.lock() {
+                if let Some(task) = registry.get_mut(&task_id) {
+                    task.snapshot.source_peer_ids = source_ids;
+                    let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
+                }
+            }
+        });
+        let handle = tokio::spawn(async move {
+            set_status(&tasks, task_id, TransferStatus::Connecting, "Revalidating source metadata.");
+            match service.resume_download_with_progress_and_cancel(&peers, &path, progress, source_update, cancel_rx).await {
+                Ok(result) => {
+                    update_finished(&tasks, task_id, result.total_bytes, result.total_bytes,
+                        result.target_file_name, result.source_peer_ids.clone(), TransferStatus::Completed,
+                        "Resumed download completed and SHA-256 verified.");
+                    for peer_id in &peers {
+                        let (status, detail) = if result.source_peer_ids.contains(peer_id) {
+                            ("COMPLETED", "Resumed download completed and SHA-256 verified.")
+                        } else {
+                            ("CANCELLED", "This peer was not selected as a source.")
+                        };
+                        let _ = service.notify_remote_transfer_status(
+                            *peer_id, task_id, &result.file_name, status, detail,
+                        ).await;
+                    }
+                }
+                Err(error) => {
+                    set_stopped_or_failed(&tasks, task_id, &error);
+                    let status = task_status(&tasks, task_id);
+                    let selected = task_source_peers(&tasks, task_id);
+                    for peer_id in &peers {
+                        let (remote_status, detail) = if selected.contains(peer_id) {
+                            (status_name(status), error.to_string())
+                        } else {
+                            ("CANCELLED", "This peer was not selected as a source.".to_owned())
+                        };
+                        let _ = service.notify_remote_transfer_status(
+                            *peer_id, task_id, &file_name, remote_status, &detail,
+                        ).await;
+                    }
+                }
+            }
+        });
+        self.set_handle(task_id, handle)?;
+        self.prune_history()?;
+        Ok(DownloadAccepted {
+            task_id,
+            target_file_name: resumed_target_name,
+            status: TransferStatus::Queued,
+        })
+    }
+
+    pub fn list_transfers(&self) -> Result<Vec<TransferSnapshot>, TransferError> {
+        let tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
+        let mut snapshots: Vec<_> = tasks.values().map(|task| task.snapshot.clone()).collect();
+        snapshots.sort_by_key(|snapshot| snapshot.task_id);
+        Ok(snapshots)
+    }
+
+    pub fn list_resumable_downloads(
+        &self,
+        directory: &Path,
+    ) -> Result<Vec<ResumableDownloadSnapshot>, TransferError> {
+        let manifests = TransferService::list_resumable_downloads(directory)?;
+        let tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
+        Ok(manifests.into_iter().filter_map(|manifest| {
+            if tasks.get(&manifest.task_id)
+                .is_some_and(|task| !task.snapshot.status.is_terminal()) {
+                return None;
+            }
+            let completed_bytes = manifest.completed_bytes();
+            Some(ResumableDownloadSnapshot {
+                task_id: manifest.task_id,
+                file_name: manifest.file_name.clone(),
+                target_file_name: manifest.target_file_name.clone(),
+                total_bytes: manifest.total_bytes as i64,
+                received_bytes: completed_bytes as i64,
+                total_chunks: manifest.total_chunks() as i64,
+                completed_chunks: manifest.completed_chunks() as i64,
+            })
+        }).collect())
+    }
+
+    pub async fn cancel(&self, task_id: Uuid) -> Result<TransferSnapshot, TransferError> {
+        let (handle, cancellation) = {
+            let mut tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
+            let task = tasks.get_mut(&task_id)
+                .ok_or_else(|| TransferError::new("UNKNOWN_TASK", "No transfer task exists with this ID."))?;
+            if task.snapshot.status.is_terminal() {
+                return Err(TransferError::new("TASK_ALREADY_FINISHED", "The transfer task has already finished."));
+            }
+            task.snapshot.detail = "Cancellation requested.".to_owned();
+            let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
+            (task.handle.take(), task.cancellation.clone())
+        };
+        let _ = cancellation.send(true);
+        if let Some(handle) = handle {
+            let _ = handle.await;
+        }
+        let current = self.snapshot(task_id)?;
+        if current.status != TransferStatus::Completed && current.status != TransferStatus::Paused {
+            if !current.status.is_terminal() {
+                set_status(&self.tasks, task_id, TransferStatus::Cancelled, "Cancelled by user.");
+            }
+            self.cleanup_task_files(task_id)?;
+        }
+        self.snapshot(task_id)
+    }
+
+    pub async fn cancel_all_and_await(&self, timeout: Duration) -> Result<bool, TransferError> {
+        let (task_ids, pending) = {
+            let mut tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
+            let mut ids = Vec::new();
+            let mut pending = Vec::new();
+            for (id, task) in tasks.iter_mut() {
+                if task.snapshot.status.is_terminal() { continue; }
+                ids.push(*id);
+                task.snapshot.detail = "Cancellation requested because the local peer is stopping.".to_owned();
+                let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
+                pending.push((*id, task.handle.take(), task.cancellation.clone()));
+            }
+            (ids, pending)
+        };
+        for (_, _, cancellation) in &pending {
+            let _ = cancellation.send(true);
+        }
+
+        let deadline = Instant::now() + timeout;
+        for (_, handle, _) in pending {
+            if let Some(handle) = handle {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() || tokio::time::timeout(remaining, handle).await.is_err() {
+                    return Ok(false);
+                }
+            }
+        }
+        for task_id in task_ids {
+            let current = self.snapshot(task_id)?;
+            if current.status != TransferStatus::Completed && current.status != TransferStatus::Paused {
+                if !current.status.is_terminal() {
+                    set_status(&self.tasks, task_id, TransferStatus::Cancelled, "Cancelled because the local peer is stopping.");
+                }
+                self.cleanup_task_files(task_id)?;
+            }
+        }
+        Ok(self.active_task_ids()?.is_empty())
+    }
+
+    pub async fn pause_all_and_await(&self, timeout: Duration) -> Result<bool, TransferError> {
+        let (handles, task_ids) = {
+            let mut tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
+            let mut ids = Vec::new();
+            let handles = tasks.iter_mut().filter_map(|(id, task)| {
+                if task.snapshot.status.is_terminal() {
+                    return None;
+                }
+                ids.push(*id);
+                task.snapshot.status = TransferStatus::Paused;
+                task.snapshot.detail = "Paused; verified ranges are available to resume.".to_owned();
+                let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
+                Some((task.cancellation.clone(), task.handle.take()))
+            }).collect::<Vec<_>>();
+            (handles, ids)
+        };
+        for (cancellation, _) in &handles {
+            let _ = cancellation.send(true);
+        }
+        let deadline = Instant::now() + timeout;
+        for (_, handle) in handles {
+            if let Some(handle) = handle {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() || tokio::time::timeout(remaining, handle).await.is_err() {
+                    return Ok(false);
+                }
+            }
+        }
+        for task_id in task_ids {
+            if !self.has_valid_manifest(task_id)? {
+                set_status(&self.tasks, task_id, TransferStatus::Cancelled,
+                    "Stopped before resumable metadata was saved.");
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn prune_history(&self) -> Result<(), TransferError> {
+        let mut tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
+        if tasks.len() <= MAX_HISTORY {
+            return Ok(());
+        }
+        let mut finished: Vec<_> = tasks.iter()
+            .filter(|(_, task)| task.snapshot.status.is_terminal())
+            .map(|(id, task)| (*id, task.created_at))
+            .collect();
+        finished.sort_by_key(|(_, created)| *created);
+        for (id, _) in finished {
+            if tasks.len() <= MAX_HISTORY { break; }
+            tasks.remove(&id);
+        }
+        Ok(())
+    }
+
+    pub fn close(&self) -> Result<(), TransferError> {
+        *self.closed.lock().map_err(|_| internal_error("Transfer manager state lock was poisoned."))? = true;
+        Ok(())
+    }
+
+    pub async fn shutdown(&self, timeout: Duration) -> Result<bool, TransferError> {
+        self.close()?;
+        self.pause_all_and_await(timeout).await
+    }
+
+    fn ensure_can_start(&self, peer_ids: &[Uuid]) -> Result<(), TransferError> {
+        if *self.closed.lock().map_err(|_| internal_error("Transfer manager state lock was poisoned."))? {
+            return Err(TransferError::new("PEER_NOT_RUNNING", "The transfer service is shutting down."));
+        }
+        if peer_ids.is_empty() || peer_ids.len() > 16 {
+            return Err(TransferError::new("INVALID_ARGUMENT", "Between 1 and 16 candidate peers are required."));
+        }
+        let tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
+        if tasks.values().filter(|task| !task.snapshot.status.is_terminal()).count() >= MAX_TASKS {
+            return Err(TransferError::new("TRANSFER_LIMIT_REACHED", "Too many active transfer tasks."));
+        }
+        Ok(())
+    }
+
+    fn insert_task(&self, snapshot: TransferSnapshot, destination: PathBuf, cancellation: watch::Sender<bool>) -> Result<(), TransferError> {
+        let mut tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
+        tasks.insert(snapshot.task_id, ManagedTask { snapshot: snapshot.clone(), destination, handle: None, cancellation, events: self.events.clone(), created_at: Instant::now() });
+        let _ = self.events.send(TransferEvent::StatusChanged(snapshot.clone()));
+        let _ = self.events.send(TransferEvent::ActivityLogged {
+            message: format!("Download queued: {}", snapshot.target_file_name),
+            level: "INFO".to_owned(),
+        });
+        Ok(())
+    }
+
+    fn insert_or_replace_task(&self, snapshot: TransferSnapshot, destination: PathBuf, cancellation: watch::Sender<bool>) -> Result<(), TransferError> {
+        let mut tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
+        tasks.insert(snapshot.task_id, ManagedTask { snapshot: snapshot.clone(), destination, handle: None, cancellation, events: self.events.clone(), created_at: Instant::now() });
+        let _ = self.events.send(TransferEvent::StatusChanged(snapshot.clone()));
+        let _ = self.events.send(TransferEvent::ActivityLogged {
+            message: format!("Resuming download: {}", snapshot.target_file_name),
+            level: "INFO".to_owned(),
+        });
+        Ok(())
+    }
+
+    fn set_handle(&self, task_id: Uuid, handle: JoinHandle<()>) -> Result<(), TransferError> {
+        let mut tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
+        let task = tasks.get_mut(&task_id).ok_or_else(|| internal_error("Queued task disappeared."))?;
+        task.handle = Some(handle);
+        Ok(())
+    }
+
+    fn snapshot(&self, task_id: Uuid) -> Result<TransferSnapshot, TransferError> {
+        let tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
+        tasks.get(&task_id).map(|task| task.snapshot.clone())
+            .ok_or_else(|| TransferError::new("UNKNOWN_TASK", "No transfer task exists with this ID."))
+    }
+
+    fn active_task_ids(&self) -> Result<Vec<Uuid>, TransferError> {
+        let tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
+        Ok(tasks.iter().filter(|(_, task)| !task.snapshot.status.is_terminal()).map(|(id, _)| *id).collect())
+    }
+
+    fn has_valid_manifest(&self, task_id: Uuid) -> Result<bool, TransferError> {
+        let directory = {
+            let tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
+            tasks.get(&task_id).map(|task| task.destination.clone())
+                .ok_or_else(|| TransferError::new("UNKNOWN_TASK", "No transfer task exists with this ID."))?
+        };
+        for entry in std::fs::read_dir(directory)
+            .map_err(|error| TransferError::with_cause("FILE_IO_ERROR", "Could not inspect paused transfer files.", error))? {
+            let entry = entry.map_err(|error| TransferError::with_cause("FILE_IO_ERROR", "Could not inspect a transfer file.", error))?;
+            if !entry.file_name().to_string_lossy().ends_with(".part.resume") { continue; }
+            if let Ok(manifest) = ResumeManifestStore::load_and_verify(&entry.path()) {
+                if manifest.task_id == task_id { return Ok(true); }
+            }
+        }
+        Ok(false)
+    }
+
+    fn cleanup_task_files(&self, task_id: Uuid) -> Result<(), TransferError> {
+        let directory = {
+            let tasks = self.tasks.lock().map_err(|_| internal_error("Task registry lock was poisoned."))?;
+            tasks.get(&task_id).map(|task| task.destination.clone())
+                .ok_or_else(|| TransferError::new("UNKNOWN_TASK", "No transfer task exists with this ID."))?
+        };
+        let manifests = std::fs::read_dir(&directory)
+            .map_err(|error| TransferError::with_cause("FILE_IO_ERROR", "Could not inspect cancelled transfer files.", error))?;
+        for entry in manifests {
+            let entry = entry.map_err(|error| TransferError::with_cause("FILE_IO_ERROR", "Could not inspect a transfer file.", error))?;
+            if !entry.file_name().to_string_lossy().ends_with(".part.resume") { continue; }
+            if let Ok(manifest) = ResumeManifestStore::load_and_verify(&entry.path()) {
+                if manifest.task_id == task_id {
+                    let part = ResumeManifestStore::part_path_for(&entry.path())?;
+                    let _ = std::fs::remove_file(part);
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+
+fn task_source_peers(tasks: &Arc<Mutex<HashMap<Uuid, ManagedTask>>>, task_id: Uuid) -> Vec<Uuid> {
+    tasks.lock().ok()
+        .and_then(|registry| registry.get(&task_id).map(|task| task.snapshot.source_peer_ids.clone()))
+        .unwrap_or_default()
+}
+
+fn task_status(tasks: &Arc<Mutex<HashMap<Uuid, ManagedTask>>>, task_id: Uuid) -> TransferStatus {
+    tasks.lock().ok()
+        .and_then(|registry| registry.get(&task_id).map(|task| task.snapshot.status))
+        .unwrap_or(TransferStatus::Failed)
+}
+
+fn status_name(status: TransferStatus) -> &'static str {
+    match status {
+        TransferStatus::Queued => "QUEUED",
+        TransferStatus::Connecting => "CONNECTING",
+        TransferStatus::Transferring => "TRANSFERRING",
+        TransferStatus::Verifying => "VERIFYING",
+        TransferStatus::Completed => "COMPLETED",
+        TransferStatus::Failed => "FAILED",
+        TransferStatus::Cancelled => "CANCELLED",
+        TransferStatus::Paused => "PAUSED",
+    }
+}
+
+fn progress_callback(
+    tasks: Arc<Mutex<HashMap<Uuid, ManagedTask>>>,
+    task_id: Uuid,
+) -> Arc<dyn Fn(u64, u64, u64) + Send + Sync> {
+    Arc::new(move |bytes, total_bytes, completed_chunks| {
+        if let Ok(mut tasks) = tasks.lock() {
+            if let Some(task) = tasks.get_mut(&task_id) {
+                if task.snapshot.status.is_terminal() { return; }
+                let previous_status = task.snapshot.status;
+                task.snapshot.received_bytes = (task.snapshot.received_bytes as u64).saturating_add(bytes).min(total_bytes) as i64;
+                task.snapshot.status = if total_bytes > 0 && task.snapshot.received_bytes as u64 >= total_bytes {
+                    TransferStatus::Verifying
+                } else {
+                    TransferStatus::Transferring
+                };
+                task.snapshot.total_bytes = total_bytes as i64;
+                task.snapshot.total_chunks = if total_bytes == 0 { 0 } else {
+                    ((total_bytes + DEFAULT_CHUNK_BYTES as u64 - 1) / DEFAULT_CHUNK_BYTES as u64) as i64
+                };
+                task.snapshot.completed_chunks = task.snapshot.completed_chunks.saturating_add(completed_chunks as i64);
+                task.snapshot.detail = "Receiving verified file ranges.".to_owned();
+                let percent = if total_bytes == 0 { 100.0 } else { (task.snapshot.received_bytes as f64 * 100.0 / total_bytes as f64).min(100.0) };
+                if previous_status != task.snapshot.status {
+                    let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
+                }
+                let _ = task.events.send(TransferEvent::Progress {
+                    task_id, received_bytes: task.snapshot.received_bytes, total_bytes: total_bytes as i64,
+                    completed_chunks: task.snapshot.completed_chunks, total_chunks: task.snapshot.total_chunks,
+                    percent,
+                });
+            }
+        }
+    })
+}
+
+
+fn set_stopped_or_failed(
+    tasks: &Arc<Mutex<HashMap<Uuid, ManagedTask>>>,
+    task_id: Uuid,
+    error: &TransferError,
+) {
+    let directory = tasks.lock().ok()
+        .and_then(|registry| registry.get(&task_id).map(|task| task.destination.clone()));
+    let resumable = directory.as_ref()
+        .is_some_and(|directory| has_valid_manifest_in_directory(directory, task_id));
+    let next_status = if error.code() == "TRANSFER_CANCELLED" {
+        TransferStatus::Cancelled
+    } else if ["INTEGRITY_CHECK_FAILED", "FILE_IO_ERROR", "TRANSFER_SIZE_MISMATCH"]
+        .contains(&error.code()) || !resumable {
+        TransferStatus::Failed
+    } else {
+        TransferStatus::Paused
+    };
+
+    if let Ok(mut registry) = tasks.lock() {
+        if let Some(task) = registry.get_mut(&task_id) {
+            if task.snapshot.status == TransferStatus::Paused && error.code() == "TRANSFER_CANCELLED" {
+                return;
+            }
+            if task.snapshot.status.is_terminal()
+                && !(task.snapshot.status == TransferStatus::Paused && next_status == TransferStatus::Failed) {
+                return;
+            }
+            task.snapshot.status = next_status;
+            task.snapshot.detail = error.to_string();
+            let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
+            let level = if matches!(next_status, TransferStatus::Cancelled | TransferStatus::Paused) { "WARN" } else { "ERROR" };
+            let message = if next_status == TransferStatus::Paused {
+                format!("Download paused: {}", task.snapshot.target_file_name)
+            } else {
+                format!("Transfer stopped: {}", task.snapshot.target_file_name)
+            };
+            let _ = task.events.send(TransferEvent::ActivityLogged {
+                message,
+                level: level.to_owned(),
+            });
+        }
+    }
+    if next_status == TransferStatus::Failed {
+        if let Some(directory) = directory {
+            cleanup_manifest_for_task(&directory, task_id);
+        }
+    }
+}
+
+
+fn has_valid_manifest_in_directory(directory: &Path, task_id: Uuid) -> bool {
+    let Ok(entries) = std::fs::read_dir(directory) else { return false; };
+    entries.filter_map(Result::ok).any(|entry| {
+        if !entry.file_name().to_string_lossy().ends_with(".part.resume") { return false; }
+        ResumeManifestStore::load_and_verify(&entry.path())
+            .is_ok_and(|manifest| manifest.task_id == task_id)
+    })
+}
+
+fn cleanup_manifest_for_task(directory: &Path, task_id: Uuid) {
+    let Ok(entries) = std::fs::read_dir(directory) else { return; };
+    for entry in entries.filter_map(Result::ok) {
+        if !entry.file_name().to_string_lossy().ends_with(".part.resume") { continue; }
+        if let Ok(manifest) = ResumeManifestStore::load_and_verify(&entry.path()) {
+            if manifest.task_id == task_id {
+                if let Ok(part) = ResumeManifestStore::part_path_for(&entry.path()) {
+                    let _ = std::fs::remove_file(part);
+                }
+                let _ = std::fs::remove_file(entry.path());
+                break;
+            }
+        }
+    }
+}
+
+fn set_status(
+    tasks: &Arc<Mutex<HashMap<Uuid, ManagedTask>>>,
+    task_id: Uuid,
+    status: TransferStatus,
+    detail: &str,
+) {
+    if let Ok(mut tasks) = tasks.lock() {
+        if let Some(task) = tasks.get_mut(&task_id) {
+            if task.snapshot.status.is_terminal()
+                && !(task.snapshot.status == TransferStatus::Paused && status == TransferStatus::Cancelled) {
+                return;
+            }
+            task.snapshot.status = status;
+            task.snapshot.detail = detail.to_owned();
+            let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
+        }
+    }
+}
+
+fn update_finished(
+    tasks: &Arc<Mutex<HashMap<Uuid, ManagedTask>>>,
+    task_id: Uuid,
+    received: u64,
+    total: u64,
+    target_name: String,
+    source_peer_ids: Vec<Uuid>,
+    status: TransferStatus,
+    detail: &str,
+) {
+    if let Ok(mut tasks) = tasks.lock() {
+        if let Some(task) = tasks.get_mut(&task_id) {
+            if task.snapshot.status.is_terminal()
+                && !(task.snapshot.status == TransferStatus::Paused && status == TransferStatus::Completed) {
+                return;
+            }
+            task.snapshot.status = status;
+            task.snapshot.received_bytes = received as i64;
+            task.snapshot.total_bytes = total as i64;
+            task.snapshot.target_file_name = target_name;
+            task.snapshot.source_peer_ids = source_peer_ids;
+            task.snapshot.detail = detail.to_owned();
+            let _ = task.events.send(TransferEvent::StatusChanged(task.snapshot.clone()));
+            let (message, level) = match status {
+                TransferStatus::Completed => (format!("Download completed: {}", task.snapshot.target_file_name), "INFO"),
+                TransferStatus::Cancelled => (format!("Download cancelled: {}", task.snapshot.target_file_name), "WARN"),
+                TransferStatus::Paused => (format!("Download paused: {}", task.snapshot.target_file_name), "WARN"),
+                TransferStatus::Failed => (format!("Download failed: {}", task.snapshot.target_file_name), "ERROR"),
+                _ => return,
+            };
+            let _ = task.events.send(TransferEvent::ActivityLogged {
+                message,
+                level: level.to_owned(),
+            });
+        }
+    }
+}
+
+fn internal_error(message: &str) -> TransferError {
+    TransferError::new("TRANSFER_INTERNAL", message)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(task_id: Uuid) -> TransferSnapshot {
+        TransferSnapshot {
+            task_id,
+            peer_id: Uuid::new_v4(),
+            file_name: "archive.bin".to_owned(),
+            target_file_name: "archive.bin".to_owned(),
+            status: TransferStatus::Queued,
+            received_bytes: 0,
+            total_bytes: 0,
+            detail: "queued".to_owned(),
+            source_peer_ids: Vec::new(),
+            total_chunks: 0,
+            completed_chunks: 0,
+        }
+    }
+
+    #[test]
+    fn progress_callback_tracks_bytes_and_chunks() {
+        let task_id = Uuid::new_v4();
+        let (events, _) = broadcast::channel(EVENT_BUFFER);
+        let mut receiver = events.subscribe();
+        let mut tasks = HashMap::new();
+        tasks.insert(task_id, ManagedTask {
+            snapshot: snapshot(task_id),
+            destination: PathBuf::from("/tmp"),
+            handle: None,
+            cancellation: watch::channel(false).0,
+            events: events.clone(),
+            created_at: Instant::now(),
+        });
+        let tasks = Arc::new(Mutex::new(tasks));
+        let callback = progress_callback(Arc::clone(&tasks), task_id);
+        callback(4 * 1024 * 1024, 10 * 1024 * 1024, 1);
+        callback(2 * 1024 * 1024, 10 * 1024 * 1024, 1);
+        let mut latest_percent = None;
+        while let Ok(event) = receiver.try_recv() {
+            if let TransferEvent::Progress { percent, .. } = event {
+                latest_percent = Some(percent);
+            }
+        }
+        assert_eq!(latest_percent, Some(60.0));
+        let registry = tasks.lock().unwrap();
+        let current = &registry.get(&task_id).unwrap().snapshot;
+        assert_eq!(current.status, TransferStatus::Transferring);
+        assert_eq!(current.received_bytes, 6 * 1024 * 1024);
+        assert_eq!(current.total_bytes, 10 * 1024 * 1024);
+        assert_eq!(current.completed_chunks, 2);
+    }
+
+    #[test]
+    fn transfer_events_serialize_with_camel_case_payloads() {
+        let event = TransferEvent::Progress {
+            task_id: Uuid::new_v4(),
+            received_bytes: 10,
+            total_bytes: 20,
+            completed_chunks: 1,
+            total_chunks: 2,
+            percent: 50.0,
+        };
+        let value = serde_json::to_value(event).unwrap();
+        assert_eq!(value["type"], "progress");
+        assert_eq!(value["data"]["receivedBytes"], 10);
+        assert_eq!(value["data"]["totalChunks"], 2);
+        assert!(value["data"].get("received_bytes").is_none());
+    }
+
+    #[test]
+    fn progress_callback_does_not_reopen_terminal_tasks() {
+        let task_id = Uuid::new_v4();
+        let mut terminal = snapshot(task_id);
+        terminal.status = TransferStatus::Cancelled;
+        let mut tasks = HashMap::new();
+        tasks.insert(task_id, ManagedTask {
+            snapshot: terminal,
+            destination: PathBuf::from("/tmp"),
+            handle: None,
+            cancellation: watch::channel(false).0,
+            events: broadcast::channel(EVENT_BUFFER).0,
+            created_at: Instant::now(),
+        });
+        let tasks = Arc::new(Mutex::new(tasks));
+        let callback = progress_callback(Arc::clone(&tasks), task_id);
+        callback(1024, 4096, 1);
+        let registry = tasks.lock().unwrap();
+        let current = &registry.get(&task_id).unwrap().snapshot;
+        assert_eq!(current.status, TransferStatus::Cancelled);
+        assert_eq!(current.received_bytes, 0);
+    }
+}
+
+
+fn resolve_destination(directory: &Path) -> Result<PathBuf, TransferError> {
+    let metadata = std::fs::metadata(directory)
+        .map_err(|error| TransferError::with_cause("INVALID_DESTINATION", "The destination directory cannot be accessed.", error))?;
+    if !metadata.is_dir() {
+        return Err(TransferError::new("INVALID_DESTINATION", "The destination must be an existing directory."));
+    }
+    let canonical = std::fs::canonicalize(directory)
+        .map_err(|error| TransferError::with_cause("INVALID_DESTINATION", "The destination directory cannot be accessed.", error))?;
+    let permissions = std::fs::metadata(&canonical)
+        .map_err(|error| TransferError::with_cause("INVALID_DESTINATION", "The destination directory cannot be accessed.", error))?
+        .permissions();
+    if permissions.readonly() {
+        return Err(TransferError::new("PERMISSION_DENIED", "The destination directory is not writable."));
+    }
+    Ok(canonical)
+}
+
+fn safe_file_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.chars().any(char::is_control)
+        && name.encode_utf16().count() <= 255
+}
