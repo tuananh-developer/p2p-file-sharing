@@ -10,11 +10,11 @@
 | Protocol version | `1` |
 | Connect + handshake deadline | 5 seconds total |
 
-This contract implements peer lifecycle, shared-file catalog, single-source download and backward-compatible ranged multi-source download (FR-01–FR-19, FR-26–FR-27, FR-30). Persistent resume remains outside this version.
+This document defines the LAN peer wire contract for peer lifecycle, shared-file catalog, single-source download and backward-compatible ranged multi-source download (FR-01–FR-19, FR-26–FR-27, FR-30). The on-disk resume manifest and recovery scheduler are application-layer behavior implemented by the Rust transfer manager; they do not require a new protocol-v1 frame.
 
 ## 1. Identity and duplicate connection rule
 
-Each Java Core process creates a random UUID `peerId` at startup. The identity remains stable for that process lifetime; it is not persisted across restarts.
+Each Rust peer process creates a random UUID `peerId` at startup. The identity remains stable for that process lifetime; it is not persisted across restarts.
 
 A connected peer is identified by `peerId`, not by its source TCP port (which is an ephemeral port). `listeningPort` in the handshake is the remote peer's listening port. The remote host address is derived from the established socket's remote IP address.
 
@@ -184,7 +184,7 @@ TCP is a byte stream; one `read()` is not assumed to equal one complete message.
 
 ## 8. Renderer ↔ Tauri command boundary
 
-The desktop UI runs in the Tauri WebView. The renderer calls a typed `window.p2p` API; `src/renderer/tauriBridge.ts` maps each method to an explicit Tauri command with `invoke`. Rust commands validate input and call `p2p-core` or the Tauri application services. State/progress updates are sent back through the `p2p:event` event.
+The desktop UI runs in the Tauri 3 CEF/Chromium renderer. The renderer calls a typed `window.p2p` API; `src/renderer/tauriBridge.ts` maps each method to an explicit Tauri command with `invoke`. Rust commands validate input and call `p2p-core` or the Tauri application services. State/progress updates are sent back through the `p2p:event` event.
 
 There is no Java child process, Electron IPC, JSON Lines process bridge or arbitrary command dispatcher.
 
@@ -217,6 +217,6 @@ The P2P application then establishes **TLS 1.3 with mutual certificate authentic
 
 TLS protects confidentiality and integrity in transit and the fingerprint pins authenticate the peer certificates. Revoking a fingerprint prevents subsequent TLS handshakes; it does not retroactively terminate an already established connection, so disconnect an active peer as well when revoking access.
 
-The desktop default listener binds to `0.0.0.0` (all local IPv4 interfaces) on fixed TCP port `37611`. Both devices running this desktop version use the same listening port; a peer snapshot reports the local addresses and port. A user can bind to a specific local IPv4 address while retaining the same port. Fixed ports do not provide automatic peer discovery: users still exchange the reachable IP address. Outgoing TCP source ports remain OS-assigned ephemeral ports, as in normal TCP client connections.
+The desktop default listener binds to `0.0.0.0` (all local IPv4 interfaces) on fixed TCP port `37611`. Both devices running this desktop version use the same listening port; a peer snapshot reports the local addresses and port. A user can bind to a specific local IPv4 address while retaining the same port. The desktop attempts automatic IPv4 UDP LAN discovery; when broadcast discovery is blocked by a firewall or router, users can still connect by entering a peer's reachable IP address. Outgoing TCP source ports remain OS-assigned ephemeral ports, as in normal TCP client connections.
 
 Do not trust a fingerprint received solely over the untrusted connection it is meant to authenticate. Share only directories intended for the devices you explicitly trust. TLS does not prevent denial-of-service; use a trusted LAN/VM network and do not expose the peer listener directly to the public Internet.
